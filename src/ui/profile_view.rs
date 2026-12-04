@@ -247,7 +247,7 @@ impl ProfileView {
                         );
                     }
                     Some(Ok(_)) => {
-                        summary(ui, &games);
+                        summary(ui, games);
                         separator(ui);
                         match self.table {
                             Table::Champions => {
@@ -255,7 +255,7 @@ impl ProfileView {
                                     row(ui, rect, &champions[index], cursor, hovered);
                                 });
                             }
-                            Table::Partners => self.partners_table(ui, &partners, height),
+                            Table::Partners => self.partners_table(ui, partners, height),
                         }
                     }
                 }

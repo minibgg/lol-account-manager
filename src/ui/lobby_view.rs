@@ -101,7 +101,7 @@ pub enum LobbyAction {
     /// Открыли профиль игрока на op.gg (в браузере).
     OpenedProfile,
     /// Выбрали общую игру — открыть «Подробности игры».
-    OpenMatch(MetGame),
+    OpenMatch(Box<MetGame>),
 }
 
 fn section_title(ui: &mut egui::Ui, title: &str, color: Color32) {
@@ -178,7 +178,7 @@ fn link_row(
             let color = if game.won { theme::GREEN_TEXT } else { theme::RED_TEXT };
             let text = RichText::new(game.line(now)).font(font.clone()).color(color);
             if ui.add(egui::Button::new(text).frame(false)).clicked() {
-                *action = LobbyAction::OpenMatch(game.clone());
+                *action = LobbyAction::OpenMatch(Box::new(game.clone()));
             }
         }
         if let Some(url) = &link {
