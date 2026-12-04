@@ -5,7 +5,11 @@
 #     прогоняет тесты, собирает программу и установщик и публикует их в Releases;
 #   • вручную — вкладка Actions → Release → Run workflow: всё то же самое, но
 #     БЕЗ публикации — готовые файлы появятся внизу страницы запуска (Artifacts).
-#     Удобно, чтобы проверить сборку, не выпуская версию.
+#     Удобно, чтобы проверить сборку, не выпуская версию;
+#   • на каждый пуш в master — только тесты и сборка, без установщика и публикации:
+#     так в кэше лежат собранные в релизном режиме библиотеки. Кэш тега следующему
+#     тегу недоступен (GitHub даёт тегу только кэш master), поэтому прогреваем его здесь —
+#     и выпуск версии собирает заново только саму программу.
 #
 # Версия в Cargo.toml должна совпадать с тегом (тег v1.2.3 ↔ version = "1.2.3"),
 # иначе сборка сразу остановится и напишет, что поправить.
@@ -14,9 +18,15 @@ name: Release
 
 on:
   push:
+    branches: [master]
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
   workflow_dispatch:
+
+# Новый пуш в master отменяет недоделанный прогрев кэша; выпуск версии не отменяется.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 # Право создавать релиз и загружать в него файлы (токен выдаётся только на время запуска).
 permissions:
@@ -43,6 +53,14 @@ jobs:
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
           rustc --version
+
+      # Кэш собранных библиотек: без него выпуск — минут двадцать. Сохраняется только из
+      # master (см. начало файла), а теги и ручные запуски его берут.
+      - name: Кэш сборки
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Проверить версию
         id: version
@@ -90,6 +108,7 @@ jobs:
         run: cargo build --release --locked
 
       - name: Собрать установщик (Inno Setup)
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -162,6 +181,7 @@ jobs:
           & $iscc "/DAppVersion=$env:VERSION" "/DSourceRoot=$env:GITHUB_WORKSPACE" $iss
 
       - name: Подготовить файлы
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -175,7 +195,7 @@ jobs:
 
       # Ручной запуск: файлы прикрепляются к странице запуска (раздел Artifacts), релиз не создаётся.
       - name: Прикрепить файлы к запуску
-        if: github.ref_type != 'tag'
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v7
         with:
           name: LoL-Account-Manager-${{ steps.version.outputs.version }}
