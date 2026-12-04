@@ -107,6 +107,19 @@ pub struct ProfileView {
     offset: f32,
     /// Нажали Enter — открыть строку под курсором (напарника на OP.GG).
     open_cursor: bool,
+    /// Посчитанные таблицы; `None` — пересчитать.
+    computed: Option<Computed>,
+}
+
+/// Игры под фильтром и периодом и таблицы по ним. Считаются, только когда меняется
+/// что-то из ключа, а не на каждом кадре: в архиве бывают тысячи игр.
+struct Computed {
+    /// Фильтр, период, сортировка, минута (период «30 дней» сдвигается со временем),
+    /// сколько игр и сколько игр с союзниками.
+    key: (Filter, Period, ChampionSort, i64, usize, usize),
+    games: Vec<MatchSummary>,
+    champions: Vec<ChampionStats>,
+    partners: Vec<PartnerStats>,
 }
 
 impl ProfileView {
@@ -124,12 +137,42 @@ impl ProfileView {
             scroll_to_cursor: false,
             offset: 0.0,
             open_cursor: false,
+            computed: None,
         }
+    }
+
+    /// Пришли игры из архива (`Event::GamesLoaded`).
+    pub fn set_games(&mut self, games: Result<Vec<MatchSummary>, AppError>) {
+        self.games = Some(games);
+        self.computed = None;
     }
 
     /// Пришли игроки из архива (`Event::PlayersLoaded`) — запоминаем из них только союзников.
     pub fn players_loaded(&mut self, result: &Result<HashMap<String, Vec<ArchivedPlayer>>, AppError>) {
         self.teammates = Some(result.as_ref().map(profile::teammates).map_err(Clone::clone));
+        self.computed = None;
+    }
+
+    /// Пересчитать игры и таблицы, если с прошлого кадра что-то поменялось.
+    fn computed(&mut self, now: i64) -> Computed {
+        let games_len = match &self.games {
+            Some(Ok(games)) => games.len(),
+            _ => 0,
+        };
+        let teammates_len = match &self.teammates {
+            Some(Ok(teammates)) => teammates.len(),
+            _ => 0,
+        };
+        let key = (self.filter, self.period, self.sort, now / 60, games_len, teammates_len);
+        if let Some(computed) = self.computed.take()
+            && computed.key == key
+        {
+            return computed;
+        }
+        let games: Vec<MatchSummary> = self.visible(now).into_iter().cloned().collect();
+        let champions = profile::champions(&games, self.sort);
+        let partners = self.partners(&games);
+        Computed { key, games, champions, partners }
     }
 
     /// Напарники по играм под фильтром и периодом; пусто, пока союзники не загружены.
@@ -155,9 +198,15 @@ impl ProfileView {
     /// Рисует окно. Возвращает true — «закрыть».
     pub fn show(&mut self, ctx: &egui::Context, account: &Account) -> bool {
         let now = unix_now();
-        let games: Vec<MatchSummary> = self.visible(now).into_iter().cloned().collect();
-        let champions = profile::champions(&games, self.sort);
-        let partners = self.partners(&games);
+        // Забираем посчитанное на время кадра (окну нужен &mut self) и кладём обратно в конце.
+        let computed = self.computed(now);
+        let close = self.draw(ctx, account, now, &computed);
+        self.computed = Some(computed);
+        close
+    }
+
+    fn draw(&mut self, ctx: &egui::Context, account: &Account, now: i64, computed: &Computed) -> bool {
+        let (games, champions, partners) = (&computed.games, &computed.champions, &computed.partners);
         let count = match self.table {
             Table::Champions => champions.len(),
             Table::Partners => partners.len(),

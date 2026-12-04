@@ -891,12 +891,12 @@ impl App {
                 if let Some(view) = &mut self.profile_view
                     && view.account == account
                 {
-                    view.games = Some(result.clone());
+                    view.set_games(result.clone());
                 }
                 if let Some(view) = &mut self.games_view
                     && view.account == account
                 {
-                    view.games = Some(result);
+                    view.set_games(result);
                 }
             }
             Event::PlayersLoaded { account, result } => {
@@ -908,7 +908,7 @@ impl App {
                 if let Some(view) = &mut self.games_view
                     && view.account == account
                 {
-                    view.players = Some(result);
+                    view.set_players(result);
                 }
             }
             Event::HistoryProgress { account, progress } => {
@@ -3003,6 +3003,7 @@ fn debug_lobby(accounts: &[Account]) -> LobbyState {
                 last_at: unix_now() - 3 * 86_400,
                 last_account: "Main#RU1".into(),
                 last_champion: "Ари".into(),
+                recent: Vec::new(),
             }),
             form: (index < 4).then(|| crate::lobby::RecentForm {
                 games: 20,
@@ -3221,8 +3222,20 @@ impl eframe::App for App {
                         if let Some(request) = clash_view::show(ui, &self.clash) {
                             self.open_clash_history(request);
                         }
-                    } else if lobby_view::show(ui, &self.lobby, self.client_region(), &self.clash.schedule) {
-                        self.notify("Профиль открыт в браузере");
+                    } else {
+                        match lobby_view::show(ui, &self.lobby, self.client_region(), &self.clash.schedule) {
+                            lobby_view::LobbyAction::None => {}
+                            lobby_view::LobbyAction::OpenedProfile => self.notify("Профиль открыт в браузере"),
+                            lobby_view::LobbyAction::OpenMatch(game) => {
+                                match self.accounts.iter().find(|a| a.id == game.account_id) {
+                                    Some(account) => {
+                                        let owner = account.riot_id.clone();
+                                        self.open_match(game.account_id, owner, game.summary);
+                                    }
+                                    None => self.notify("Аккаунт этой игры уже удалён"),
+                                }
+                            }
+                        }
                     }
                 }
                 Page::Wallpapers => {

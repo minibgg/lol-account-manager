@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::AppError;
 use crate::lcu::models::{ChatParticipant, LcuChampSelectSession, LcuGameData, LcuGameflowSession};
 use crate::riot::{MatchSummary, RankedQueues, Region, RiotId};
+use crate::storage::AccountId;
 
 /// Этап, на котором сейчас игрок.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -240,7 +241,8 @@ pub struct EnemyPlayer {
 pub struct Meeting {
     pub match_id: String,
     pub played_at: i64,
-    /// Ваш аккаунт, на котором была игра («Имя#TAG»).
+    /// Ваш аккаунт, на котором была игра: его номер в базе и «Имя#TAG».
+    pub account_id: AccountId,
     pub account: String,
     /// Он был в вашей команде.
     pub same_team: bool,
@@ -248,6 +250,51 @@ pub struct Meeting {
     pub won: bool,
     /// Чемпион, на котором играл он.
     pub champion: String,
+    /// Эта игра глазами вашего аккаунта — чтобы открыть «Подробности игры».
+    /// `None` — запись в архиве повреждена.
+    pub summary: Option<MatchSummary>,
+}
+
+/// Сколько последних общих игр показывать в подсказке и меню строки лобби.
+pub const MET_GAMES_SHOWN: usize = 10;
+
+/// Одна общая игра — строка подсказки и пункт меню «уже встречались».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetGame {
+    pub account_id: AccountId,
+    /// Ваш аккаунт («Имя#TAG»).
+    pub account: String,
+    pub same_team: bool,
+    pub won: bool,
+    /// Чемпион, на котором играл он.
+    pub champion: String,
+    /// Игра глазами вашего аккаунта.
+    pub summary: MatchSummary,
+}
+
+impl MetGame {
+    /// «5 дн. назад · против · победа · он на Ари · вы на Экко (Main#RU1) · ранговая».
+    pub fn line(&self, now: i64) -> String {
+        let side = if self.same_team { "вместе" } else { "против" };
+        let result = if self.won { "победа" } else { "поражение" };
+        let mut parts = vec![days_ago(self.summary.played_at, now), side.to_string(), result.to_string()];
+        if !self.champion.is_empty() {
+            parts.push(format!("он на {}", self.champion));
+        }
+        let mine = if self.summary.me.champion.is_empty() { "?" } else { &self.summary.me.champion };
+        parts.push(format!("вы на {mine} ({})", self.account));
+        parts.push(self.summary.queue_label().to_lowercase());
+        parts.join(" · ")
+    }
+}
+
+/// «сегодня», «вчера», «5 дн. назад».
+fn days_ago(at: i64, now: i64) -> String {
+    match (now - at).max(0) / 86_400 {
+        0 => "сегодня".to_string(),
+        1 => "вчера".to_string(),
+        n => format!("{n} дн. назад"),
+    }
 }
 
 /// Сколько раз вы уже играли с этим игроком или против него. Ремейки не считаются.
@@ -263,6 +310,8 @@ pub struct Encounters {
     pub last_at: i64,
     pub last_account: String,
     pub last_champion: String,
+    /// Последние общие игры (не больше [`MET_GAMES_SHOWN`]), новые первыми.
+    pub recent: Vec<MetGame>,
 }
 
 impl Encounters {
@@ -287,7 +336,19 @@ impl Encounters {
                 result.last_account = m.account.clone();
                 result.last_champion = m.champion.clone();
             }
+            if let Some(summary) = &m.summary {
+                result.recent.push(MetGame {
+                    account_id: m.account_id,
+                    account: m.account.clone(),
+                    same_team: m.same_team,
+                    won: m.won,
+                    champion: m.champion.clone(),
+                    summary: summary.clone(),
+                });
+            }
         }
+        result.recent.sort_by_key(|g| std::cmp::Reverse(g.summary.played_at));
+        result.recent.truncate(MET_GAMES_SHOWN);
         (result.games() > 0).then_some(result)
     }
 
@@ -310,12 +371,7 @@ impl Encounters {
         if self.against > 0 {
             parts.push(format!("против вас — {} (ваших побед {})", self.against, self.against_wins));
         }
-        let days = (now - self.last_at).max(0) / 86_400;
-        let when = match days {
-            0 => "сегодня".to_string(),
-            1 => "вчера".to_string(),
-            n => format!("{n} дн. назад"),
-        };
+        let when = days_ago(self.last_at, now);
         let mut text = format!("Уже встречались: {}. {}.", games_count(self.games()), parts.join(", "));
         text.push_str(&format!("\nПоследняя игра — {when}, ваш аккаунт {}", self.last_account));
         if !self.last_champion.is_empty() {
@@ -862,11 +918,39 @@ mod tests {
         Meeting {
             match_id: id.into(),
             played_at: at,
+            account_id: 1,
             account: format!("main#{at}"),
             same_team,
             won,
             champion: format!("чемп {at}"),
+            summary: Some(MatchSummary {
+                id: id.into(),
+                win: won,
+                remake: false,
+                queue_id: 420,
+                played_at: at,
+                duration_secs: 1800,
+                stats_version: crate::riot::models::MATCH_STATS_VERSION,
+                me: Default::default(),
+            }),
         }
+    }
+
+    /// Общие игры — новые первыми, каждая один раз, не больше [`MET_GAMES_SHOWN`].
+    #[test]
+    fn encounters_keep_recent_games() {
+        let mut meetings: Vec<Meeting> = (0..15).map(|i| meeting(&format!("RU_{i}"), 100 + i, i % 2 == 0, true)).collect();
+        meetings.push(meeting("RU_14", 114, true, true)); // та же игра со второго аккаунта
+        let mut broken = meeting("RU_99", 50, true, true);
+        broken.summary = None;
+        meetings.push(broken);
+        let met = Encounters::from_meetings(&meetings).unwrap();
+        assert_eq!(met.games(), 16, "повреждённая запись считается, но в список не попадает");
+        let ids: Vec<&str> = met.recent.iter().map(|g| g.summary.id.as_str()).collect();
+        assert_eq!(ids.len(), MET_GAMES_SHOWN);
+        assert_eq!(ids[..3], ["RU_14", "RU_13", "RU_12"]);
+        let line = met.recent[0].line(114 + 86_400 * 2);
+        assert!(line.starts_with("2 дн. назад · вместе · победа · он на чемп 114"), "{line}");
     }
 
     #[test]

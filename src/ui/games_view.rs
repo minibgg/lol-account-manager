@@ -40,19 +40,54 @@ fn search_id() -> egui::Id {
 /// своего чемпиона, ника или чемпиона любого другого игрока. `players` — другие игроки
 /// этой игры; `None` — подробностей нет, ищем только по своему чемпиону.
 pub fn search_matches(game: &MatchSummary, players: Option<&[ArchivedPlayer]>, query: &str) -> bool {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return true;
+    Query::new(query).hits(&search_text(game, players))
+}
+
+/// Всё, по чему ищется игра, одной строкой в нижнем регистре: свой чемпион, ники и
+/// чемпионы других игроков через `\n` (перевод строки в запрос не попадает, поэтому
+/// совпадение не «склеит» два соседних поля). Строится один раз на игру при загрузке,
+/// а не на каждом кадре.
+fn search_text(game: &MatchSummary, players: Option<&[ArchivedPlayer]>) -> String {
+    let mut text = match_view::champion_name(&game.me).to_lowercase();
+    for player in players.into_iter().flatten() {
+        text.push('\n');
+        text.push_str(&player.champion.to_lowercase());
+        if let Some(id) = &player.riot_id {
+            text.push('\n');
+            text.push_str(&id.to_string().to_lowercase());
+        }
     }
-    let swapped = swap_layout(&query);
-    let hit = |text: &str| {
-        let text = text.to_lowercase();
-        text.contains(&query) || text.contains(&swapped)
-    };
-    hit(&match_view::champion_name(&game.me))
-        || players.into_iter().flatten().any(|p| {
-            hit(&p.champion) || p.riot_id.as_ref().is_some_and(|id| hit(&id.to_string()))
-        })
+    text
+}
+
+/// Запрос поиска, подготовленный один раз: в нижнем регистре и в другой раскладке.
+struct Query {
+    text: String,
+    swapped: String,
+}
+
+impl Query {
+    fn new(query: &str) -> Self {
+        let text = query.trim().to_lowercase();
+        let swapped = swap_layout(&text);
+        Self { text, swapped }
+    }
+
+    fn hits(&self, haystack: &str) -> bool {
+        self.text.is_empty() || haystack.contains(&self.text) || haystack.contains(&self.swapped)
+    }
+}
+
+/// Что показано в окне при текущих фильтре и поиске — считается, только когда меняются
+/// игры, игроки, фильтр или запрос, а не на каждом кадре (кадр рисуется при каждом
+/// движении мыши, а в архиве бывают тысячи игр).
+struct Shown {
+    filter: Filter,
+    query: String,
+    /// Номера игр в `games`, новые первыми.
+    indices: Vec<usize>,
+    /// Готовая строка итога: «N игр · xW yL · z%   чаще всего …».
+    summary: Vec<(String, egui::Color32)>,
 }
 
 /// Фильтр по очереди (Tab). Общий с окном «Профиль».
@@ -90,10 +125,15 @@ impl Filter {
 pub struct GamesView {
     pub account: AccountId,
     owner: RiotId,
-    /// `None` — ещё грузится.
-    pub games: Option<Result<Vec<MatchSummary>, AppError>>,
+    /// `None` — ещё грузится. Менять — через [`Self::set_games`].
+    games: Option<Result<Vec<MatchSummary>, AppError>>,
     /// Другие игроки в играх — для поиска: номер игры → игроки. `None` — ещё грузятся.
-    pub players: Option<Result<HashMap<String, Vec<ArchivedPlayer>>, AppError>>,
+    /// Менять — через [`Self::set_players`].
+    players: Option<Result<HashMap<String, Vec<ArchivedPlayer>>, AppError>>,
+    /// Строки поиска игр (см. [`search_text`]), по номеру в `games`; пусто — не построены.
+    search_texts: Vec<String>,
+    /// Посчитанный список под фильтром и поиском; `None` — пересчитать.
+    shown: Option<Shown>,
     /// Поиск по нику и чемпиону.
     query: String,
     /// Поставить фокус в поле поиска в этом кадре (`/`).
@@ -161,6 +201,8 @@ impl GamesView {
             owner,
             games: None,
             players: None,
+            search_texts: Vec::new(),
+            shown: None,
             query: String::new(),
             focus_search: false,
             cursor: 0,
@@ -172,21 +214,77 @@ impl GamesView {
         }
     }
 
-    /// Игры под текущими фильтром и поиском.
-    fn visible(&self) -> Vec<&MatchSummary> {
-        let players = match &self.players {
-            Some(Ok(players)) => Some(players),
-            _ => None,
+    /// Пришли игры из архива (`Event::GamesLoaded`).
+    pub fn set_games(&mut self, games: Result<Vec<MatchSummary>, AppError>) {
+        self.games = Some(games);
+        self.search_texts.clear();
+        self.shown = None;
+    }
+
+    /// Пришли другие игроки этих игр (`Event::PlayersLoaded`).
+    pub fn set_players(&mut self, players: Result<HashMap<String, Vec<ArchivedPlayer>>, AppError>) {
+        self.players = Some(players);
+        self.search_texts.clear();
+        self.shown = None;
+    }
+
+    /// Пересчитать показанный список, если с прошлого раза что-то поменялось.
+    fn update_shown(&mut self) {
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|s| s.filter == self.filter && s.query == self.query)
+        {
+            return;
+        }
+        let Some(Ok(games)) = &self.games else {
+            self.shown = Some(Shown { filter: self.filter, query: self.query.clone(), indices: Vec::new(), summary: Vec::new() });
+            return;
         };
-        match &self.games {
-            Some(Ok(games)) => games
+        let query = Query::new(&self.query);
+        if !query.text.is_empty() && self.search_texts.len() != games.len() {
+            let players = match &self.players {
+                Some(Ok(players)) => Some(players),
+                _ => None,
+            };
+            self.search_texts = games
                 .iter()
-                .filter(|g| self.filter.accepts(g))
-                .filter(|g| {
-                    let in_game = players.and_then(|p| p.get(&g.id)).map(Vec::as_slice);
-                    search_matches(g, in_game, &self.query)
-                })
-                .collect(),
+                .map(|g| search_text(g, players.and_then(|p| p.get(&g.id)).map(Vec::as_slice)))
+                .collect();
+        }
+        let indices: Vec<usize> = games
+            .iter()
+            .enumerate()
+            .filter(|(i, g)| self.filter.accepts(g) && (query.text.is_empty() || query.hits(&self.search_texts[*i])))
+            .map(|(i, _)| i)
+            .collect();
+        let visible: Vec<&MatchSummary> = indices.iter().map(|&i| &games[i]).collect();
+        let summary = summary(&visible);
+        self.shown = Some(Shown { filter: self.filter, query: self.query.clone(), indices, summary });
+    }
+
+    /// Номера показанных игр (см. [`Shown::indices`]).
+    fn shown_indices(&mut self) -> &[usize] {
+        self.update_shown();
+        self.shown.as_ref().map_or(&[], |s| &s.indices)
+    }
+
+    /// Показанная игра номер `n` по порядку.
+    fn shown_game(&self, n: usize) -> Option<&MatchSummary> {
+        let index = *self.shown.as_ref()?.indices.get(n)?;
+        match &self.games {
+            Some(Ok(games)) => games.get(index),
+            _ => None,
+        }
+    }
+
+    /// Игры под текущими фильтром и поиском.
+    #[cfg(test)]
+    fn visible(&mut self) -> Vec<&MatchSummary> {
+        self.update_shown();
+        let indices = self.shown.as_ref().map_or(&[][..], |s| &s.indices);
+        match &self.games {
+            Some(Ok(games)) => indices.iter().map(|&i| &games[i]).collect(),
             _ => Vec::new(),
         }
     }
@@ -273,7 +371,7 @@ impl GamesView {
             self.cursor = 0;
             self.scroll_to_cursor = true;
         }
-        let count = self.visible().len();
+        let count = self.shown_indices().len();
         if tab {
             let index = Filter::ALL.iter().position(|f| *f == self.filter).unwrap_or(0);
             self.filter = Filter::ALL[(index + 1) % Filter::ALL.len()];
@@ -306,7 +404,7 @@ impl GamesView {
         self.cursor = self.cursor.min(last);
         self.scroll_to_cursor |= self.cursor != before;
         if enter {
-            return self.visible().get(self.cursor).map_or(GamesAction::None, |g| GamesAction::Open((*g).clone()));
+            return self.shown_game(self.cursor).map_or(GamesAction::None, |g| GamesAction::Open(g.clone()));
         }
         GamesAction::None
     }
@@ -316,7 +414,6 @@ impl GamesView {
     fn header(&mut self, ui: &mut egui::Ui, load: Option<&HistoryLoad>) -> Option<GamesAction> {
         let mut clicked = None;
         let font = theme::mono(FONT);
-        let k = theme::TEXT_HINT;
         ui.horizontal(|ui| {
             ui.label(RichText::new("все игры").font(theme::mono(15.0)).color(theme::TEXT).semibold());
             ui.label(RichText::new(self.owner.to_string()).font(font.clone()).color(theme::TEXT_MUTED));
@@ -327,28 +424,11 @@ impl GamesView {
             });
         });
 
-        let visible = self.visible();
-        let counted: Vec<_> = visible.iter().filter(|g| !g.remake).collect();
-        let wins = counted.iter().filter(|g| g.win).count();
-        let losses = counted.len() - wins;
-        let mut summary = vec![
-            (format!("{} игр", visible.len()), theme::TEXT),
-            (" · ".into(), k),
-            (format!("{wins}W {losses}L"), theme::TEXT),
-        ];
-        if !counted.is_empty() {
-            let winrate = wins as f32 * 100.0 / counted.len() as f32;
-            let color = if winrate >= 50.0 { theme::GREEN_TEXT } else { theme::RED_TEXT };
-            summary.push((" · ".into(), k));
-            summary.push((format!("{winrate:.0}%"), color));
+        self.update_shown();
+        if let Some(shown) = &self.shown {
+            let parts: Vec<(&str, egui::Color32)> = shown.summary.iter().map(|(t, c)| (t.as_str(), *c)).collect();
+            ui.label(job(&parts, &font));
         }
-        let top = top_champions(&visible, 3);
-        if !top.is_empty() {
-            summary.push(("   чаще всего ".into(), k));
-            summary.push((top, theme::TEXT_MUTED));
-        }
-        let parts: Vec<(&str, egui::Color32)> = summary.iter().map(|(t, c)| (t.as_str(), *c)).collect();
-        ui.label(job(&parts, &font));
 
         // Фильтр по очереди — Tab или щелчок.
         ui.horizontal(|ui| {
@@ -430,7 +510,12 @@ impl GamesView {
         }
         painter.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, theme::BORDER));
 
-        let visible: Vec<MatchSummary> = self.visible().into_iter().cloned().collect();
+        // Номера игр, а не копии: копировать тысячи игр на каждом кадре дорого.
+        self.update_shown();
+        let visible: Vec<usize> = self.shown.as_ref().map(|s| s.indices.clone()).unwrap_or_default();
+        let Some(Ok(games)) = &self.games else {
+            return None;
+        };
         if visible.is_empty() {
             ui.add_space(8.0);
             let text = if self.query.trim().is_empty() {
@@ -463,7 +548,7 @@ impl GamesView {
         let mut clicked = None;
         let output = area.show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
             for index in range {
-                let game = &visible[index];
+                let game = &games[visible[index]];
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
                 let is_cursor = index == self.cursor;
                 if response.clicked() {
@@ -549,6 +634,31 @@ fn row(ui: &egui::Ui, rect: Rect, game: &MatchSummary, rank: Option<&GameRank>, 
     }
 }
 
+/// Итог по показанным играм: «N игр · xW yL · z%   чаще всего …» — куски текста своего цвета.
+fn summary(visible: &[&MatchSummary]) -> Vec<(String, egui::Color32)> {
+    let k = theme::TEXT_HINT;
+    let counted = visible.iter().filter(|g| !g.remake).count();
+    let wins = visible.iter().filter(|g| !g.remake && g.win).count();
+    let losses = counted - wins;
+    let mut summary = vec![
+        (format!("{} игр", visible.len()), theme::TEXT),
+        (" · ".into(), k),
+        (format!("{wins}W {losses}L"), theme::TEXT),
+    ];
+    if counted > 0 {
+        let winrate = wins as f32 * 100.0 / counted as f32;
+        let color = if winrate >= 50.0 { theme::GREEN_TEXT } else { theme::RED_TEXT };
+        summary.push((" · ".into(), k));
+        summary.push((format!("{winrate:.0}%"), color));
+    }
+    let top = top_champions(visible, 3);
+    if !top.is_empty() {
+        summary.push(("   чаще всего ".into(), k));
+        summary.push((top, theme::TEXT_MUTED));
+    }
+    summary
+}
+
 /// «экко 12 · сайлас 5 · ривен 4» — самые частые чемпионы.
 fn top_champions(games: &[&MatchSummary], count: usize) -> String {
     let mut by_champion: HashMap<i32, (usize, String)> = HashMap::new();
@@ -618,7 +728,7 @@ mod tests {
     fn keys_move_cursor_and_list_follows() {
         let ctx = egui::Context::default();
         let mut view = GamesView::new(1, RiotId::parse("Name#RU1").unwrap());
-        view.games = Some(Ok((0..40).map(|i| game(i, "Экко", 420, i % 2 == 0)).collect()));
+        view.set_games(Ok((0..40).map(|i| game(i, "Экко", 420, i % 2 == 0)).collect()));
         frame(&ctx, &mut view, vec![]);
         for _ in 0..30 {
             frame(&ctx, &mut view, vec![press(egui::Key::ArrowDown)]);
@@ -645,7 +755,7 @@ mod tests {
             game(245, "Экко", 450, true),
         ];
         let mut view = GamesView::new(1, RiotId::parse("Name#RU1").unwrap());
-        view.games = Some(Ok(games));
+        view.set_games(Ok(games));
         assert_eq!(view.visible().len(), 5);
         view.filter = Filter::Solo;
         assert_eq!(view.visible().len(), 2);
@@ -680,8 +790,8 @@ mod tests {
         // В окне: игры с другом; итог считается по найденным.
         let mut view = GamesView::new(1, RiotId::parse("Name#RU1").unwrap());
         let other = game(517, "Сайлас", 420, false);
-        view.games = Some(Ok(vec![ekko.clone(), other.clone()]));
-        view.players = Some(Ok([(ekko.id.clone(), players.to_vec()), (other.id.clone(), vec![])].into_iter().collect()));
+        view.set_games(Ok(vec![ekko.clone(), other.clone()]));
+        view.set_players(Ok([(ekko.id.clone(), players.to_vec()), (other.id.clone(), vec![])].into_iter().collect()));
         view.query = "друг".into();
         assert_eq!(view.visible().len(), 1);
         view.query = "сай".into();
@@ -693,7 +803,7 @@ mod tests {
     fn slash_focuses_search_and_escape_clears_it() {
         let ctx = egui::Context::default();
         let mut view = GamesView::new(1, RiotId::parse("Name#RU1").unwrap());
-        view.games = Some(Ok(vec![game(245, "Экко", 420, true)]));
+        view.set_games(Ok(vec![game(245, "Экко", 420, true)]));
         frame(&ctx, &mut view, vec![egui::Event::Text("/".into())]);
         frame(&ctx, &mut view, vec![]);
         assert!(ctx.memory(|m| m.has_focus(search_id())), "/ — фокус в поиске");
@@ -710,7 +820,7 @@ mod tests {
     fn h_starts_and_stops_history() {
         let ctx = egui::Context::default();
         let mut view = GamesView::new(1, RiotId::parse("Name#RU1").unwrap());
-        view.games = Some(Ok(vec![game(245, "Экко", 420, true)]));
+        view.set_games(Ok(vec![game(245, "Экко", 420, true)]));
         let show = |view: &mut GamesView, load: Option<&HistoryLoad>, events| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 600.0))),

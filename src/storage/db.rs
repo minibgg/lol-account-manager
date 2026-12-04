@@ -575,38 +575,42 @@ impl Db {
     /// «Профиль» и поиска по нику и чемпиону во «Всех играх»: номер игры → игроки.
     /// Только игры с подробностями. Свою команду узнаём по отметке `is_me`, а не по
     /// порядку команд: так надёжнее для старых записей архива.
+    ///
+    /// JSON подробностей разбираем здесь, в Rust, и только нужные поля (см. [`slim`]):
+    /// так в разы быстрее, чем `json_each`/`json_extract` в SQL, а база всё это время
+    /// занята (обновления и загрузка истории ждут).
     pub fn archived_players(&self, id: AccountId) -> AppResult<HashMap<String, Vec<ArchivedPlayer>>> {
         let mut stmt = self.conn.prepare(
-            "SELECT m.match_id,
-                    json_extract(p.value, '$.riot_id.game_name'),
-                    json_extract(p.value, '$.riot_id.tag_line'),
-                    json_extract(p.value, '$.stats.champion'),
-                    EXISTS (SELECT 1 FROM json_each(t.value, '$.players') q
-                            WHERE json_extract(q.value, '$.is_me') = 1)
-             FROM matches m,
-                  json_each(m.details_json, '$.teams') t,
-                  json_each(t.value, '$.players') p
-             WHERE m.account_id = ?1
-               AND m.details_json IS NOT NULL
-               AND json_extract(p.value, '$.is_me') = 0",
+            "SELECT match_id, details_json FROM matches
+             WHERE account_id = ?1 AND details_json IS NOT NULL",
         )?;
-        let rows = stmt.query_map(params![id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                r.get::<_, bool>(4)?,
-            ))
-        })?;
+        let rows = stmt.query_map(params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut players: HashMap<String, Vec<ArchivedPlayer>> = HashMap::new();
         for row in rows {
-            let (match_id, game_name, tag_line, champion, ally) = row?;
-            players.entry(match_id).or_default().push(ArchivedPlayer {
-                riot_id: game_name.map(|game_name| RiotId { game_name, tag_line }),
-                champion,
-                ally,
-            });
+            let (match_id, json) = row?;
+            let details: slim::Details = match serde_json::from_str(&json) {
+                Ok(details) => details,
+                Err(e) => {
+                    warn!(%match_id, error = %e, "подробности игры в архиве повреждены — пропускаем");
+                    continue;
+                }
+            };
+            let mut list = Vec::new();
+            for team in details.teams {
+                let ally = team.players.iter().any(|p| p.is_me);
+                for player in team.players.into_iter().filter(|p| !p.is_me) {
+                    list.push(ArchivedPlayer {
+                        riot_id: player.riot_id.and_then(|id| {
+                            Some(RiotId { game_name: id.game_name?, tag_line: id.tag_line.unwrap_or_default() })
+                        }),
+                        champion: player.stats.champion,
+                        ally,
+                    });
+                }
+            }
+            if !list.is_empty() {
+                players.insert(match_id, list);
+            }
         }
         Ok(players)
     }
@@ -628,6 +632,7 @@ impl Db {
         // Своя команда в архиве всегда первая (key = 0).
         let sql = format!(
             "SELECT m.match_id, m.played_at, a.game_name, a.tag_line, t.key,
+                    m.account_id, m.summary_json,
                     json_extract(t.value, '$.win'),
                     json_extract(p.value, '$.riot_id.game_name'),
                     json_extract(p.value, '$.riot_id.tag_line'),
@@ -650,15 +655,17 @@ impl Db {
                 r.get::<_, i64>(1)?,
                 format!("{}#{}", r.get::<_, String>(2)?, r.get::<_, String>(3)?),
                 r.get::<_, i64>(4)?,
-                r.get::<_, Option<bool>>(5)?.unwrap_or(false),
-                r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                r.get::<_, AccountId>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<bool>>(7)?.unwrap_or(false),
                 r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(10)?.unwrap_or_default(),
             ))
         })?;
         let mut found = Vec::new();
         for row in rows {
-            let (match_id, played_at, account, team, team_win, name, tag, champion) = row?;
+            let (match_id, played_at, account, team, account_id, summary_json, team_win, name, tag, champion) = row?;
             let key = format!("{name}#{tag}").to_lowercase();
             let Some((_, player)) = wanted.iter().find(|(k, _)| *k == key) else {
                 continue;
@@ -669,10 +676,13 @@ impl Db {
                 Meeting {
                     match_id,
                     played_at,
+                    account_id,
                     account,
                     same_team,
                     won: team_win == same_team,
                     champion,
+                    // Разбираем только у нужных игроков — их строк немного.
+                    summary: serde_json::from_str(&summary_json).ok(),
                 },
             ));
         }
@@ -920,6 +930,47 @@ pub fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Облегчённые копии `MatchDetails` только с полями, нужными [`Db::archived_players`]:
+/// serde пропускает остальное (предметы, урон, золото…), не создавая для него строк и
+/// векторов. Всё с `default` — старые записи архива без какого-то поля тоже читаются.
+mod slim {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    pub struct Details {
+        #[serde(default)]
+        pub teams: Vec<Team>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Team {
+        #[serde(default)]
+        pub players: Vec<Player>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Player {
+        #[serde(default)]
+        pub riot_id: Option<Id>,
+        #[serde(default)]
+        pub is_me: bool,
+        #[serde(default)]
+        pub stats: Stats,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Id {
+        pub game_name: Option<String>,
+        pub tag_line: Option<String>,
+    }
+
+    #[derive(Deserialize, Default)]
+    pub struct Stats {
+        #[serde(default)]
+        pub champion: String,
+    }
 }
 
 #[cfg(test)]
@@ -1450,5 +1501,62 @@ mod tests {
         assert_eq!(db.setting("ddragon_version").unwrap().as_deref(), Some("16.22.1"));
         db.delete_setting("ddragon_version").unwrap();
         assert_eq!(db.setting("ddragon_version").unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::riot::{PlayerLine, PlayerStats, TeamDetails};
+
+    /// Замер: `cargo test --release archive_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn archive_bench() {
+        let mut db = Db::open_in_memory().unwrap();
+        let input = AccountInput { riot_id: RiotId::parse("Me#EUW").unwrap(), region: Region::Euw, note: String::new(), tags: vec![] };
+        let a = db.insert_account(&input).unwrap();
+        let stats = |n: usize| PlayerStats {
+            champion_id: n as i32,
+            champion: format!("Чемпион {n}"),
+            items: vec![1, 2, 3, 4, 5, 6, 7],
+            ..Default::default()
+        };
+        for i in 0..3000 {
+            let id = format!("EUW1_{i}");
+            let line = |p: usize, me: bool| PlayerLine {
+                riot_id: RiotId::parse(&format!("Player{}#EUW", (i * 7 + p) % 500)).ok(),
+                is_me: me,
+                stats: stats(p),
+            };
+            let team = |from: usize, me: bool| TeamDetails {
+                win: true,
+                towers: 1,
+                dragons: 1,
+                barons: 1,
+                players: (from..from + 5).map(|p| line(p, me && p == from)).collect(),
+            };
+            let summary = MatchSummary {
+                id: id.clone(),
+                win: true,
+                remake: false,
+                queue_id: 420,
+                played_at: i as i64,
+                duration_secs: 1800,
+                stats_version: crate::riot::models::MATCH_STATS_VERSION,
+                me: stats(0),
+            };
+            let details = MatchDetails { id, queue_id: 420, played_at: i as i64, duration_secs: 1800, remake: false, teams: vec![team(0, true), team(5, false)] };
+            db.archive_game(a.id, &summary, &details).unwrap();
+        }
+        for _ in 0..2 {
+            let t = std::time::Instant::now();
+            let games = db.archived_matches(a.id, None).unwrap();
+            let t_games = t.elapsed();
+            let t = std::time::Instant::now();
+            let players = db.archived_players(a.id).unwrap();
+            let t_players = t.elapsed();
+            println!("игры: {} за {t_games:?}; игроки: {} игр за {t_players:?}", games.len(), players.len());
+        }
     }
 }
