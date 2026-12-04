@@ -62,6 +62,25 @@ jobs:
           "Версия: $version"
           "version=$version" >> $env:GITHUB_OUTPUT
 
+      # Что нового — раздел «## X.Y.Z» из CHANGELOG.md, он идёт в начало описания релиза.
+      # Нет раздела — выпуск останавливается сразу, ещё до долгой сборки.
+      - name: Что нового
+        if: github.ref_type == 'tag'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          $log = (Get-Content CHANGELOG.md -Raw -Encoding utf8) -replace "`r", ''
+          $pattern = '(?ms)^## ' + [regex]::Escape($env:VERSION) + '[ \t]*\n(.*?)(?=^## |\z)'
+          $match = [regex]::Match($log, $pattern)
+          if (-not $match.Success -or -not $match.Groups[1].Value.Trim()) {
+            "::error::В CHANGELOG.md нет раздела «## $env:VERSION». Допишите, что нового в этой версии, закоммитьте и создайте тег заново."
+            exit 1
+          }
+          $changes = $match.Groups[1].Value.Trim()
+          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'changes.md') -Encoding utf8 -Value $changes
+          $changes
+
       # Те же быстрые тесты, что и `cargo test` локально (без сети и хранилища паролей).
       # --locked: брать версии библиотек строго из Cargo.lock.
       - name: Тесты
@@ -192,6 +211,10 @@ jobs:
           > Файлы не подписаны цифровой подписью, поэтому Windows может показать окно
           > «Система Windows защитила ваш компьютер». Нажмите «Подробнее» → «Выполнить в любом случае».
           '@).Replace('{VERSION}', $env:VERSION)
+          # Сверху — что нового в этой версии (из CHANGELOG.md, см. шаг «Что нового»).
+          $changes = Get-Content (Join-Path $env:RUNNER_TEMP 'changes.md') -Raw -Encoding utf8
+          $download = Get-Content $notes -Raw -Encoding utf8
+          Set-Content -Path $notes -Encoding utf8 -Value ("## Что нового`n`n" + $changes.Trim() + "`n`n" + $download)
 
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
