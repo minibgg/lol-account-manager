@@ -227,6 +227,37 @@ pub fn steps(history: &[RankPoint], queue: Queue) -> Vec<(&RankPoint, &RankPoint
     points.windows(2).rev().map(|pair| (pair[0], pair[1])).collect()
 }
 
+/// Из каких игр одно изменение ранга: ровно одна победа, ровно одно поражение или
+/// несколько игр сразу (приложение было закрыто) — тогда видна только сумма LP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepGames {
+    Win,
+    Loss,
+    Several,
+}
+
+impl Progress {
+    pub fn step_games(&self) -> StepGames {
+        match (self.wins, self.losses) {
+            // Поражения скрыты, но победа одна и LP не упали — считаем, что игра одна.
+            (1, Some(0) | None) if self.lp >= 0 => StepGames::Win,
+            (0, Some(1)) => StepGames::Loss,
+            _ => StepGames::Several,
+        }
+    }
+}
+
+/// Средние LP за одну победу и за одно поражение — (среднее, сколько игр учтено).
+/// Изменения сразу за несколько игр не учитываются: в них не разделить, что за что.
+pub fn lp_averages(steps: &[Progress]) -> (Option<(i32, u32)>, Option<(i32, u32)>) {
+    let average = |kind: StepGames| {
+        let lps: Vec<i32> = steps.iter().filter(|p| p.step_games() == kind).map(|p| p.lp).collect();
+        let n = lps.len() as u32;
+        (n > 0).then(|| ((lps.iter().sum::<i32>() as f32 / n as f32).round() as i32, n))
+    };
+    (average(StepGames::Win), average(StepGames::Loss))
+}
+
 // ----- Ранг после игры ------------------------------------------------------
 
 /// Ранг аккаунта после ранговой игры — для столбца «ранг после игры» в окне «Все игры».
@@ -533,6 +564,23 @@ mod tests {
         let steps = steps(&history, Queue::Solo);
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].1.taken_at, now - DAY, "новые первыми");
+    }
+
+    #[test]
+    fn lp_averages_count_only_single_games() {
+        let step = |lp, wins, losses| Progress { lp, wins, losses };
+        let steps = [
+            step(21, 1, Some(0)),
+            step(19, 1, None), // поражения скрыты, но победа одна
+            step(-18, 0, Some(1)),
+            step(41, 2, Some(0)), // две игры подряд — не учитываем
+            step(-16, 0, Some(1)),
+            step(-30, 0, None), // сколько поражений — неизвестно
+        ];
+        assert_eq!(steps[3].step_games(), StepGames::Several);
+        assert_eq!(steps[5].step_games(), StepGames::Several);
+        assert_eq!(lp_averages(&steps), (Some((20, 2)), Some((-17, 2))));
+        assert_eq!(lp_averages(&[]), (None, None));
     }
 
     #[test]

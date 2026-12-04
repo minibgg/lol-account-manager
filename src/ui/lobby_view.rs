@@ -123,10 +123,10 @@ fn table_head(ui: &mut egui::Ui, headers: &[&str], columns: &[f32]) {
     ui.add_space(4.0);
 }
 
-/// Строка таблицы, по которой можно щёлкнуть. `notes` — пояснения к пометкам (встречи,
-/// смурф) для подсказки. Щелчок: если вы уже играли с ним — меню с общими играми
-/// (пункт открывает «Подробности игры») и профилем на op.gg; иначе — сразу op.gg.
-/// Возвращает (место строки, наведена ли).
+/// Строка таблицы, по которой можно щёлкнуть. `notes` — пояснения к пометкам (смурф и
+/// т. п.) для подсказки. Если вы уже играли с ним — при наведении таблица общих игр,
+/// по щелчку она же в меню: щелчок по игре открывает «Подробности игры», внизу — op.gg.
+/// Без общих игр щелчок сразу открывает op.gg. Возвращает (место строки, наведена ли).
 fn link_row(
     ui: &mut egui::Ui,
     region: Option<Region>,
@@ -139,58 +139,179 @@ fn link_row(
         (Some(region), Some(id)) => Some(lobby::opgg_profile_url(region, id)),
         _ => None,
     };
-    let games = met.map_or(&[][..], |m| &m.recent[..]);
-    let sense = if link.is_some() || !games.is_empty() { Sense::click() } else { Sense::hover() };
+    let met = met.filter(|m| !m.recent.is_empty());
+    let sense = if link.is_some() || met.is_some() { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), sense);
-    let mut hint = notes.join("\n\n");
-    let click_hint = match (games.is_empty(), link.is_some()) {
-        (false, true) => "Щелчок — открыть общую игру или профиль на op.gg",
-        (false, false) => "Щелчок — открыть общую игру",
-        (true, true) => "Щелчок — профиль на op.gg",
-        (true, false) => "",
-    };
-    if click_hint.is_empty() {
-        if !hint.is_empty() {
-            response.on_hover_text(hint);
-        }
-        return (rect, false);
-    }
-    if !hint.is_empty() {
-        hint.push_str("\n\n");
-    }
-    hint.push_str(click_hint);
-    let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
-    let hovered = response.hovered();
-    if games.is_empty() {
-        if response.clicked()
-            && let Some(url) = link
-        {
+    let hint = notes.join("\n\n");
+
+    let Some(met) = met else {
+        // Общих игр нет: обычная подсказка, щелчок — профиль на op.gg.
+        let Some(url) = link else {
+            if !hint.is_empty() {
+                response.on_hover_text(hint);
+            }
+            return (rect, false);
+        };
+        let hint = if hint.is_empty() {
+            "Щелчок — профиль на op.gg".to_string()
+        } else {
+            format!("{hint}\n\nЩелчок — профиль на op.gg")
+        };
+        let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
+        if response.clicked() {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             *action = LobbyAction::OpenedProfile;
         }
-        return (rect, hovered);
-    }
+        return (rect, response.hovered());
+    };
+
     let now = unix_now();
-    egui::Popup::menu(&response).show(|ui| {
-        let font = theme::mono(12.0);
-        ui.label(RichText::new("общие игры — щелчок откроет подробности").font(font.clone()).color(theme::TEXT_HINT));
-        for game in games {
-            let color = if game.won { theme::GREEN_TEXT } else { theme::RED_TEXT };
-            let text = RichText::new(game.line(now)).font(font.clone()).color(color);
-            if ui.add(egui::Button::new(text).frame(false)).clicked() {
-                *action = LobbyAction::OpenMatch(Box::new(game.clone()));
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    let mut response = response.on_hover_cursor(CursorIcon::PointingHand);
+    // Пока меню открыто, та же таблица в подсказке только мешала бы.
+    if !open {
+        response = response.on_hover_ui(|ui| {
+            ui.set_width(MET_WIDTH);
+            met_panel(ui, met, now, false);
+            for note in notes {
+                ui.add_space(6.0);
+                ui.label(RichText::new(note).font(theme::mono(11.5)).color(theme::AMBER_TEXT));
             }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("щелчок — выбрать игру и открыть подробности")
+                    .font(theme::mono(11.0))
+                    .color(theme::TEXT_HINT),
+            );
+        });
+    }
+    let hovered = response.hovered();
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_width(MET_WIDTH);
+        if let Some(game) = met_panel(ui, met, now, true) {
+            *action = LobbyAction::OpenMatch(Box::new(game.clone()));
         }
-        if let Some(url) = &link {
-            ui.separator();
-            let text = RichText::new("профиль на op.gg").font(font.clone()).color(theme::TEXT);
-            if ui.add(egui::Button::new(text).frame(false)).clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
-                *action = LobbyAction::OpenedProfile;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("щелчок по игре — подробности")
+                    .font(theme::mono(11.0))
+                    .color(theme::TEXT_HINT),
+            );
+            if let Some(url) = &link {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let text = RichText::new("профиль на op.gg ↗").font(theme::mono(11.5)).color(theme::ACCENT_TEXT);
+                    if ui.add(egui::Button::new(text).frame(false)).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
+                        *action = LobbyAction::OpenedProfile;
+                    }
+                });
+            }
+        });
+    });
+    (rect, hovered)
+}
+
+/// Ширина таблицы общих игр (подсказка и меню строки лобби).
+const MET_WIDTH: f32 = 770.0;
+/// Цветная полоска слева и отступ после неё.
+const MET_BAR: f32 = 12.0;
+/// Колонки: когда, исход, сторона, он, вы, аккаунт; дальше — режим.
+const MET_COLUMNS: [f32; 6] = [84.0, 80.0, 62.0, 118.0, 164.0, 140.0];
+const MET_HEADERS: [&str; 7] = ["когда", "исход", "", "он на", "вы на", "ваш аккаунт", "режим"];
+const MET_ROW_HEIGHT: f32 = 24.0;
+
+/// Итог «↺3 уже встречались · вместе 2 (побед 1) · против 1 (побед 0)» и таблица общих
+/// игр. `clickable` — строки нажимаются (меню по щелчку); в подсказке — только смотреть.
+/// Возвращает игру, по которой щёлкнули.
+fn met_panel<'a>(ui: &mut egui::Ui, met: &'a Encounters, now: i64, clickable: bool) -> Option<&'a MetGame> {
+    let mut summary = vec![
+        (format!("{} ", met.mark()), theme::AMBER_TEXT),
+        (format!("уже встречались: {}", lobby::games_count(met.games())), theme::TEXT),
+    ];
+    if met.with > 0 {
+        summary.push((format!(" · вместе {} (побед {})", met.with, met.with_wins), theme::TEXT_MUTED));
+    }
+    if met.against > 0 {
+        summary.push((format!(" · против {} (побед {})", met.against, met.against_wins), theme::TEXT_MUTED));
+    }
+    let summary: Vec<(&str, Color32)> = summary.iter().map(|(t, c)| (t.as_str(), *c)).collect();
+    ui.label(job(&summary, &theme::mono(FONT)));
+    ui.add_space(6.0);
+
+    let font = theme::mono(11.5);
+    let (head, _) = ui.allocate_exact_size(vec2(MET_WIDTH, 18.0), Sense::hover());
+    let painter = ui.painter();
+    let mut x = head.left() + MET_BAR;
+    for (index, title) in MET_HEADERS.iter().enumerate() {
+        painter.text(pos2(x, head.center().y), egui::Align2::LEFT_CENTER, *title, font.clone(), theme::TEXT_HINT);
+        x += MET_COLUMNS.get(index).copied().unwrap_or(0.0);
+    }
+    painter.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, theme::BORDER));
+
+    let mut picked = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.add_space(2.0);
+        for game in &met.recent {
+            let sense = if clickable { Sense::click() } else { Sense::hover() };
+            let (rect, response) = ui.allocate_exact_size(vec2(MET_WIDTH, MET_ROW_HEIGHT), sense);
+            met_row(ui, rect, game, now, clickable && response.hovered());
+            if clickable && response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                picked = Some(game);
             }
         }
     });
-    (rect, hovered)
+    let total = met.games() as usize;
+    if total > met.recent.len() {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("показаны последние {} из {total}", met.recent.len()))
+                .font(font)
+                .color(theme::TEXT_HINT),
+        );
+    }
+    picked
+}
+
+/// Строка общей игры: «▌ 5 дн. назад  победа  против  ари  экко 7/2/5  Main#RU1  ранговая».
+fn met_row(ui: &egui::Ui, rect: Rect, game: &MetGame, now: i64, hovered: bool) {
+    let summary = &game.summary;
+    let (result, result_color, tint) = if summary.remake {
+        ("ремейк", theme::TEXT_MUTED, theme::TEXT_HINT)
+    } else if game.won {
+        ("победа", theme::GREEN_TEXT, theme::GREEN)
+    } else {
+        ("поражение", theme::RED_TEXT, theme::RED)
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2, theme::alpha(tint, if hovered { 40 } else { 16 }));
+    painter.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 0, tint);
+
+    let side = if game.same_team { ("вместе", theme::TEXT) } else { ("против", theme::AMBER_TEXT) };
+    let him = if game.champion.is_empty() { "—".to_string() } else { game.champion.to_lowercase() };
+    let mine = if summary.me.champion.is_empty() { "?".to_string() } else { summary.me.champion.to_lowercase() };
+    let cells: [Vec<(String, Color32)>; 7] = [
+        vec![(lobby::days_ago(summary.played_at, now), theme::TEXT_MUTED)],
+        vec![(result.to_string(), result_color)],
+        vec![(side.0.to_string(), side.1)],
+        vec![(him, theme::TEXT)],
+        vec![(mine, theme::TEXT), (format!(" {}", summary.kda()), theme::TEXT_MUTED)],
+        vec![(game.account.clone(), theme::TEXT_MUTED)],
+        vec![(summary.queue_label().to_lowercase(), theme::TEXT_HINT)],
+    ];
+    let font = theme::mono(11.5);
+    let mut x = rect.left() + MET_BAR;
+    for (index, parts) in cells.iter().enumerate() {
+        let width = MET_COLUMNS.get(index).copied().unwrap_or(rect.right() - x);
+        // Длинный ник или название режима обрезаем по своей колонке.
+        let clip = Rect::from_x_y_ranges(x..=(x + width - 6.0), rect.y_range());
+        let parts: Vec<(&str, Color32)> = parts.iter().map(|(t, c)| (t.as_str(), *c)).collect();
+        let cell_painter = painter.with_clip_rect(clip);
+        let galley = cell_painter.layout_job(job(&parts, &font));
+        cell_painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, theme::TEXT);
+        x += width;
+    }
 }
 
 /// Таблица противников.
@@ -210,16 +331,9 @@ fn enemy_table(ui: &mut egui::Ui, enemies: &[EnemyPlayer], region: Option<Region
 /// Пояснения к пометкам строки — для подсказки при наведении.
 fn notes(met: Option<&Encounters>, smurf: Option<&str>) -> Vec<String> {
     let mut notes = Vec::new();
-    if let Some(met) = met {
-        let now = unix_now();
-        let mut text = met.describe(now);
-        if !met.recent.is_empty() {
-            text.push_str("\n\nОбщие игры:");
-            for game in &met.recent {
-                text.push_str(&format!("\n• {}", game.line(now)));
-            }
-        }
-        notes.push(text);
+    // С общими играми встречи показывает таблица (см. `met_panel`), без них — текст.
+    if let Some(met) = met.filter(|m| m.recent.is_empty()) {
+        notes.push(met.describe(unix_now()));
     }
     if let Some(smurf) = smurf {
         notes.push(format!("{smurf} Это только догадка по цифрам."));

@@ -272,24 +272,8 @@ pub struct MetGame {
     pub summary: MatchSummary,
 }
 
-impl MetGame {
-    /// «5 дн. назад · против · победа · он на Ари · вы на Экко (Main#RU1) · ранговая».
-    pub fn line(&self, now: i64) -> String {
-        let side = if self.same_team { "вместе" } else { "против" };
-        let result = if self.won { "победа" } else { "поражение" };
-        let mut parts = vec![days_ago(self.summary.played_at, now), side.to_string(), result.to_string()];
-        if !self.champion.is_empty() {
-            parts.push(format!("он на {}", self.champion));
-        }
-        let mine = if self.summary.me.champion.is_empty() { "?" } else { &self.summary.me.champion };
-        parts.push(format!("вы на {mine} ({})", self.account));
-        parts.push(self.summary.queue_label().to_lowercase());
-        parts.join(" · ")
-    }
-}
-
 /// «сегодня», «вчера», «5 дн. назад».
-fn days_ago(at: i64, now: i64) -> String {
+pub fn days_ago(at: i64, now: i64) -> String {
     match (now - at).max(0) / 86_400 {
         0 => "сегодня".to_string(),
         1 => "вчера".to_string(),
@@ -949,8 +933,9 @@ mod tests {
         let ids: Vec<&str> = met.recent.iter().map(|g| g.summary.id.as_str()).collect();
         assert_eq!(ids.len(), MET_GAMES_SHOWN);
         assert_eq!(ids[..3], ["RU_14", "RU_13", "RU_12"]);
-        let line = met.recent[0].line(114 + 86_400 * 2);
-        assert!(line.starts_with("2 дн. назад · вместе · победа · он на чемп 114"), "{line}");
+        let first = &met.recent[0];
+        assert!(first.same_team && first.won && first.champion == "чемп 114", "{first:?}");
+        assert_eq!(days_ago(first.summary.played_at, 114 + 86_400 * 2), "2 дн. назад");
     }
 
     #[test]

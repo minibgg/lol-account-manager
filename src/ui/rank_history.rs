@@ -1,10 +1,10 @@
 //! История ранга в интерфейсе: «+34» и мини-график на строке аккаунта, график при
 //! наведении на ранг и окно «История ранга» (щелчок по рангу).
 
-use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 
-use crate::history::{self, APEX_BASE, DAY, Progress, Queue, RankPoint};
-use crate::riot::RankedStats;
+use crate::history::{self, APEX_BASE, DAY, Progress, Queue, RankPoint, StepGames};
+use crate::riot::{MatchSummary, RankedStats};
 use crate::storage::{Account, AccountId, unix_now};
 use crate::ui::account_card;
 use crate::ui::format;
@@ -325,13 +325,244 @@ pub fn chart(
     }
 }
 
+// ----- График «LP за игру» -----------------------------------------------------------
+
+/// Одно изменение ранга на графике «LP за игру».
+struct LpBar<'a> {
+    point: &'a RankPoint,
+    progress: Progress,
+    /// Повышение (true) или понижение (false) дивизиона; `None` — дивизион тот же.
+    promotion: Option<bool>,
+    /// Игра, давшая это изменение, если она одна и есть среди последних игр аккаунта.
+    game: Option<&'a MatchSummary>,
+}
+
+/// Игра, закончившаяся между двумя записями истории, — если она там ровно одна.
+fn single_game(games: &[MatchSummary], queue: Queue, from: i64, to: i64) -> Option<&MatchSummary> {
+    let mut found = games.iter().filter(|g| {
+        let ended = g.played_at + i64::from(g.duration_secs);
+        !g.remake && Queue::from_queue_id(g.queue_id) == Some(queue) && ended > from && ended <= to
+    });
+    let game = found.next()?;
+    found.next().is_none().then_some(game)
+}
+
+/// Штриховка — изменение сразу за несколько игр.
+fn hatched(painter: &egui::Painter, rect: Rect, color: Color32) {
+    painter.rect_filled(rect, 2, alpha(color, 90));
+    let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    let mut offset = -rect.height();
+    while offset < rect.width() {
+        clipped.line_segment(
+            [pos2(rect.left() + offset, rect.bottom()), pos2(rect.left() + offset + rect.height(), rect.top())],
+            Stroke::new(1.5, color),
+        );
+        offset += 5.0;
+    }
+}
+
+/// Столбики «сколько LP дали или сняли» по каждому изменению ранга за период, по порядку:
+/// вверх — зелёные, вниз — красные; пунктир — среднее за победу и за поражение;
+/// штриховка — несколько игр сразу; золотая черта на конце — повышение. Под графиком — легенда.
+fn lp_chart(ui: &mut egui::Ui, history: &[RankPoint], games: &[MatchSummary], queue: Queue, since: i64, size: Vec2) {
+    const LABELS: f32 = 44.0;
+    const AXIS: f32 = 18.0;
+    const LEGEND: f32 = 22.0;
+    let (rect, response) = ui.allocate_exact_size(size + vec2(0.0, LEGEND), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let plot = Rect::from_min_max(
+        pos2(rect.left() + LABELS, rect.top() + 4.0),
+        pos2(rect.right() - 6.0, rect.top() + size.y - AXIS),
+    );
+    painter.rect_filled(plot, 6, white(4));
+
+    let mut bars: Vec<LpBar> = history::steps(history, queue)
+        .into_iter()
+        .rev()
+        .filter(|(_, point)| point.taken_at >= since)
+        .map(|(previous, point)| {
+            let change = history::RankChange {
+                queue,
+                before: Some(previous.stats.clone()),
+                after: point.stats.clone(),
+            };
+            LpBar {
+                point,
+                progress: Progress::between(&previous.stats, &point.stats),
+                promotion: change.promotion(),
+                game: single_game(games, queue, previous.taken_at, point.taken_at),
+            }
+        })
+        .collect();
+    if bars.is_empty() {
+        painter.text(
+            plot.center(),
+            Align2::CENTER_CENTER,
+            "Пока нет изменений за этот период",
+            FontId::proportional(12.0),
+            theme::TEXT_HINT,
+        );
+        return;
+    }
+    // Не тоньше 6 px на столбик: если все не помещаются — только последние.
+    let fit = ((plot.width() / 6.0) as usize).max(1);
+    if bars.len() > fit {
+        bars = bars.split_off(bars.len() - fit);
+    }
+
+    let progresses: Vec<Progress> = bars.iter().map(|b| b.progress.clone()).collect();
+    let (win, loss) = history::lp_averages(&progresses);
+    // Шкала — круглыми десятками, симметрично вокруг нуля.
+    let max = bars.iter().map(|b| b.progress.lp.abs()).max().unwrap_or(0).max(10);
+    let max = (max + 9) / 10 * 10;
+    let zero = plot.center().y;
+    let y = |lp: i32| zero - lp as f32 / max as f32 * (plot.height() / 2.0 - 4.0);
+    for (value, text) in [(max, format!("+{max}")), (0, "0".to_string()), (-max, format!("−{max}"))] {
+        painter.text(
+            pos2(plot.left() - 8.0, y(value)),
+            Align2::RIGHT_CENTER,
+            text,
+            FontId::proportional(10.5),
+            theme::TEXT_HINT,
+        );
+    }
+    painter.hline(plot.x_range(), zero, Stroke::new(1.0, white(46)));
+    for (average, line, text_color, below) in [
+        (win, theme::GREEN, theme::GREEN_TEXT, false),
+        (loss, theme::RED, theme::RED_TEXT, true),
+    ] {
+        let Some((lp, _)) = average else {
+            continue;
+        };
+        let at = y(lp);
+        painter.extend(egui::Shape::dashed_line(
+            &[pos2(plot.left(), at), pos2(plot.right(), at)],
+            Stroke::new(1.0, alpha(line, 115)),
+            4.0,
+            3.0,
+        ));
+        let (anchor, shift) = if below { (Align2::RIGHT_TOP, 2.0) } else { (Align2::RIGHT_BOTTOM, -2.0) };
+        painter.text(
+            pos2(plot.right() - 4.0, at + shift),
+            anchor,
+            format!("ср. {}", short_lp(lp)),
+            FontId::proportional(10.0),
+            text_color,
+        );
+    }
+
+    let step = plot.width() / bars.len() as f32;
+    let width = (step * 0.6).clamp(3.0, 16.0);
+    let pointer = response.hover_pos().filter(|p| plot.x_range().contains(p.x));
+    let mut hovered = None;
+    for (index, bar) in bars.iter().enumerate() {
+        let x = plot.left() + step * (index as f32 + 0.5);
+        let lp = bar.progress.lp;
+        // ±0 — тонкая черта, чтобы изменение без LP тоже было видно.
+        let (top, bottom) = if lp >= 0 { (y(lp).min(zero - 2.0), zero) } else { (zero, y(lp).max(zero + 2.0)) };
+        let bar_rect = Rect::from_x_y_ranges(x - width / 2.0..=x + width / 2.0, top..=bottom);
+        let color = match lp {
+            1.. => theme::GREEN,
+            0 => theme::TEXT_MUTED,
+            _ => theme::RED,
+        };
+        if bar.progress.step_games() == StepGames::Several {
+            hatched(&painter, bar_rect, color);
+        } else {
+            painter.rect_filled(bar_rect, 2, color);
+        }
+        if bar.promotion == Some(true) {
+            let cap = if lp >= 0 { bar_rect.top() } else { bar_rect.bottom() };
+            painter.hline(bar_rect.x_range(), cap, Stroke::new(2.0, theme::ACCENT));
+        }
+        if pointer.is_some_and(|p| (p.x - x).abs() <= step / 2.0) {
+            hovered = Some((bar, x, bar_rect));
+        }
+    }
+
+    // Время первого и последнего столбика (столбики идут по порядку, а не по времени).
+    if let (Some(first), Some(last)) = (bars.first(), bars.last()) {
+        let font = FontId::proportional(10.0);
+        let axis_y = plot.bottom() + 4.0;
+        painter.text(pos2(plot.left(), axis_y), Align2::LEFT_TOP, format::relative_time(first.point.taken_at), font.clone(), theme::TEXT_HINT);
+        painter.text(pos2(plot.right(), axis_y), Align2::RIGHT_TOP, format::relative_time(last.point.taken_at), font, theme::TEXT_HINT);
+    }
+
+    // Легенда.
+    let legend_y = rect.bottom() - LEGEND / 2.0;
+    let mut x = plot.left();
+    for (kind, text) in [(0, "одна игра"), (1, "несколько игр подряд (приложение было закрыто)"), (2, "повышение")] {
+        let swatch = Rect::from_center_size(pos2(x + 5.0, legend_y), vec2(10.0, 10.0));
+        match kind {
+            0 => {
+                painter.rect_filled(swatch, 2, theme::GREEN);
+            }
+            1 => hatched(&painter, swatch, theme::GREEN),
+            _ => {
+                painter.hline(swatch.x_range(), legend_y, Stroke::new(2.0, theme::ACCENT));
+            }
+        }
+        let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(11.0), theme::TEXT_MUTED);
+        let text_width = galley.size().x;
+        painter.galley(pos2(x + 16.0, legend_y - galley.size().y / 2.0), galley, theme::TEXT_MUTED);
+        x += 16.0 + text_width + 18.0;
+    }
+
+    // Наведение: столбик под курсором — рамка, черта и подсказка.
+    let Some((bar, x, bar_rect)) = hovered else {
+        return;
+    };
+    painter.vline(x, plot.y_range(), Stroke::new(1.0, white(40)));
+    painter.rect_stroke(bar_rect.expand(2.0), 3, Stroke::new(1.0, theme::ACCENT_LIGHT), StrokeKind::Outside);
+    response.on_hover_ui_at_pointer(|ui| {
+        let stats = &bar.point.stats;
+        ui.label(
+            RichText::new(format!("{} · {} LP", stats.rank_label(), stats.lp))
+                .size(12.0)
+                .semibold()
+                .color(theme::tier_color(Some(stats.tier))),
+        );
+        let what = match bar.progress.step_games() {
+            StepGames::Win => "победа".to_string(),
+            StepGames::Loss => "поражение".to_string(),
+            StepGames::Several => format!("{} подряд", bar.progress.record()),
+        };
+        ui.label(
+            RichText::new(format!("{} · {what}", history::signed_lp(bar.progress.lp)))
+                .size(11.5)
+                .color(lp_color(bar.progress.lp)),
+        );
+        if let Some(game) = bar.game {
+            ui.label(RichText::new(format!("{} · {}", game.me.champion, game.kda())).size(11.0).color(theme::TEXT_MUTED));
+        }
+        match bar.promotion {
+            Some(true) => {
+                ui.label(RichText::new("Повышение").size(11.0).color(theme::ACCENT_TEXT));
+            }
+            Some(false) => {
+                ui.label(RichText::new("Понижение").size(11.0).color(theme::RED_TEXT));
+            }
+            None => {}
+        }
+        ui.label(RichText::new(format::relative_time(bar.point.taken_at)).size(11.0).color(theme::TEXT_MUTED));
+    });
+}
+
 // ----- Окно «История ранга» ---------------------------------------------------------
+
+/// Что показывает окно истории: ранг по времени или сколько LP давали за каждую игру.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartView {
+    Rank,
+    Lp,
+}
 
 /// Открытое окно истории.
 pub struct HistoryDialog {
     pub account: AccountId,
     pub queue: Queue,
     pub period: Period,
+    pub view: ChartView,
 }
 
 impl HistoryDialog {
@@ -340,6 +571,7 @@ impl HistoryDialog {
             account,
             queue,
             period: Period::Month,
+            view: ChartView::Rank,
         }
     }
 
@@ -353,6 +585,8 @@ impl HistoryDialog {
                 close = self.header(ui, account, images);
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
+                    let views = [Segment::new(ChartView::Rank, "Ранг"), Segment::new(ChartView::Lp, "LP за игру")];
+                    widgets::segmented(ui, "history_view", &mut self.view, &views, 30.0);
                     let queues = Queue::ALL.map(|q| Segment::new(q, q.label()));
                     widgets::segmented(ui, "history_queue", &mut self.queue, &queues, 30.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -366,14 +600,23 @@ impl HistoryDialog {
                 let since = now - self.period.days() * DAY;
                 let history = &account.history;
                 let current = account.cache.as_ref().and_then(|c| self.queue.stats(&c.ranked));
-                stat_tiles(ui, history, self.queue, since, current);
+                match self.view {
+                    ChartView::Rank => stat_tiles(ui, history, self.queue, since, current),
+                    ChartView::Lp => lp_tiles(ui, history, self.queue, since),
+                }
                 ui.add_space(12.0);
                 // Окно приложения может быть низким: график и список делят то, что осталось
                 // после заголовка, переключателей и плиток (~300 px).
                 let room = (ctx.content_rect().height() - 300.0).max(180.0);
                 let chart_height = (room * 0.6).clamp(120.0, 230.0);
                 let list_height = (room - chart_height - 40.0).clamp(60.0, 170.0);
-                chart(ui, history, self.queue, since, now, vec2(DIALOG_WIDTH, chart_height), true);
+                match self.view {
+                    ChartView::Rank => chart(ui, history, self.queue, since, now, vec2(DIALOG_WIDTH, chart_height), true),
+                    ChartView::Lp => {
+                        let games = account.cache.as_ref().and_then(|c| c.matches.as_deref()).unwrap_or(&[]);
+                        lp_chart(ui, history, games, self.queue, since, vec2(DIALOG_WIDTH, chart_height));
+                    }
+                }
                 ui.add_space(14.0);
                 changes_list(ui, history, self.queue, since, list_height);
             });
@@ -412,8 +655,6 @@ impl HistoryDialog {
 
 /// Четыре плитки: изменение LP, игры, пик и текущий ранг.
 fn stat_tiles(ui: &mut egui::Ui, history: &[RankPoint], queue: Queue, since: i64, current: Option<&RankedStats>) {
-    const GAP: f32 = 10.0;
-    let width = (DIALOG_WIDTH - GAP * 3.0) / 4.0;
     let progress = history::progress_since(history, queue, since);
     // Пик: самая высокая точка за период (вместе с рангом на его начало).
     let peak = history
@@ -457,6 +698,50 @@ fn stat_tiles(ui: &mut egui::Ui, history: &[RankPoint], queue: Queue, since: i64
             None => ("Сейчас", "Без ранга".into(), theme::TEXT_MUTED, String::new()),
         },
     ];
+    tile_row(ui, tiles);
+}
+
+/// Четыре плитки для «LP за игру»: в среднем за победу и за поражение, итог, перекос.
+fn lp_tiles(ui: &mut egui::Ui, history: &[RankPoint], queue: Queue, since: i64) {
+    let steps: Vec<Progress> = history::steps(history, queue)
+        .into_iter()
+        .filter(|(_, point)| point.taken_at >= since)
+        .map(|(previous, point)| Progress::between(&previous.stats, &point.stats))
+        .collect();
+    let (win, loss) = history::lp_averages(&steps);
+    let average = |title, value: Option<(i32, u32)>| match value {
+        Some((lp, games)) => (title, history::signed_lp(lp), lp_color(lp), format!("в среднем, {}", crate::lobby::games_count(games))),
+        None => (title, "—".to_string(), theme::TEXT_MUTED, "нет отдельных игр".to_string()),
+    };
+    let progress = history::progress_since(history, queue, since);
+    let tiles: [(&str, String, Color32, String); 4] = [
+        average("За победу", win),
+        average("За поражение", loss),
+        match &progress {
+            Some(p) => ("Итог", history::signed_lp(p.lp), lp_color(p.lp), format!("{} за период", p.record())),
+            None => ("Итог", "±0 LP".into(), theme::TEXT_MUTED, "без изменений".into()),
+        },
+        // Перекос: за победу дают больше, чем снимают за поражение, — обычно MMR выше ранга.
+        match (win, loss) {
+            (Some((win, _)), Some((loss, _))) => {
+                let skew = win + loss;
+                let sub = match skew {
+                    0 => "поровну",
+                    1.. => "MMR, похоже, выше ранга",
+                    _ => "MMR, похоже, ниже ранга",
+                };
+                ("Перекос", history::signed_lp(skew), lp_color(skew), sub.into())
+            }
+            _ => ("Перекос", "—".into(), theme::TEXT_MUTED, "мало игр".into()),
+        },
+    ];
+    tile_row(ui, tiles);
+}
+
+/// Ряд из четырёх плиток «заголовок / значение / подпись».
+fn tile_row(ui: &mut egui::Ui, tiles: [(&str, String, Color32, String); 4]) {
+    const GAP: f32 = 10.0;
+    let width = (DIALOG_WIDTH - GAP * 3.0) / 4.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
         for (title, value, color, sub) in tiles {
@@ -552,4 +837,42 @@ fn change_row(ui: &mut egui::Ui, previous: &RankPoint, point: &RankPoint) {
             );
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::riot::{Division, Tier};
+
+    /// График «LP за игру» рисуется без паники: пустой, с одной игрой и с повышением.
+    #[test]
+    fn lp_chart_draws() {
+        let now = unix_now();
+        let point = |at: i64, division, lp, wins, losses| RankPoint {
+            queue: Queue::Solo,
+            taken_at: now - at,
+            stats: RankedStats {
+                tier: Tier::Gold,
+                division,
+                lp,
+                wins,
+                losses: Some(losses),
+            },
+        };
+        let history = vec![
+            point(5 * DAY, Division::Three, 80, 10, 10),
+            point(4 * DAY, Division::Two, 1, 11, 10),
+            point(3 * DAY, Division::Two, 0, 11, 11),
+            point(2 * DAY, Division::Two, 40, 13, 11),
+        ];
+        assert_eq!(history::steps(&history, Queue::Solo).len(), 3);
+        let ctx = egui::Context::default();
+        for history in [&history[..], &history[..0]] {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                lp_tiles(ui, history, Queue::Solo, now - 30 * DAY);
+                lp_chart(ui, history, &[], Queue::Solo, now - 30 * DAY, vec2(DIALOG_WIDTH, 200.0));
+            })
+            .drop_without_applying_deltas();
+        }
+    }
 }
