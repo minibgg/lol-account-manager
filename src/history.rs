@@ -247,9 +247,12 @@ impl Progress {
     }
 }
 
-/// Средние LP за одну победу и за одно поражение — (среднее, сколько игр учтено).
+/// Среднее LP и сколько игр в нём учтено; `None` — таких игр не было.
+pub type LpAverage = Option<(i32, u32)>;
+
+/// Средние LP за одну победу и за одно поражение.
 /// Изменения сразу за несколько игр не учитываются: в них не разделить, что за что.
-pub fn lp_averages(steps: &[Progress]) -> (Option<(i32, u32)>, Option<(i32, u32)>) {
+pub fn lp_averages(steps: &[Progress]) -> (LpAverage, LpAverage) {
     let average = |kind: StepGames| {
         let lps: Vec<i32> = steps.iter().filter(|p| p.step_games() == kind).map(|p| p.lp).collect();
         let n = lps.len() as u32;
