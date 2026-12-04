@@ -161,24 +161,108 @@ pub fn pick_rank(queues: &RankedQueues, prefer_flex: bool) -> Option<(&RankedSta
     }
 }
 
-const COL_ICON: f32 = 30.0;
-const COL_NAME: f32 = 150.0;
-const COL_RANK: f32 = 96.0;
-const COL_KDA: f32 = 104.0;
-const COL_DAMAGE: f32 = 124.0;
-const COL_GOLD: f32 = 62.0;
-const COL_CS: f32 = 70.0;
-const ITEM_SIZE: f32 = 20.0;
-const DIALOG_WIDTH: f32 = 868.0;
+/// Ширина окна: не шире этого и не шире окна приложения (минимум — 940 px).
+const DIALOG_WIDTH: f32 = 860.0;
+/// Левая колонка шапки: иконка, результат, режим, предметы.
+const HERO_LEFT: f32 = 220.0;
+/// Высота строки игрока в списках команд.
+const ROW_HEIGHT: f32 = 40.0;
+/// Полоски урона: своя команда — синие, соперники — оранжево-красные.
+const TEAM_BLUE: Color32 = Color32::from_rgb(0x5B, 0x9B, 0xE6);
+const TEAM_RED: Color32 = Color32::from_rgb(0xE5, 0x73, 0x4B);
+
+/// Цифры «моей игры» для шапки и меток. Без подробностей (ещё грузятся) — только то,
+/// что есть в краткой записи игры.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MyGame {
+    /// Участие в убийствах команды, %, и (мои убийства + помощь, убийства команды).
+    pub kill_share: Option<(f32, u32, u32)>,
+    /// Доля урона и золота команды, %.
+    pub damage_share: Option<f32>,
+    pub gold_share: Option<f32>,
+    /// Лучший KDA среди всех 10 игроков.
+    pub best_kda: bool,
+    /// Особые моменты: «Больше всех урона в игре», «Тройное убийство»…
+    pub highlights: Vec<String>,
+}
+
+impl MyGame {
+    pub fn new(me: &PlayerStats, details: Option<&MatchDetails>) -> Self {
+        let mut game = Self {
+            kill_share: None,
+            damage_share: None,
+            gold_share: None,
+            best_kda: false,
+            highlights: Vec::new(),
+        };
+        let Some(details) = details else {
+            game.highlights.extend(me.multikill_label().map(str::to_string));
+            return game;
+        };
+        let everyone: Vec<&PlayerLine> = details.teams.iter().flat_map(|t| &t.players).collect();
+        let Some(mine) = details.teams.iter().find(|t| t.is_mine()) else {
+            return game;
+        };
+        let team_kills = mine.kills();
+        let team_damage: u32 = mine.players.iter().map(|p| p.stats.damage).sum();
+        let team_gold: u32 = mine.players.iter().map(|p| p.stats.gold).sum();
+        let percent = |part: u32, whole: u32| (whole > 0).then(|| part as f32 * 100.0 / whole as f32);
+        game.kill_share = percent(me.kills + me.assists, team_kills).map(|p| (p, me.kills + me.assists, team_kills));
+        game.damage_share = percent(me.damage, team_damage);
+        game.gold_share = percent(me.gold, team_gold);
+        game.best_kda = everyone.iter().all(|p| p.is_me || p.stats.kda_ratio() <= me.kda_ratio());
+
+        if me.damage > 0 && everyone.iter().all(|p| p.is_me || p.stats.damage < me.damage) {
+            game.highlights.push("Больше всех урона в игре".into());
+        }
+        game.highlights.extend(me.multikill_label().map(str::to_string));
+        if mine.players.len() > 1 && mine.players.iter().all(|p| p.is_me || p.stats.deaths > me.deaths) {
+            game.highlights.push("Меньше всех смертей в команде".into());
+        }
+        // Оппонент по линии — соперник на той же позиции.
+        let opponent = (!me.position.is_empty())
+            .then(|| {
+                details
+                    .teams
+                    .iter()
+                    .filter(|t| !t.is_mine())
+                    .flat_map(|t| &t.players)
+                    .find(|p| p.stats.position == me.position)
+            })
+            .flatten();
+        if let Some(opponent) = opponent {
+            let diff = me.gold as i64 - opponent.stats.gold as i64;
+            if diff.abs() >= 500 {
+                let sign = if diff > 0 { '+' } else { '−' };
+                game.highlights.push(format!("{sign}{:.1}k золота против оппонента по линии", diff.abs() as f32 / 1000.0));
+            }
+        }
+        game
+    }
+}
+
+/// «мид», «лес»… по позиции из записи игры; пусто — неизвестна.
+fn position_label(position: &str) -> Option<String> {
+    crate::lobby::Position::from_lcu(position).map(|p| p.label().to_lowercase())
+}
 
 impl MatchDialog {
     pub fn show(&self, ctx: &egui::Context, images: &ImageStore, ranks: Ranks<'_>) -> DialogAction {
         let mut action = DialogAction::None;
+        let screen = ctx.content_rect();
+        // Окно приложения бывает и 940×540: окно игры по ширине подстраивается под него,
+        // а метки и команды прокручиваются в том, что осталось под шапкой.
+        let width = DIALOG_WIDTH.min(screen.width() - 60.0).max(600.0);
         let modal = egui::Modal::new(egui::Id::unique("match_details"))
             .frame(theme::dialog_frame())
             .show(ctx, |ui| {
-                ui.set_width(DIALOG_WIDTH);
-                if self.header(ui, images) {
+                ui.set_width(width);
+                let details = self.details.as_ref().and_then(|d| d.as_ref().ok());
+                let me = details
+                    .and_then(|d| d.teams.iter().flat_map(|t| &t.players).find(|p| p.is_me))
+                    .map_or(&self.summary.me, |p| &p.stats);
+                let game = MyGame::new(me, details);
+                if self.hero(ui, images, me, &game) {
                     action = DialogAction::Close;
                 }
                 ui.add_space(12.0);
@@ -202,17 +286,19 @@ impl MatchDialog {
                         }
                     }
                     Some(Ok(details)) => {
-                        // Окно приложения может быть низким — тогда команды прокручиваются.
                         // Высоту задаём явно: иначе область прокрутки берёт место, которое
                         // осталось в окне с прошлого кадра (пока шла загрузка, окно было
                         // маленьким) — и остаётся полоской. `min_scrolled_height` заставляет
                         // её вырасти до `height`, `auto_shrink` — не больше содержимого.
-                        let height = (ctx.content_rect().height() - 190.0).max(160.0);
+                        let height = (screen.height() - 300.0).max(140.0);
                         egui::ScrollArea::vertical()
                             .max_height(height)
                             .min_scrolled_height(height)
                             .auto_shrink([false, true])
-                            .show(ui, |ui| teams(ui, details, images, ranks));
+                            .show(ui, |ui| {
+                                highlights(ui, &game.highlights);
+                                teams(ui, details, images, ranks);
+                            });
                     }
                 }
             });
@@ -222,251 +308,326 @@ impl MatchDialog {
         action
     }
 
-    /// «Победа · Корки» и строка с режимом, длительностью и временем. Возвращает true,
-    /// если нажали «закрыть».
-    fn header(&self, ui: &mut egui::Ui, images: &ImageStore) -> bool {
-        let game = &self.summary;
+    /// Шапка: слева иконка, «Победа», чемпион и позиция, режим и время, предметы;
+    /// справа шесть плиток с цифрами. Сверху вниз — лёгкая подсветка цветом результата.
+    /// Возвращает true, если нажали «закрыть».
+    fn hero(&self, ui: &mut egui::Ui, images: &ImageStore, me: &PlayerStats, game: &MyGame) -> bool {
+        let summary = &self.summary;
         let mut close = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            let (icon, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-            champion_icon(ui, images, game.me.champion_id, icon, game.remake);
-            ui.painter().rect_stroke(
-                icon,
-                8,
-                Stroke::new(2.0, result_color(game.win, game.remake)),
-                StrokeKind::Inside,
-            );
+        // Подсветку рисуем под содержимым: место под неё занимаем заранее, а саму
+        // фигуру подставляем, когда известна высота шапки.
+        let background = ui.painter().add(egui::Shape::Noop);
+        let top = ui.cursor().min;
+        let response = ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.set_width(HERO_LEFT);
+                ui.spacing_mut().item_spacing.y = 8.0;
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let (result, color) = result_label(game.win, game.remake);
-                    ui.label(RichText::new(result).size(16.0).semibold().color(color));
-                    ui.label(RichText::new(champion_name(&game.me)).size(16.0).semibold().color(theme::TEXT));
-                    widgets::tag(ui, &self.owner.to_string(), Tone::Neutral);
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let (icon, _) = ui.allocate_exact_size(vec2(60.0, 60.0), Sense::hover());
+                    champion_icon(ui, images, me.champion_id, icon, summary.remake);
+                    ui.painter().rect_stroke(icon, 12, Stroke::new(2.0, result_color(summary.win, summary.remake)), StrokeKind::Outside);
+                    if me.champ_level > 0 {
+                        let galley = widgets::text_galley(ui, RichText::new(me.champ_level.to_string()).size(9.5).semibold());
+                        let badge = Rect::from_min_size(
+                            pos2(icon.right() - galley.size().x - 2.0, icon.bottom() - 10.0),
+                            vec2(galley.size().x + 6.0, 13.0),
+                        );
+                        ui.painter().rect_filled(badge, 3, theme::BADGE_BG);
+                        ui.painter().galley(badge.center() - galley.size() / 2.0, galley, theme::TEXT);
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let (result, color) = result_label(summary.win, summary.remake);
+                        ui.label(RichText::new(result).size(21.0).strong().color(color));
+                        let mut title = champion_name(me);
+                        if let Some(position) = position_label(&me.position) {
+                            title.push_str(&format!(" · {position}"));
+                        }
+                        ui.add(egui::Label::new(RichText::new(title).size(14.5).semibold().color(theme::TEXT)).truncate());
+                    });
                 });
                 ui.label(
                     RichText::new(format!(
-                        "{} · {} · {}",
-                        game.queue_label(),
-                        duration(game.duration_secs),
-                        format::relative_time(game.played_at)
+                        "{} · {}\n{} · {}",
+                        summary.queue_label(),
+                        duration(summary.duration_secs),
+                        format::relative_time(summary.played_at),
+                        self.owner
                     ))
                     .size(12.0)
                     .color(theme::TEXT_MUTED),
                 );
+                item_row(ui, images, &me.items, 26.0);
+            });
+            let tiles_width = ui.available_width() - 44.0;
+            ui.vertical(|ui| {
+                ui.set_width(tiles_width);
+                stat_tiles(ui, me, game, summary.duration_secs, tiles_width);
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 close = ui.add(IconButton::new(Icon::Close)).on_hover_text("Закрыть (Esc)").clicked();
             });
         });
+        // Подсветка: от цвета результата сверху к прозрачному внизу, во всю ширину окна.
+        let rect = Rect::from_min_max(
+            pos2(response.response.rect.left() - 20.0, top.y - 20.0),
+            pos2(response.response.rect.right() + 20.0, response.response.rect.bottom() + 12.0),
+        );
+        let color = result_color(summary.win, summary.remake);
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(rect.left_top(), alpha(color, 30));
+        mesh.colored_vertex(rect.right_top(), alpha(color, 30));
+        mesh.colored_vertex(rect.left_bottom(), alpha(color, 0));
+        mesh.colored_vertex(rect.right_bottom(), alpha(color, 0));
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 3, 2);
+        ui.painter().set(background, egui::Shape::mesh(mesh));
         close
     }
 }
 
-/// Две команды одна под другой (своя первой).
-fn teams(ui: &mut egui::Ui, details: &MatchDetails, images: &ImageStore, ranks: Ranks<'_>) {
-    // Полоски урона — относительно лучшего урона в игре.
-    let max_damage = details.teams.iter().flat_map(|t| &t.players).map(|p| p.stats.damage).max().unwrap_or(0).max(1);
-    for (index, team) in details.teams.iter().enumerate() {
-        if index > 0 {
-            ui.add_space(12.0);
-        }
-        team_table(ui, team, details, max_damage, images, ranks);
+/// Шесть плиток 3×2: K/D/A, участие в убийствах, доля урона, CS, золото, обзор.
+fn stat_tiles(ui: &mut egui::Ui, me: &PlayerStats, game: &MyGame, duration_secs: u32, width: f32) {
+    const GAP: f32 = 10.0;
+    let minutes = duration_secs.max(60) as f32 / 60.0;
+    let unknown = || ("—".to_string(), "…".to_string());
+    let (kill_value, kill_sub) = game
+        .kill_share
+        .map_or_else(unknown, |(p, mine, team)| (format!("{p:.0}%"), format!("{mine} из {team} убийств команды")));
+    let damage_value = game.damage_share.map_or("—".to_string(), |p| format!("{p:.0}%"));
+    let gold_sub = game.gold_share.map_or_else(|| "золото".to_string(), |p| format!("{p:.0}% золота команды"));
+    let mut kda_sub = format!("KDA {:.2}", me.kda_ratio());
+    if game.best_kda {
+        kda_sub.push_str(" — лучший в игре");
+    }
+    let tiles: [(&str, String, Color32, String); 6] = [
+        ("K / D / A", format!("{} / {} / {}", me.kills, me.deaths, me.assists), theme::TEXT, kda_sub),
+        ("Участие в убийствах", kill_value, theme::GREEN_TEXT, kill_sub),
+        ("Доля урона", damage_value, theme::ACCENT_TEXT, format!("{} урона по чемпионам", number(me.damage))),
+        ("CS", me.cs.to_string(), theme::TEXT, format!("{:.1} в минуту", me.cs as f32 / minutes)),
+        ("Золото", number(me.gold), theme::AMBER_TEXT, gold_sub),
+        ("Обзор", me.vision.to_string(), theme::TEXT, format!("{:.1} в минуту", me.vision as f32 / minutes)),
+    ];
+    let tile_width = (width - GAP * 2.0) / 3.0;
+    for row in tiles.chunks(3) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for (title, value, color, sub) in row {
+                egui::Frame::new()
+                    .fill(white(6))
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(6)
+                    .inner_margin(Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(tile_width - 24.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(theme::caps(title));
+                            ui.add(egui::Label::new(RichText::new(value).size(19.0).strong().color(*color)).truncate());
+                            ui.add(egui::Label::new(RichText::new(sub).size(11.0).color(theme::TEXT_MUTED)).truncate());
+                        });
+                    });
+            }
+        });
+        ui.add_space(GAP - ui.spacing().item_spacing.y);
     }
 }
 
-fn team_table(
+/// Метки особых моментов игры в ряд.
+fn highlights(ui: &mut egui::Ui, highlights: &[String]) {
+    if highlights.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        for text in highlights {
+            // Урон — золотая, серия убийств — оранжевая, отставание — серая, остальное — зелёная.
+            let tone = if text.starts_with("Больше всех") {
+                Tone::Accent
+            } else if text.contains("убийство") || text == "Пентакилл" {
+                Tone::Amber
+            } else if text.starts_with('−') {
+                Tone::Neutral
+            } else {
+                Tone::Green
+            };
+            widgets::pill(ui, text, tone);
+        }
+    });
+    ui.add_space(12.0);
+}
+
+/// Обе команды рядом: своя слева.
+fn teams(ui: &mut egui::Ui, details: &MatchDetails, images: &ImageStore, ranks: Ranks<'_>) {
+    const GAP: f32 = 18.0;
+    let max_damage = details.teams.iter().flat_map(|t| &t.players).map(|p| p.stats.damage).max().unwrap_or(0).max(1);
+    let column = (ui.available_width() - GAP) / 2.0;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        for team in &details.teams {
+            ui.vertical(|ui| {
+                ui.set_width(column);
+                team_list(ui, team, details, max_damage, images, ranks, column);
+            });
+        }
+    });
+}
+
+/// «ВАША КОМАНДА · ПОБЕДА  36 уб. · 9 башен…» и пять строк игроков.
+fn team_list(
     ui: &mut egui::Ui,
     team: &TeamDetails,
     details: &MatchDetails,
     max_damage: u32,
     images: &ImageStore,
     ranks: Ranks<'_>,
+    width: f32,
 ) {
-    let kills = team.kills();
-    // Заголовок команды: «ВАША КОМАНДА · ПОБЕДА» и итоги справа.
+    let who = if team.is_mine() { "Ваша команда" } else { "Соперники" };
+    let (result, color) = if details.remake {
+        ("ремейк", theme::TEXT_MUTED)
+    } else if team.win {
+        ("победа", theme::GREEN_TEXT)
+    } else {
+        ("поражение", theme::RED_TEXT)
+    };
     ui.horizontal(|ui| {
-        let who = if team.is_mine() { "Ваша команда" } else { "Соперники" };
-        let (result, color) = if details.remake {
-            ("ремейк", theme::TEXT_MUTED)
-        } else if team.win {
-            ("победа", theme::GREEN_TEXT)
-        } else {
-            ("поражение", theme::RED_TEXT)
-        };
         ui.label(theme::caps(&format!("{who} · {result}")).color(color));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(format!(
-                    "убийства {kills} · башни {} · драконы {} · бароны {}",
-                    team.towers, team.dragons, team.barons
+                    "{} уб. · башни {} · драконы {} · бароны {}",
+                    team.kills(),
+                    team.towers,
+                    team.dragons,
+                    team.barons
                 ))
-                .size(11.5)
+                .size(11.0)
                 .color(theme::TEXT_MUTED),
             );
         });
     });
     ui.add_space(4.0);
-    column_titles(ui);
+    ui.spacing_mut().item_spacing.y = 4.0;
     for player in &team.players {
-        player_row(ui, player, kills, details, max_damage, images, ranks);
+        player_row(ui, player, team, details, max_damage, images, ranks, width);
     }
 }
 
-/// Подписи столбцов над игроками.
-fn column_titles(ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.add_space(10.0);
-        let title = |ui: &mut egui::Ui, width: f32, text: &str| {
-            ui.allocate_ui_with_layout(vec2(width, 14.0), Layout::left_to_right(Align::Center), |ui| {
-                ui.set_width(width);
-                ui.label(theme::caps(text));
-            });
-        };
-        title(ui, COL_ICON + COL_NAME + 8.0, "Игрок");
-        title(ui, COL_RANK, "Ранг сейчас");
-        title(ui, COL_KDA, "K / D / A");
-        title(ui, COL_DAMAGE, "Урон");
-        title(ui, COL_GOLD, "Золото");
-        title(ui, COL_CS, "CS");
-        title(ui, 160.0, "Предметы");
-    });
-}
-
+/// Строка игрока: иконка, ник, чемпион и ранг, K/D/A, урон с полоской.
+/// При наведении — остальное: золото, CS, обзор, предметы.
+#[allow(clippy::too_many_arguments)]
 fn player_row(
     ui: &mut egui::Ui,
     player: &PlayerLine,
-    team_kills: u32,
+    team: &TeamDetails,
     details: &MatchDetails,
     max_damage: u32,
     images: &ImageStore,
     ranks: Ranks<'_>,
+    width: f32,
 ) {
+    const KDA: f32 = 64.0;
+    const DAMAGE: f32 = 96.0;
     let stats = &player.stats;
-    let duration_secs = details.duration_secs;
-    let fill = if player.is_me { alpha(theme::ACCENT, 30) } else { white(5) };
-    let stroke = if player.is_me { alpha(theme::ACCENT_LIGHT, 70) } else { Color32::TRANSPARENT };
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, stroke))
-        .corner_radius(theme::RADIUS)
-        .inner_margin(Margin::symmetric(10, 4))
-        .outer_margin(Margin::symmetric(0, 2))
-        .show(ui, |ui| {
-            ui.spacing_mut().interact_size.y = 0.0;
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
-                ui.set_min_height(32.0);
-                ui.spacing_mut().item_spacing.x = 8.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
+    let painter = ui.painter_at(rect.expand(2.0));
+    if player.is_me {
+        painter.rect_filled(rect, theme::RADIUS, alpha(theme::ACCENT, 28));
+        painter.rect_stroke(rect, theme::RADIUS, Stroke::new(1.0, alpha(theme::ACCENT_LIGHT, 80)), StrokeKind::Inside);
+    } else {
+        painter.rect_filled(rect, theme::RADIUS, if response.hovered() { white(10) } else { white(5) });
+    }
 
-                // Иконка чемпиона с уровнем в углу.
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(COL_ICON), Sense::hover());
-                champion_icon(ui, images, stats.champion_id, rect, false);
-                if stats.champ_level > 0 {
-                    let galley = widgets::text_galley(ui, RichText::new(stats.champ_level.to_string()).size(8.5).semibold());
-                    let badge = Rect::from_min_size(
-                        pos2(rect.right() - galley.size().x - 4.0, rect.bottom() - 11.0),
-                        vec2(galley.size().x + 4.0, 11.0),
-                    );
-                    ui.painter().rect_filled(badge, 3, theme::BADGE_BG);
-                    ui.painter().galley(badge.center() - galley.size() / 2.0, galley, theme::TEXT);
-                }
+    // Иконка чемпиона.
+    let icon = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 14.0), Vec2::splat(28.0));
+    champion_icon(ui, images, stats.champion_id, icon, false);
 
-                // Имя и чемпион.
-                cell(ui, COL_NAME, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        let name = match &player.riot_id {
-                            Some(id) => RichText::new(&id.game_name).color(theme::TEXT),
-                            None => RichText::new("Скрытый игрок").italics().color(theme::TEXT_MUTED),
-                        };
-                        ui.add(egui::Label::new(name.size(12.5).medium()).truncate());
-                        if player.is_me {
-                            ui.add_space(6.0);
-                            widgets::pill(ui, "вы", Tone::Accent);
-                        }
-                    });
-                    ui.label(RichText::new(champion_name(stats)).size(11.0).color(theme::TEXT_MUTED));
-                });
+    // Ник и «чемпион · ранг».
+    let text_left = icon.right() + 10.0;
+    let text_right = rect.right() - 8.0 - DAMAGE - 10.0 - KDA - 10.0;
+    let name_rect = Rect::from_x_y_ranges(text_left..=text_right, rect.top() + 4.0..=rect.bottom() - 4.0);
+    let mut name_ui = ui.new_child(egui::UiBuilder::new().max_rect(name_rect).layout(Layout::top_down(Align::Min)));
+    name_ui.spacing_mut().item_spacing.y = 1.0;
+    let name = match &player.riot_id {
+        Some(id) => RichText::new(&id.game_name).color(theme::TEXT),
+        None => RichText::new("Скрытый игрок").italics().color(theme::TEXT_MUTED),
+    };
+    let name = if player.is_me { name.strong() } else { name };
+    name_ui.add(egui::Label::new(name.size(12.5)).truncate());
+    let mut line = vec![(champion_name(stats), theme::TEXT_MUTED)];
+    let queues = player.riot_id.as_ref().and_then(|id| ranks.known.get(id));
+    match queues.map(|q| pick_rank(q, details.queue_id == QUEUE_FLEX)) {
+        Some(Some((rank, _))) => line.push((rank.rank_label(), theme::tier_color(Some(rank.tier)))),
+        Some(None) => line.push(("без ранга".into(), theme::TEXT_HINT)),
+        None if ranks.loading && player.riot_id.is_some() => line.push(("…".into(), theme::TEXT_HINT)),
+        None => {}
+    }
+    let mut job = egui::text::LayoutJob::default();
+    for (index, (text, color)) in line.iter().enumerate() {
+        if index > 0 {
+            job.append(" · ", 0.0, egui::TextFormat::simple(egui::FontId::proportional(11.0), theme::TEXT_HINT));
+        }
+        job.append(text, 0.0, egui::TextFormat::simple(egui::FontId::proportional(11.0), *color));
+    }
+    name_ui.add(egui::Label::new(job).truncate());
 
-                // Ранг на сегодня (не на момент игры): в очереди этой игры, иначе в другой.
-                cell(ui, COL_RANK, |ui| {
-                    let queues = player.riot_id.as_ref().and_then(|id| ranks.known.get(id));
-                    match queues.map(|q| pick_rank(q, details.queue_id == QUEUE_FLEX)) {
-                        Some(Some((rank, note))) => {
-                            ui.label(RichText::new(rank.rank_label()).size(12.0).color(theme::TEXT));
-                            let mut line = format!("{} LP", rank.lp);
-                            if let Some(note) = note {
-                                line.push_str(&format!(" · {note}"));
-                            }
-                            ui.label(RichText::new(line).size(10.5).color(theme::TEXT_MUTED));
-                        }
-                        Some(None) => {
-                            ui.label(RichText::new("без ранга").size(12.0).color(theme::TEXT_MUTED));
-                        }
-                        None if ranks.loading && player.riot_id.is_some() => {
-                            ui.label(RichText::new("…").size(12.0).color(theme::TEXT_HINT));
-                        }
-                        None => {
-                            ui.label(RichText::new("—").size(12.0).color(theme::TEXT_HINT))
-                                .on_hover_text("Ранг узнать не удалось: игрок скрыт, сменил ник или нет источника данных");
-                        }
-                    }
-                });
+    // K/D/A справа от ника.
+    let kda_rect = Rect::from_x_y_ranges(text_right + 10.0..=text_right + 10.0 + KDA, rect.y_range());
+    painter.text(
+        pos2(kda_rect.right(), rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        stats.kda(),
+        egui::FontId::proportional(12.5),
+        theme::TEXT,
+    );
 
-                // K/D/A, коэффициент и участие в убийствах.
-                cell(ui, COL_KDA, |ui| {
-                    ui.label(RichText::new(stats.kda()).size(12.5).semibold().color(theme::TEXT));
-                    let mut line = format!("KDA {:.2}", stats.kda_ratio());
-                    if let Some(kp) = player.kill_participation(team_kills) {
-                        line.push_str(&format!(" · {kp:.0}%"));
-                    }
-                    ui.label(RichText::new(line).size(10.5).color(kda_color(stats.kda_ratio())))
-                        .on_hover_text("KDA = (убийства + помощь) / смерти; % — участие в убийствах команды");
-                });
+    // Урон: число и полоска относительно лучшего урона в игре.
+    let damage_rect = Rect::from_x_y_ranges(rect.right() - 8.0 - DAMAGE..=rect.right() - 8.0, rect.y_range());
+    painter.text(
+        pos2(damage_rect.right(), rect.center().y - 7.0),
+        egui::Align2::RIGHT_CENTER,
+        number(stats.damage),
+        egui::FontId::proportional(11.5),
+        theme::TEXT_MUTED,
+    );
+    let bar = Rect::from_min_size(pos2(damage_rect.left(), rect.center().y + 6.0), vec2(damage_rect.width(), 4.0));
+    painter.rect_filled(bar, 2, white(14));
+    let share = stats.damage as f32 / max_damage as f32;
+    let color = if player.is_me {
+        theme::ACCENT_LIGHT
+    } else if team.is_mine() {
+        TEAM_BLUE
+    } else {
+        TEAM_RED
+    };
+    painter.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * share, bar.height())), 2, color);
 
-                // Урон с полоской.
-                cell(ui, COL_DAMAGE, |ui| {
-                    ui.label(RichText::new(number(stats.damage)).size(12.0).color(theme::TEXT));
-                    let (bar, _) = ui.allocate_exact_size(vec2(COL_DAMAGE - 10.0, 4.0), Sense::hover());
-                    ui.painter().rect_filled(bar, 2, white(16));
-                    let share = stats.damage as f32 / max_damage as f32;
-                    let filled = Rect::from_min_size(bar.min, vec2(bar.width() * share, bar.height()));
-                    let color = if player.is_me { theme::ACCENT_LIGHT } else { theme::RED_TEXT.gamma_multiply(0.8) };
-                    ui.painter().rect_filled(filled, 2, color);
-                });
-
-                cell(ui, COL_GOLD, |ui| {
-                    ui.label(RichText::new(number(stats.gold)).size(12.0).color(theme::AMBER_TEXT));
-                });
-
-                cell(ui, COL_CS, |ui| {
-                    ui.label(RichText::new(stats.cs.to_string()).size(12.0).color(theme::TEXT));
-                    ui.label(
-                        RichText::new(format!("{:.1}/мин", stats.cs_per_minute(duration_secs)))
-                            .size(10.5)
-                            .color(theme::TEXT_MUTED),
-                    );
-                });
-
-                item_row(ui, images, &stats.items, ITEM_SIZE);
-                // Лучшая серия убийств: «×3» — тройное и т. д.
-                if let Some(label) = stats.multikill_label() {
-                    widgets::pill(ui, &format!("×{}", stats.largest_multi_kill.min(5)), Tone::Amber)
-                        .on_hover_text(label);
-                }
-            });
-        });
-}
-
-/// Столбец фиксированной ширины: содержимое — сверху вниз, по центру строки.
-fn cell(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(vec2(width, 32.0), Layout::top_down(Align::Min), |ui| {
-        ui.set_width(width);
-        ui.spacing_mut().item_spacing.y = 1.0;
-        add(ui);
+    let team_kills = team.kills();
+    response.on_hover_ui(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let mut kda = format!("KDA {:.2}", stats.kda_ratio());
+        if let Some(kp) = player.kill_participation(team_kills) {
+            kda.push_str(&format!(" · участие {kp:.0}%"));
+        }
+        ui.label(RichText::new(kda).size(12.0).color(kda_color(stats.kda_ratio())));
+        ui.label(
+            RichText::new(format!(
+                "Золото {} · CS {} ({:.1}/мин) · обзор {}",
+                number(stats.gold),
+                stats.cs,
+                stats.cs_per_minute(details.duration_secs),
+                stats.vision
+            ))
+            .size(12.0)
+            .color(theme::TEXT),
+        );
+        if let Some(label) = stats.multikill_label() {
+            ui.label(RichText::new(label).size(12.0).color(theme::AMBER_TEXT));
+        }
+        item_row(ui, images, &stats.items, 22.0);
     });
 }
 
@@ -549,36 +710,76 @@ mod tests {
     }
 
     /// Окно сначала маленькое («загружаю…»), потом приходят подробности — оно должно
-    /// вырасти и показать игроков, а не остаться полоской (так было в окне ~1160×530).
+    /// вырасти и показать игроков, а не остаться полоской (так было в окне ~1160×530),
+    /// и целиком помещаться в окно приложения, в том числе самого малого размера (940×540).
     #[test]
-    fn dialog_grows_when_details_arrive() {
-        const SCREEN: Vec2 = vec2(1160.0, 530.0);
-        let ctx = egui::Context::default();
-        let images = ImageStore::default();
-        let mut dialog = dialog();
-        let frame = |dialog: &MatchDialog| {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), SCREEN)),
-                ..Default::default()
+    fn dialog_grows_when_details_arrive_and_fits_the_window() {
+        for screen in [vec2(1160.0, 530.0), vec2(940.0, 540.0), vec2(1400.0, 900.0)] {
+            let ctx = egui::Context::default();
+            let images = ImageStore::default();
+            let mut dialog = dialog();
+            let frame = |dialog: &MatchDialog| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), screen)),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    let known = HashMap::new();
+                    dialog.show(ui.ctx(), &images, Ranks { known: &known, loading: true });
+                })
+                .drop_without_applying_deltas();
             };
-            ctx.run_ui(input, |ui| {
-                let known = HashMap::new();
-                dialog.show(ui.ctx(), &images, Ranks { known: &known, loading: true });
-            })
-            .drop_without_applying_deltas();
-        };
-        for _ in 0..3 {
-            frame(&dialog);
+            for _ in 0..3 {
+                frame(&dialog);
+            }
+            dialog.details = Some(Ok(details()));
+            for _ in 0..5 {
+                frame(&dialog);
+            }
+            let rect = ctx
+                .memory(|m| m.area_rect(egui::Id::unique("match_details")))
+                .expect("окно подробностей показано");
+            assert!(rect.height() > 400.0, "{screen:?}: окно подробностей сжалось: {rect:?}");
+            assert!(rect.top() >= -1.0 && rect.bottom() <= screen.y + 1.0, "{screen:?}: вылезает по высоте: {rect:?}");
+            assert!(rect.left() >= -1.0 && rect.right() <= screen.x + 1.0, "{screen:?}: вылезает по ширине: {rect:?}");
         }
-        dialog.details = Some(Ok(details()));
-        for _ in 0..5 {
-            frame(&dialog);
-        }
-        let rect = ctx
-            .memory(|m| m.area_rect(egui::Id::unique("match_details")))
-            .expect("окно подробностей показано");
-        assert!(rect.height() > 400.0, "окно подробностей сжалось: {rect:?}");
-        assert!(rect.top() >= -1.0 && rect.bottom() <= SCREEN.y + 1.0, "вылезает за экран: {rect:?}");
+    }
+
+    /// Цифры шапки и метки считаются по своей команде; пока подробностей нет — только
+    /// то, что есть в краткой записи.
+    #[test]
+    fn my_game_numbers_and_highlights() {
+        let mut details = details();
+        // Игрок1 (это «я»): больше всех урона, тройное убийство, меньше всех смертей.
+        let me = &mut details.teams[0].players[0].stats;
+        me.damage = 30_000;
+        me.deaths = 1;
+        me.largest_multi_kill = 3;
+        me.position = "middle".into();
+        me.gold = 14_000;
+        details.teams[1].players[2].stats.position = "middle".into();
+        let me = details.teams[0].players[0].stats.clone();
+        let game = MyGame::new(&me, Some(&details));
+        // Убийства команды: 5 × 5 = 25; мои убийства + помощь = 12.
+        let (kp, mine, team) = game.kill_share.unwrap();
+        assert_eq!((mine, team), (12, 25));
+        assert!((kp - 48.0).abs() < 0.01);
+        // Урон команды: 30 000 + 4 × 20 000 = 110 000.
+        assert!((game.damage_share.unwrap() - 27.27).abs() < 0.01);
+        assert!(game.best_kda);
+        assert_eq!(
+            game.highlights,
+            [
+                "Больше всех урона в игре",
+                "Тройное убийство",
+                "Меньше всех смертей в команде",
+                "+3.0k золота против оппонента по линии",
+            ]
+        );
+
+        let loading = MyGame::new(&me, None);
+        assert_eq!(loading.kill_share, None);
+        assert_eq!(loading.highlights, ["Тройное убийство"]);
     }
 
     #[test]
