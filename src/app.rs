@@ -222,6 +222,8 @@ pub struct App {
     lcu: LcuStatus,
     /// Группа, выбор чемпионов, игра — для вкладки «Лобби».
     lobby: LobbyState,
+    /// Принимать ли найденную игру автоматически (галочка в лобби и в настройках).
+    auto_accept: bool,
     /// Турнир Clash: команда и соперник. Пока турнир идёт, вкладка «Лобби» показывает его.
     clash: ClashState,
     /// Каталог образов и поиск — для вкладки «Обои».
@@ -343,6 +345,7 @@ impl App {
             has_api_key: false,
             lcu: LcuStatus::NotRunning,
             lobby: LobbyState::default(),
+            auto_accept: false,
             clash: ClashState::default(),
             wallpapers: wallpapers_view::State::default(),
             live: HashMap::new(),
@@ -620,9 +623,11 @@ impl App {
                 league_dir,
                 update_check,
                 hello_lock,
+                auto_accept,
             } => {
                 self.state = BackendState::Ready;
                 self.hello.enabled = hello_lock;
+                self.auto_accept = auto_accept;
                 self.update.auto = update_check;
                 self.has_api_key = has_api_key;
                 self.league_dir.input = league_dir.custom.clone().unwrap_or_default();
@@ -2385,6 +2390,11 @@ impl App {
             ui.add_space(12.0);
             theme::panel().inner_margin(Margin::same(16)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                self.game_settings(ui);
+            });
+            ui.add_space(12.0);
+            theme::panel().inner_margin(Margin::same(16)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 self.hello_settings(ui);
             });
             ui.add_space(12.0);
@@ -2403,6 +2413,30 @@ impl App {
                 self.desktop_settings(ui);
             });
         });
+    }
+
+    /// Автопринятие найденной игры (та же галочка есть в шапке вкладки «Лобби»).
+    fn game_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label(theme::caps("Игра"));
+        ui.add_space(6.0);
+        let mut enabled = self.auto_accept;
+        let label = RichText::new("принимать найденную игру автоматически").size(12.5).color(theme::TEXT);
+        if ui.checkbox(&mut enabled, label).changed() {
+            self.set_auto_accept(enabled);
+        }
+        ui.add_space(4.0);
+        let text = "Когда клиент League покажет «Игра найдена», приложение нажмёт «Принять» \
+                    через 1–2 секунды. Если вы уже нажали «Отклонить», ничего не делает. \
+                    Работает, пока приложение открыто (в том числе свёрнутым в трей).";
+        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(theme::TEXT_MUTED)).wrap());
+    }
+
+    /// Запомнить галочку «автопринятие» и передать фоновому потоку, если она изменилась.
+    fn set_auto_accept(&mut self, enabled: bool) {
+        if enabled != self.auto_accept {
+            self.auto_accept = enabled;
+            self.backend.send(Command::SetAutoAccept(enabled));
+        }
     }
 
     /// Защита паролей проверкой Windows Hello (см. hello.rs).
@@ -3223,7 +3257,11 @@ impl eframe::App for App {
                             self.open_clash_history(request);
                         }
                     } else {
-                        match lobby_view::show(ui, &self.lobby, self.client_region(), &self.clash.schedule) {
+                        let region = self.client_region();
+                        let mut auto_accept = self.auto_accept;
+                        let action = lobby_view::show(ui, &self.lobby, region, &self.clash.schedule, &mut auto_accept);
+                        self.set_auto_accept(auto_accept);
+                        match action {
                             lobby_view::LobbyAction::None => {}
                             lobby_view::LobbyAction::OpenedProfile => self.notify("Профиль открыт в браузере"),
                             lobby_view::LobbyAction::OpenMatch(game) => {

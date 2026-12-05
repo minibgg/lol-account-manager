@@ -608,39 +608,74 @@ impl LcuClient {
     /// Поставить образ (skin) фоном профиля. Фон меняется у того аккаунта, в который
     /// сейчас выполнен вход в клиенте League, — так устроен сам LCU.
     ///
-    /// Это ЕДИНСТВЕННЫЙ запрос приложения, который что-то меняет в клиенте (POST).
-    /// Всё остальное — только чтение. `skin_id` — id образа из каталога CommunityDragon
-    /// (см. [`crate::wallpapers`]).
+    /// Запросов, которые что-то меняют в клиенте (POST), у приложения два: этот и
+    /// [`Self::accept_ready_check`]. Всё остальное — только чтение. `skin_id` — id
+    /// образа из каталога CommunityDragon (см. [`crate::wallpapers`]).
     pub async fn set_background_skin(&self, skin_id: i64) -> AppResult<()> {
+        let body = json!({ "key": "backgroundSkinId", "value": skin_id });
+        let found = self
+            .post("/lol-summoner/v1/current-summoner/summoner-profile", Some(&body))
+            .await?;
+        debug!(skin_id, found, "LCU: смена фона профиля");
+        // 404 — профиль ещё не готов, обычно вход не выполнен.
+        if found { Ok(()) } else { Err(AppError::LcuNotLoggedIn) }
+    }
+
+    /// Нажать «Принять» в окне «Игра найдена». `Ok(true)` — приняли; `Ok(false)` — нечего
+    /// принимать: окна уже нет или игрок сам ответил (в том числе «Отклонить» — его
+    /// решение не трогаем).
+    pub async fn accept_ready_check(&self) -> AppResult<bool> {
+        let Some(check) = self.get_json::<ReadyCheck>("/lol-matchmaking/v1/ready-check").await? else {
+            return Ok(false);
+        };
+        if !check.needs_answer() {
+            return Ok(false);
+        }
+        self.post("/lol-matchmaking/v1/ready-check/accept", None).await
+    }
+
+    /// POST к LCU. `Ok(false)` на 404.
+    async fn post(&self, path: &str, body: Option<&serde_json::Value>) -> AppResult<bool> {
         // lockfile League (не Riot Client) — порт и пароль, как в get_json.
         let dirs = self.current_dirs();
         let lock = Lockfile::find(&dirs).await?.ok_or(AppError::LcuNotRunning)?;
-        let url = format!(
-            "https://127.0.0.1:{}/lol-summoner/v1/current-summoner/summoner-profile",
-            lock.port
-        );
-        let body = json!({ "key": "backgroundSkinId", "value": skin_id });
-        let response = self
+        let url = format!("https://127.0.0.1:{}{path}", lock.port);
+        let mut request = self
             .http
             .post(&url)
             // basic_auth сам помечает заголовок секретным (пароль не попадёт в лог).
             .basic_auth("riot", Some(lock.password()))
-            .header(ACCEPT, "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(lcu_error)?;
-        let status = response.status();
-        debug!(skin_id, status = status.as_u16(), "LCU: смена фона профиля");
+            .header(ACCEPT, "application/json");
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let status = request.send().await.map_err(lcu_error)?.status();
+        debug!(path, status = status.as_u16(), "LCU POST");
         match status {
-            s if s.is_success() => Ok(()),
+            s if s.is_success() => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
             // Остался lockfile от прошлого запуска (клиент упал) — пароль уже не тот.
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(AppError::LcuNotRunning),
-            // Профиль ещё не готов — обычно вход не выполнен.
-            StatusCode::NOT_FOUND => Err(AppError::LcuNotLoggedIn),
             s if s.is_server_error() => Err(AppError::LcuNotReady),
             s => Err(AppError::UnexpectedStatus(s.as_u16())),
         }
+    }
+}
+
+/// Ответ `/lol-matchmaking/v1/ready-check` — окно «Игра найдена».
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ReadyCheck {
+    /// «InProgress», пока окно открыто; «Invalid», если его нет.
+    state: String,
+    /// Ответ игрока: «None» — ещё не ответил, «Accepted», «Declined».
+    player_response: String,
+}
+
+impl ReadyCheck {
+    /// Окно открыто, а игрок ещё не нажал ни «Принять», ни «Отклонить».
+    fn needs_answer(&self) -> bool {
+        self.state == "InProgress" && self.player_response == "None"
     }
 }
 
@@ -699,5 +734,25 @@ mod riot_session_tests {
         // Незнакомое и пустое — «входа нет»: печатать пароль мы всё равно будем только
         // в окно Riot Client.
         assert_eq!(RiotSession::from_type(""), RiotSession::NeedsLogin);
+    }
+}
+
+#[cfg(test)]
+mod ready_check_tests {
+    use super::ReadyCheck;
+
+    fn parse(json: &str) -> ReadyCheck {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn accepts_only_unanswered_open_check() {
+        assert!(parse(r#"{"state":"InProgress","playerResponse":"None","timer":3.0}"#).needs_answer());
+        // Сам нажал «Отклонить» или уже принял — не трогаем.
+        assert!(!parse(r#"{"state":"InProgress","playerResponse":"Declined"}"#).needs_answer());
+        assert!(!parse(r#"{"state":"InProgress","playerResponse":"Accepted"}"#).needs_answer());
+        // Окна нет.
+        assert!(!parse(r#"{"state":"Invalid","playerResponse":"None"}"#).needs_answer());
+        assert!(!parse("{}").needs_answer());
     }
 }
