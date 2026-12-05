@@ -56,11 +56,18 @@ pub fn open_multisearch(ctx: &egui::Context, state: &LobbyState, region: Option<
 }
 
 /// Рисует вкладку. `region` — сервер клиента League (для ссылок на op.gg), `schedule` —
-/// ближайшие дни Clash (показываются, пока лобби нет).
+/// ближайшие дни Clash (показываются, пока лобби нет), `auto_accept` — галочка
+/// «автопринятие» в шапке (окно само сохраняет её, если она изменилась).
 /// Возвращает, что сделали щелчком по игроку.
-pub fn show(ui: &mut egui::Ui, state: &LobbyState, region: Option<Region>, schedule: &[ClashDay]) -> LobbyAction {
+pub fn show(
+    ui: &mut egui::Ui,
+    state: &LobbyState,
+    region: Option<Region>,
+    schedule: &[ClashDay],
+    auto_accept: &mut bool,
+) -> LobbyAction {
     let found = state.players.iter().filter(|p| p.riot_id.is_some()).count();
-    header(ui, state, found);
+    header(ui, state, found, auto_accept);
     if let Some(problem) = &state.problem {
         ui.label(RichText::new(format!("! {problem}")).font(theme::mono(12.0)).color(theme::AMBER_TEXT));
     }
@@ -434,8 +441,8 @@ fn enemy_row(ui: &egui::Ui, rect: Rect, enemy: &EnemyPlayer, smurf: bool, hovere
     }
 }
 
-/// «лобби · выбор чемпионов    найдено 4/5» и строка пояснения под ним.
-fn header(ui: &mut egui::Ui, state: &LobbyState, found: usize) {
+/// «лобби · выбор чемпионов    найдено 4/5  [✓] автопринятие» и строка пояснения под ним.
+fn header(ui: &mut egui::Ui, state: &LobbyState, found: usize, auto_accept: &mut bool) {
     let (phase, subtitle) = match state.phase {
         LobbyPhase::NoClient => (None, "клиент League не запущен"),
         LobbyPhase::Idle => (None, "вы не в лобби"),
@@ -467,8 +474,11 @@ fn header(ui: &mut egui::Ui, state: &LobbyState, found: usize) {
         if let Some(phase) = phase {
             ui.label(RichText::new(phase).font(font.clone()).color(theme::ACCENT_TEXT));
         }
-        if !state.players.is_empty() {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let color = if *auto_accept { theme::TEXT } else { theme::TEXT_HINT };
+            ui.checkbox(auto_accept, RichText::new("автопринятие").font(font.clone()).color(color))
+                .on_hover_text("Когда клиент покажет «Игра найдена», нажать «Принять» автоматически");
+            if !state.players.is_empty() {
                 let all = found == state.players.len();
                 let color = if all { theme::GREEN_TEXT } else { theme::ACCENT_TEXT };
                 ui.label(
@@ -476,8 +486,8 @@ fn header(ui: &mut egui::Ui, state: &LobbyState, found: usize) {
                         .font(font.clone())
                         .color(color),
                 );
-            });
-        }
+            }
+        });
     });
     ui.label(RichText::new(subtitle).font(theme::mono(11.5)).color(theme::TEXT_HINT));
 }
@@ -676,7 +686,7 @@ mod tests {
         let ctx = egui::Context::default();
         let draw = |state: &LobbyState, schedule: &[ClashDay]| {
             ctx.run_ui(egui::RawInput::default(), |ui| {
-                show(ui, state, Some(Region::Ru), schedule);
+                show(ui, state, Some(Region::Ru), schedule, &mut false);
             })
             .drop_without_applying_deltas();
         };

@@ -91,6 +91,8 @@ pub const LEAGUE_DIR_SETTING: &str = "league_dir";
 
 /// Настройка «проверять обновления при запуске»: «0» — выключено, иначе включено.
 pub const UPDATE_CHECK_SETTING: &str = "update_check";
+/// Ключ настройки «принимать найденную игру автоматически» («1» — да).
+pub const AUTO_ACCEPT_SETTING: &str = "auto_accept";
 
 /// Автовход: сколько ждём, пока Riot Client запустится и начнёт отвечать.
 const AUTOLOGIN_CLIENT_WAIT: Duration = Duration::from_secs(45);
@@ -341,6 +343,8 @@ struct Worker {
     login_code: Arc<Mutex<Option<oneshot::Sender<String>>>>,
     /// Включена ли проверка Windows Hello перед копированием пароля.
     hello_lock: Arc<AtomicBool>,
+    /// Принимать ли найденную игру автоматически (см. `poll_lobby`).
+    auto_accept: Arc<AtomicBool>,
     /// До какого момента действует последняя успешная проверка Windows Hello.
     hello_ok_until: Arc<Mutex<Option<Instant>>>,
     /// Проверка и скачивание новой версии приложения.
@@ -366,12 +370,13 @@ impl Worker {
         } = config;
         // Открыть базу и найти папку клиента League (папка из настроек + стандартные
         // места) — всё это блокирующие операции с диском, поэтому в `blocking`.
-        let (storage, (league_dir, dirs), update_check, hello_lock) = blocking(move || {
+        let (storage, (league_dir, dirs), update_check, hello_lock, auto_accept) = blocking(move || {
             let storage = open_storage()?;
             let custom = storage.setting(LEAGUE_DIR_SETTING)?;
             let update_check = update_check_enabled(storage.setting(UPDATE_CHECK_SETTING)?);
             let hello_lock = storage.setting(HELLO_LOCK_SETTING)?.as_deref() == Some("1");
-            Ok((storage, league_dirs(custom), update_check, hello_lock))
+            let auto_accept = storage.setting(AUTO_ACCEPT_SETTING)?.as_deref() == Some("1");
+            Ok((storage, league_dirs(custom), update_check, hello_lock, auto_accept))
         })
         .await?;
         debug!(?dirs, "где искать клиент League");
@@ -398,6 +403,7 @@ impl Worker {
             refresh_slots: Arc::new(Semaphore::new(PARALLEL_REFRESHES)),
             positions: Arc::default(),
             hello_lock: Arc::new(AtomicBool::new(hello_lock)),
+            auto_accept: Arc::new(AtomicBool::new(auto_accept)),
             hello_ok_until: Arc::default(),
             autologin_running: Arc::default(),
             login_code: Arc::default(),
@@ -425,6 +431,7 @@ impl Worker {
             league_dir,
             update_check,
             hello_lock,
+            auto_accept,
         });
         worker.reload_accounts().await;
 
@@ -514,6 +521,18 @@ impl Worker {
     async fn set_update_check(&self, enabled: bool) {
         let saved = self
             .with_storage(move |s| s.set_setting(UPDATE_CHECK_SETTING, if enabled { "1" } else { "0" }))
+            .await;
+        if let Err(error) = saved {
+            self.events.send(Event::Warning(error));
+        }
+    }
+
+    /// Включить или выключить автопринятие игры. Флажок меняется сразу, в базу — следом.
+    async fn set_auto_accept(&self, enabled: bool) {
+        self.auto_accept.store(enabled, Ordering::SeqCst);
+        info!(enabled, "автопринятие игры");
+        let saved = self
+            .with_storage(move |s| s.set_setting(AUTO_ACCEPT_SETTING, if enabled { "1" } else { "0" }))
             .await;
         if let Err(error) = saved {
             self.events.send(Event::Warning(error));
@@ -695,6 +714,13 @@ impl Worker {
             }
             Err(_) => None, // клиент ещё загружается
         };
+        if raw_phase.as_deref() == Some("ReadyCheck") && self.auto_accept.load(Ordering::SeqCst) {
+            match self.lcu.accept_ready_check().await {
+                Ok(true) => info!("игра найдена — принял автоматически"),
+                Ok(false) => {}
+                Err(error) => warn!(%error, "не удалось принять игру"),
+            }
+        }
         if let Some(raw) = &raw_phase {
             let running = LobbyPhase::game_running(raw);
             // Шла игра, а теперь нет — она закончилась (см. watch_lobby).
@@ -1450,6 +1476,7 @@ impl Worker {
                 Command::CheckUpdate => worker.check_update(true).await,
                 Command::InstallUpdate(info) => worker.install_update(info).await,
                 Command::SetUpdateCheck(enabled) => worker.set_update_check(enabled).await,
+                Command::SetAutoAccept(enabled) => worker.set_auto_accept(enabled).await,
                 Command::SetHelloLock(enabled) => {
                     let result = worker.set_hello_lock(enabled).await;
                     worker.events.send(Event::HelloLockSaved(result));
