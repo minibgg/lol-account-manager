@@ -3,8 +3,9 @@
 //! (AsciiBackground): снег трёх глубин, сугробы из `@ 8 o`, гирлянда `~ +` с лампочками.
 //!
 //! Всё рисуется символами моноширинного шрифта на сетке 8×11 px: снежинки — где угодно,
-//! сугробы и гирлянда — по сетке. Двигается всё, только пока окно активно: в игре,
-//! в трее и в свёрнутом окне снег стоит и не тратит процессор.
+//! сугробы и гирлянда — по сетке. Пока что-то открыто на весь экран (игра, видео),
+//! окно свёрнуто или в трее, снег стоит и не тратит процессор; в неактивном окне идёт
+//! с частотой 30 кадров.
 //!
 //! Окно (app.rs) каждый кадр:
 //! 1. [`Snow::begin`] сразу после фона — физика и «задний» слой (под текстом);
@@ -34,6 +35,9 @@ const MELT_FACTOR: f32 = 0.99994;
 const MELT_STEP: f32 = 0.00008;
 /// Скорость всего (1 — как в op.gg v2).
 const SPEED: f32 = 1.4;
+/// Скорости подобраны в макете на мониторе 240 Гц, где шаг анимации — один кадр.
+/// Здесь они от частоты кадров не зависят: шаг = время кадра × 240.
+const MOCKUP_FPS: f32 = 240.0;
 const SPAN: f32 = 70.0;
 const SAG: f32 = 8.0;
 /// Доля снежинок, которые задерживаются на панели аккаунта (остальные пролетают вниз).
@@ -168,6 +172,26 @@ impl SnowColor {
             "client" => Some(Self::Client),
             _ => TIERS.iter().find(|t| t.1 == key).map(|t| Self::Tier(t.0)),
         }
+    }
+}
+
+/// Открыто ли на весь экран другое приложение: игра (в том числе полноэкранный DirectX),
+/// видео или презентация. Тот же признак Windows использует, чтобы не показывать уведомления.
+fn fullscreen_now() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{
+            QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+        };
+        // SAFETY: функция без аргументов, только читает состояние оболочки Windows.
+        match unsafe { SHQueryUserNotificationState() } {
+            Ok(state) => state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -343,6 +367,9 @@ pub struct Snow {
     pointer: Option<Pos2>,
     pointer_delta: egui::Vec2,
     knock: bool,
+    /// Открыто ли что-то на весь экран (последняя проверка и когда она была).
+    fullscreen: bool,
+    fullscreen_checked: Option<std::time::Instant>,
 }
 
 impl Default for Snow {
@@ -393,6 +420,8 @@ impl Default for Snow {
             pointer: None,
             pointer_delta: egui::Vec2::ZERO,
             knock: false,
+            fullscreen: false,
+            fullscreen_checked: None,
         }
     }
 }
@@ -659,7 +688,17 @@ impl Snow {
         (x > cap.x0 && x < cap.x1 - 4.0).then(|| cap.top - self.cap_h.get(self.col_of(x)).copied().unwrap_or(0.0) * CH)
     }
 
-    /// Сразу после фона окна: физика (если окно активно) и задний слой.
+    /// Открыто ли сейчас что-то на весь экран. Windows спрашиваем не чаще раза в секунду.
+    fn fullscreen_app(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if self.fullscreen_checked.is_none_or(|at| now.duration_since(at).as_secs_f32() >= 1.0) {
+            self.fullscreen_checked = Some(now);
+            self.fullscreen = fullscreen_now();
+        }
+        self.fullscreen
+    }
+
+    /// Сразу после фона окна: физика и задний слой.
     pub fn begin(&mut self, ctx: &egui::Context, painter: &Painter, client_tier: Option<Tier>) {
         let area = ctx.viewport_rect();
         if (area.width() - self.area.width()).abs() > 1.0 || (area.height() - self.area.height()).abs() > 1.0 {
@@ -674,16 +713,28 @@ impl Snow {
             )
         });
         let off = self.mode == WeatherMode::Off;
-        let animate = focused && !minimized && !off;
+        // Что-то открыто на весь экран (игра, видео) или окно свёрнуто — снег стоит.
+        // Окно видно, но не активно (второй монитор, рядом с клиентом) — снег идёт,
+        // но перерисовка реже.
+        let fullscreen = !focused && self.fullscreen_app();
+        let animate = !minimized && !off && !fullscreen;
+        if fullscreen && !minimized {
+            // Проверим через секунду, не закрылось ли полноэкранное окно.
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
         let target = match self.color {
             SnowColor::White => WHITE,
             SnowColor::Client => client_tier.map_or(WHITE, tier_rgb),
             SnowColor::Tier(tier) => tier_rgb(tier),
         };
         if animate {
-            let k = (dt.clamp(0.0, 0.05)) * 60.0;
+            let k = dt.clamp(0.0, 0.05) * MOCKUP_FPS;
             self.step(k, dt.clamp(0.0, 0.05), target);
-            ctx.request_repaint();
+            if focused {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            }
         } else {
             self.color_now = target.map(f32::from);
         }
@@ -695,7 +746,7 @@ impl Snow {
         for (c, t) in self.color_now.iter_mut().zip(target) {
             *c += (f32::from(t) - *c) * (0.04 * k).min(1.0);
         }
-        self.t += SPEED * dt;
+        self.t += SPEED * k / 60.0;
         self.clock += f64::from(dt);
         if self.mode == WeatherMode::Auto && self.clock >= self.next_change {
             self.pick_next_weather();
