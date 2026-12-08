@@ -33,6 +33,11 @@ pub fn local_datetime(unix_secs: i64) -> String {
     wall_clock(unix_secs + local_offset_secs())
 }
 
+/// Номер дня по местному времени компьютера: у двух моментов одного дня он совпадает.
+pub fn local_day(unix_secs: i64) -> i64 {
+    (unix_secs + local_offset_secs()).div_euclid(86_400)
+}
+
 const WEEKDAYS: [&str; 7] = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
 const MONTHS: [&str; 12] = ["янв", "февр", "мар", "апр", "мая", "июн", "июл", "авг", "сент", "окт", "нояб", "дек"];
 

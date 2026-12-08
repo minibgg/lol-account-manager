@@ -192,8 +192,11 @@ pub fn chart(
     );
     painter.rect_filled(plot, 6, white(4));
 
-    let series = history::series(history, queue, since, now);
-    if series.len() < 2 {
+    // Ось X — по записям, а не по времени: иначе игры одного вечера слипаются у правого
+    // края. Первая точка — последняя запись до периода (с какого ранга он начался).
+    let in_queue: Vec<&RankPoint> = history.iter().filter(|p| p.queue == queue).collect();
+    let first = in_queue.iter().position(|p| p.taken_at >= since).unwrap_or(in_queue.len());
+    if first == in_queue.len() {
         painter.text(
             plot.center(),
             Align2::CENTER_CENTER,
@@ -203,10 +206,14 @@ pub fn chart(
         );
         return;
     }
+    // (запись, предыдущая запись, высота на «лестнице»)
+    let entries: Vec<(&RankPoint, Option<&RankPoint>, i32)> = (first.saturating_sub(1)..in_queue.len())
+        .map(|i| (in_queue[i], i.checked_sub(1).map(|j| in_queue[j]), history::ladder(&in_queue[i].stats)))
+        .collect();
 
     // Диапазон по вертикали — целыми дивизионами (или тирами, если разброс большой).
-    let min = series.iter().map(|p| p.1).min().unwrap_or(0);
-    let max = series.iter().map(|p| p.1).max().unwrap_or(0);
+    let min = entries.iter().map(|e| e.2).min().unwrap_or(0);
+    let max = entries.iter().map(|e| e.2).max().unwrap_or(0);
     let step = if max - min > 600 { 400 } else { 100 };
     let lo = (min - 8).max(0).div_euclid(step) * step;
     let hi = (max + 8 + step - 1).div_euclid(step) * step;
@@ -234,63 +241,83 @@ pub fn chart(
         band += step;
     }
 
-    let Some(points) = project(plot, &series, (since, now), (lo as f32, hi as f32)) else {
-        return;
+    // Точки — с равным шагом; отступ по краям, чтобы крайние кружки не обрезались.
+    const PAD: f32 = 8.0;
+    let n = entries.len();
+    let x = |i: usize| {
+        if n == 1 {
+            plot.center().x
+        } else {
+            plot.left() + PAD + i as f32 / (n - 1) as f32 * (plot.width() - 2.0 * PAD)
+        }
     };
-    // Заливка под линией: от цвета линии к прозрачному у нижнего края.
-    let line_color = theme::ACCENT_LIGHT;
-    let mut mesh = egui::Mesh::default();
-    for (index, point) in points.iter().enumerate() {
-        mesh.colored_vertex(*point, alpha(line_color, 46));
-        mesh.colored_vertex(pos2(point.x, plot.bottom()), alpha(line_color, 0));
-        if index > 0 {
-            let i = index as u32 * 2;
-            mesh.add_triangle(i - 2, i - 1, i);
-            mesh.add_triangle(i - 1, i + 1, i);
+    let points: Vec<Pos2> = entries.iter().enumerate().map(|(i, e)| pos2(x(i), y(e.2))).collect();
+    let changes: Vec<(&RankPoint, Option<&RankPoint>, Pos2)> =
+        entries.iter().zip(&points).map(|(e, pos)| (e.0, e.1, *pos)).collect();
+
+    // Начало сегодняшнего дня — пунктир между вчерашней и первой сегодняшней точкой.
+    let today = format::local_day(now);
+    if let Some(i) = entries.iter().position(|e| format::local_day(e.0.taken_at) == today).filter(|&i| i > 0) {
+        let sx = (points[i - 1].x + points[i].x) / 2.0;
+        painter.extend(egui::Shape::dashed_line(
+            &[pos2(sx, plot.top()), pos2(sx, plot.bottom())],
+            Stroke::new(1.0, white(46)),
+            3.0,
+            3.0,
+        ));
+        if detailed {
+            painter.text(
+                pos2(sx + 5.0, plot.top() + 4.0),
+                Align2::LEFT_TOP,
+                "сегодня",
+                FontId::proportional(10.0),
+                theme::TEXT_MUTED,
+            );
         }
     }
-    painter.add(egui::Shape::mesh(mesh));
-    painter.line(points, Stroke::new(2.0, line_color));
 
-    // Точки изменений: рост — зелёная, падение — красная.
-    let changes: Vec<(&RankPoint, Option<&RankPoint>, Pos2)> = {
-        let in_queue: Vec<&RankPoint> = history.iter().filter(|p| p.queue == queue).collect();
-        in_queue
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.taken_at >= since)
-            .map(|(i, p)| {
-                let previous = i.checked_sub(1).map(|j| in_queue[j]);
-                let x = plot.left() + (p.taken_at - since) as f32 / (now - since).max(1) as f32 * plot.width();
-                (*p, previous, pos2(x, y(history::ladder(&p.stats))))
-            })
-            .collect()
-    };
-    for (point, previous, pos) in &changes {
-        let delta = previous.map_or(0, |prev| history::ladder(&point.stats) - history::ladder(&prev.stats));
-        let color = if delta > 0 { theme::GREEN } else if delta < 0 { theme::RED } else { theme::ACCENT_LIGHT };
-        painter.circle_filled(*pos, 3.2, theme::CARD);
-        painter.circle_stroke(*pos, 3.2, Stroke::new(1.6, color));
+    // Заливка под линией: от цвета линии к прозрачному у нижнего края.
+    let line_color = theme::ACCENT_LIGHT;
+    if n > 1 {
+        let mut mesh = egui::Mesh::default();
+        for (index, point) in points.iter().enumerate() {
+            mesh.colored_vertex(*point, alpha(line_color, 46));
+            mesh.colored_vertex(pos2(point.x, plot.bottom()), alpha(line_color, 0));
+            if index > 0 {
+                let i = index as u32 * 2;
+                mesh.add_triangle(i - 2, i - 1, i);
+                mesh.add_triangle(i - 1, i + 1, i);
+            }
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        painter.line(points.clone(), Stroke::new(2.0, line_color));
+    }
+
+    // Точки изменений: рост — зелёная, падение — красная; первая (начало периода) —
+    // цветом линии. Если точки совсем тесные, кружки не рисуем — остаётся линия.
+    if n == 1 || x(1) - x(0) >= 7.0 {
+        for (index, (point, previous, pos)) in changes.iter().enumerate() {
+            let delta = previous.map_or(0, |prev| history::ladder(&point.stats) - history::ladder(&prev.stats));
+            let color = match delta {
+                _ if index == 0 => theme::ACCENT_LIGHT,
+                d if d > 0 => theme::GREEN,
+                d if d < 0 => theme::RED,
+                _ => theme::ACCENT_LIGHT,
+            };
+            painter.circle_filled(*pos, 3.2, theme::CARD);
+            painter.circle_stroke(*pos, 3.2, Stroke::new(1.6, color));
+        }
     }
 
     if !detailed {
         return;
     }
-    // Подписи времени снизу.
-    let days = (now - since) / DAY;
-    for (x, text) in [
-        (plot.left(), format!("{days} дн назад")),
-        (plot.center().x, format!("{} дн назад", days / 2)),
-        (plot.right(), "сейчас".to_string()),
-    ] {
-        let anchor = if x == plot.left() {
-            Align2::LEFT_TOP
-        } else if x == plot.right() {
-            Align2::RIGHT_TOP
-        } else {
-            Align2::CENTER_TOP
-        };
-        painter.text(pos2(x, plot.bottom() + 4.0), anchor, text, FontId::proportional(10.0), theme::TEXT_HINT);
+    // Подписи снизу: когда была первая и последняя запись.
+    let edge = |e: &(&RankPoint, Option<&RankPoint>, i32)| format::relative_time(e.0.taken_at);
+    let font = FontId::proportional(10.0);
+    painter.text(pos2(plot.left(), plot.bottom() + 4.0), Align2::LEFT_TOP, edge(&entries[0]), font.clone(), theme::TEXT_HINT);
+    if n > 1 {
+        painter.text(pos2(plot.right(), plot.bottom() + 4.0), Align2::RIGHT_TOP, edge(&entries[n - 1]), font, theme::TEXT_HINT);
     }
 
     // Наведение: ближайшая точка изменения по горизонтали.
@@ -871,6 +898,10 @@ mod tests {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 lp_tiles(ui, history, Queue::Solo, now - 30 * DAY);
                 lp_chart(ui, history, &[], Queue::Solo, now - 30 * DAY, vec2(DIALOG_WIDTH, 200.0));
+                // График ранга: весь период, период с одной записью и без записей.
+                for since in [now - 30 * DAY, now - 2 * DAY - 1, now - DAY] {
+                    chart(ui, history, Queue::Solo, since, now, vec2(DIALOG_WIDTH, 200.0), true);
+                }
             })
             .drop_without_applying_deltas();
         }
