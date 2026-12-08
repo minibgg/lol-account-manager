@@ -51,7 +51,29 @@ use crate::ui::games_view::{GamesAction, GamesView, HistoryLoad};
 use crate::ui::keymap::{self, Action, Screen};
 use crate::ui::terminal::{self, CommandEvent, CommandLine, Hint};
 use crate::ui::clash_history_view::{self, HistoryAction};
+use crate::ui::snow::{self, Snow, SnowColor, WeatherMode};
 use crate::ui::{clash_view, lobby_view, wallpapers_view, window_frame};
+
+/// Что можно делать со снегом: для настроек.
+const SNOW_ACTIONS: [(&str, &str); 7] = [
+    ("щелчок", "по пустому месту — подбросить горсть снега"),
+    ("зажать кнопку", "слепить снежок, отпустить — бросить"),
+    ("курсор над сугробом", "разгрести"),
+    ("щелчок по панели аккаунта", "стряхнуть с неё снег"),
+    ("щелчок по лампочке", "погасить или зажечь"),
+    ("снеговик", "первый щелчок сбивает ведро, второй рассыпает"),
+    ("погода и цвет снега", "в шапке окна"),
+];
+
+/// Короткая строка подсказок со снегом внизу экрана.
+const SNOW_HINTS: [(&str, &str); 6] = [
+    ("щелчок", "снег"),
+    ("зажать", "снежок"),
+    ("курсор над сугробом", "разгрести"),
+    ("щелчок по панели", "стряхнуть"),
+    ("лампочка", "погасить"),
+    ("снеговик", "сбить ведро"),
+];
 
 /// Загрузка истории: открытые окна перечитывают архив после каждых стольких новых игр.
 const HISTORY_RELOAD_EVERY: usize = 20;
@@ -71,6 +93,14 @@ const TRAY_KEY: &str = "close_to_tray";
 const NOTIFY_KEY: &str = "notifications";
 /// Ключ в window.ron: глобальная клавиша Ctrl+Shift+L («0» — выключена).
 const HOTKEY_KEY: &str = "global_hotkey";
+/// Зимнее оформление в window.ron: «0» — выключено.
+const WINTER_KEY: &str = "winter";
+/// Строка подсказок со снегом внизу экрана: «1» — показывать.
+const SNOW_HINTS_KEY: &str = "snow_hints";
+/// Погода: auto, calm, snow, wind, off.
+const WEATHER_KEY: &str = "snow_weather";
+/// Цвет снега: white, client или ранг (gold…).
+const SNOW_COLOR_KEY: &str = "snow_color";
 /// Сколько ждём после игры, прежде чем показать уведомление Windows: клиент League
 /// отдаёт новые LP и саму игру не одновременно — собираем всё в одно уведомление.
 const TOAST_DELAY: Duration = Duration::from_secs(8);
@@ -246,6 +276,8 @@ pub struct App {
     hello: HelloState,
     update: UpdateState,
     desktop: DesktopState,
+    /// Зимнее оформление: снег, сугробы, гирлянда (см. ui/snow.rs).
+    snow: Snow,
     /// Поиск, фильтр по тегу и сортировка над списком.
     view: ListView,
     images: ImageStore,
@@ -324,6 +356,18 @@ impl App {
         {
             view.sort = sort;
         }
+        // Зимнее оформление: галочки, погода и цвет снега с прошлого запуска.
+        let mut snow = Snow::default();
+        if let Some(storage) = cc.storage {
+            snow.enabled = storage.get_string(WINTER_KEY).as_deref() != Some("0");
+            snow.hints = storage.get_string(SNOW_HINTS_KEY).as_deref() == Some("1");
+            if let Some(mode) = storage.get_string(WEATHER_KEY).and_then(|k| WeatherMode::from_key(&k)) {
+                snow.set_mode(mode);
+            }
+            if let Some(color) = storage.get_string(SNOW_COLOR_KEY).and_then(|k| SnowColor::from_key(&k)) {
+                snow.color = color;
+            }
+        }
         // Только в debug-сборке: LOLAM_DEBUG_PAGE=lobby|settings|add|match открывает страницу
         // или форму сразу — чтобы проверять внешний вид по скриншотам без кликов.
         let (page, form) = match std::env::var("LOLAM_DEBUG_PAGE").as_deref() {
@@ -360,6 +404,7 @@ impl App {
             transfer: TransferState::default(),
             hello: HelloState::default(),
             desktop,
+            snow,
             update: UpdateState {
                 auto: true,
                 can_install: update::can_self_install(),
@@ -1365,6 +1410,7 @@ impl App {
         let lobby_active = lobby_active || self.clash.is_shown();
         let (status, status_color, status_hint) = terminal_status(&self.lcu, self.lobby.phase);
         let new_version = self.update.available.as_ref().map(|info| info.version);
+        let winter = self.snow.visible(unix_now());
         let mut go = None;
         egui::Panel::top("header")
             .frame(egui::Frame::new().inner_margin(Margin {
@@ -1410,11 +1456,289 @@ impl App {
                         {
                             go = Some(Screen::Settings);
                         }
+                        if winter {
+                            self.snow_menus(ui);
+                        }
                     });
                 });
             });
         if let Some(screen) = go {
             self.go_to(screen);
+        }
+    }
+
+    /// Содержимое текущей вкладки.
+    fn page_contents(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame, actions: &mut Vec<Invocation>) {
+        match self.page {
+            Page::Accounts => actions.extend(self.accounts_page(ui)),
+            Page::Lobby => {
+                // Клиент сообщает об идущем турнире Clash — показываем его вместо лобби.
+                if self.clash.is_shown() {
+                    if let Some(request) = clash_view::show(ui, &self.clash) {
+                        self.open_clash_history(request);
+                    }
+                } else {
+                    let region = self.client_region();
+                    let mut auto_accept = self.auto_accept;
+                    let action = lobby_view::show(ui, &self.lobby, region, &self.clash.schedule, &mut auto_accept);
+                    self.set_auto_accept(auto_accept);
+                    match action {
+                        lobby_view::LobbyAction::None => {}
+                        lobby_view::LobbyAction::OpenedProfile => self.notify("Профиль открыт в браузере"),
+                        lobby_view::LobbyAction::OpenMatch(game) => {
+                            match self.accounts.iter().find(|a| a.id == game.account_id) {
+                                Some(account) => {
+                                    let owner = account.riot_id.clone();
+                                    self.open_match(game.account_id, owner, game.summary);
+                                }
+                                None => self.notify("Аккаунт этой игры уже удалён"),
+                            }
+                        }
+                    }
+                }
+            }
+            Page::Wallpapers => {
+                // Каталог грузим один раз — при первом открытии вкладки.
+                if !self.wallpapers.requested {
+                    self.wallpapers.requested = true;
+                    self.wallpapers.loading = true;
+                    self.backend.send(Command::LoadSkins);
+                }
+                let connected = self.lcu_connected();
+                let (action, needed) = wallpapers_view::show(ui, &mut self.wallpapers, &self.images, connected);
+                // Арты видимых плиток и превью — каждый просим один раз.
+                for key in self.images.take_missing(needed) {
+                    self.backend.send(Command::LoadImage(key));
+                }
+                match action {
+                    wallpapers_view::Action::Load => {
+                        self.wallpapers.loading = true;
+                        self.wallpapers.load_error = None;
+                        self.backend.send(Command::LoadSkins);
+                    }
+                    wallpapers_view::Action::Set(id) => {
+                        self.wallpapers.setting = true;
+                        self.wallpapers.status = None;
+                        self.backend.send(Command::SetBackground { skin_id: id });
+                    }
+                    wallpapers_view::Action::None => {}
+                }
+            }
+            Page::Settings => self.settings_page(ui, frame),
+        }
+    }
+
+    /// Карточка «после игры», модальные окна и закрытие ради установщика обновления.
+    fn overlays(&mut self, ctx: &egui::Context) {
+        // Карточка «после игры» и модальные окна — поверх всего.
+        if let Some(card) = &mut self.post_game
+            && card.show(ctx, &self.images)
+        {
+            self.post_game = None;
+        }
+        self.dialogs(ctx);
+        // Установщик новой версии запущен: закрываемся, чтобы он смог заменить exe-файл.
+        if self.update.installing {
+            self.desktop.quitting = true; // не в трей, а закрыться по-настоящему
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Соло-ранг аккаунта, в который выполнен вход в клиенте League (для цвета снега).
+    fn client_solo(&self) -> Option<(&Account, &crate::riot::RankedStats)> {
+        let account = self.accounts.iter().find(|a| self.is_in_client(a))?;
+        let solo = account.cache.as_ref()?.ranked.solo.as_ref()?;
+        Some((account, solo))
+    }
+
+    fn client_tier(&self) -> Option<crate::riot::Tier> {
+        self.client_solo().map(|(_, solo)| solo.tier)
+    }
+
+    /// Полоса гирлянды под шапкой (только зимой).
+    fn garland_band(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("garland")
+            .frame(egui::Frame::new())
+            .exact_size(snow::GARLAND_HEIGHT)
+            .show(ui, |ui| {
+                let viewport = ui.ctx().viewport_rect();
+                let rect = egui::Rect::from_x_y_ranges(viewport.x_range(), ui.max_rect().y_range());
+                self.snow.garland_area(ui, rect);
+            });
+    }
+
+    /// Полоса сугробов над подвалом и над ней — подсказки со снегом, если включены.
+    fn drift_band(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("drift")
+            .frame(egui::Frame::new())
+            .exact_size(snow::DRIFT_ROWS * 11.0 + 2.0)
+            .show(ui, |ui| {
+                let viewport = ui.ctx().viewport_rect();
+                let rect = egui::Rect::from_x_y_ranges(viewport.x_range(), ui.max_rect().y_range());
+                self.snow.drift_area(ui, rect);
+            });
+        if !self.snow.hints {
+            return;
+        }
+        egui::Panel::bottom("snow_hints")
+            .frame(egui::Frame::new().inner_margin(Margin::symmetric(16, 0)))
+            .exact_size(22.0)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    for (key, what) in SNOW_HINTS {
+                        let font = theme::mono(11.5);
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(key, 0.0, egui::text::TextFormat::simple(font.clone(), theme::TEXT));
+                        job.append(&format!(" {what}"), 0.0, egui::text::TextFormat::simple(font, theme::TEXT_HINT));
+                        ui.label(job);
+                    }
+                });
+            });
+    }
+
+    /// Меню «погода» и «цвет снега» в шапке.
+    fn snow_menus(&mut self, ui: &mut egui::Ui) {
+        let font = theme::mono(12.0);
+        let tier = self.client_tier();
+        let client = self.client_solo().map(|(account, solo)| format!("{} · {}", account.riot_id, terminal::rank_text(solo)));
+        let white = snow::rgb([0xF5, 0xFA, 0xFF]);
+        let tier_color = |t: crate::riot::Tier| snow::rgb(snow::tier_rgb(t));
+
+        // Справа налево: сначала цвет снега, левее — погода.
+        let swatch = match self.snow.color {
+            SnowColor::White => white,
+            SnowColor::Client => tier.map_or(white, tier_color),
+            SnowColor::Tier(t) => tier_color(t),
+        };
+        let color_name = match self.snow.color {
+            SnowColor::White => "белый",
+            SnowColor::Client => "ранг аккаунта в клиенте",
+            SnowColor::Tier(t) => snow::tier_name(t),
+        };
+        let title = (
+            RichText::new("снег ").font(font.clone()).color(theme::TEXT_MUTED),
+            RichText::new("■").font(font.clone()).color(swatch),
+            RichText::new(" ▾").font(font.clone()).color(theme::TEXT_HINT),
+        );
+        let current = self.snow.color;
+        let mut chosen = None;
+        ui.menu_button(title, |ui| {
+            ui.label(RichText::new("цвет снега").size(11.5).color(theme::TEXT_HINT));
+            if ui.selectable_label(current == SnowColor::White, (RichText::new("■ ").color(white), "белый")).clicked() {
+                chosen = Some(SnowColor::White);
+            }
+            let note = client.unwrap_or_else(|| "клиент League не запущен".into());
+            let item = (
+                RichText::new("■ ").color(tier.map_or(white, tier_color)),
+                "ранг в клиенте  ",
+                RichText::new(note).size(11.5).color(theme::TEXT_HINT),
+            );
+            if ui.selectable_label(current == SnowColor::Client, item).clicked() {
+                chosen = Some(SnowColor::Client);
+            }
+            ui.separator();
+            ui.label(RichText::new("цвета рангов").size(11.5).color(theme::TEXT_HINT));
+            egui::Grid::new("snow_tiers").num_columns(2).show(ui, |ui| {
+                for (i, (t, _, name, rgb)) in snow::TIERS.iter().enumerate() {
+                    let item = (RichText::new("■ ").color(snow::rgb(*rgb)), *name);
+                    if ui.selectable_label(current == SnowColor::Tier(*t), item).clicked() {
+                        chosen = Some(SnowColor::Tier(*t));
+                    }
+                    if i % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+            if chosen.is_some() {
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text(format!("Цвет снега: {color_name}"));
+        if let Some(color) = chosen {
+            self.snow.color = color;
+        }
+
+        let (weather, dir, left) = self.snow.weather_now();
+        let arrow = match (weather, dir > 0.0) {
+            (snow::Weather::Wind, true) => " →",
+            (snow::Weather::Wind, false) => " ←",
+            _ => "",
+        };
+        let now = format!("{}{arrow}", weather.label());
+        let (icon, short) = match self.snow.mode {
+            WeatherMode::Auto => ("↻", "авто".to_string()),
+            WeatherMode::Off => ("○", "выкл".to_string()),
+            _ => (weather.icon(), now.clone()),
+        };
+        let title = (
+            RichText::new(format!("{icon} ")).font(font.clone()).color(theme::TEXT),
+            RichText::new(short).font(font.clone()).color(theme::TEXT_MUTED),
+            RichText::new(" ▾").font(font).color(theme::TEXT_HINT),
+        );
+        let mode = self.snow.mode;
+        let mut pick = None;
+        ui.menu_button(title, |ui| {
+            ui.label(RichText::new("погода").size(11.5).color(theme::TEXT_HINT));
+            let auto_note = match left {
+                Some(secs) => format!("сейчас {now}, ещё {secs} с"),
+                None => "меняется сама".into(),
+            };
+            let item = ("↻ авто  ", RichText::new(auto_note).size(11.5).color(theme::TEXT_HINT));
+            if ui.selectable_label(mode == WeatherMode::Auto, item).clicked() {
+                pick = Some(WeatherMode::Auto);
+            }
+            for (m, w, note) in [
+                (WeatherMode::Calm, snow::Weather::Calm, "редкий, без ветра"),
+                (WeatherMode::Snow, snow::Weather::Snow, "обычный"),
+                (WeatherMode::Wind, snow::Weather::Wind, "снег летит вбок"),
+            ] {
+                let item = (format!("{} {}  ", w.icon(), w.label()), RichText::new(note).size(11.5).color(theme::TEXT_HINT));
+                if ui.selectable_label(mode == m, item).clicked() {
+                    pick = Some(m);
+                }
+            }
+            ui.separator();
+            let item = ("○ выкл  ", RichText::new("снег и гирлянда стоят").size(11.5).color(theme::TEXT_HINT));
+            if ui.selectable_label(mode == WeatherMode::Off, item).clicked() {
+                pick = Some(WeatherMode::Off);
+            }
+            if pick.is_some() {
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Погода. Авто — меняется сама каждые 10–20 секунд");
+        if let Some(mode) = pick {
+            self.snow.set_mode(mode);
+        }
+    }
+
+    /// Зимнее оформление (см. ui/snow.rs).
+    fn winter_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label(theme::caps("Оформление"));
+        ui.add_space(6.0);
+        let label = |text: &str| RichText::new(text).size(12.5).color(theme::TEXT);
+        ui.checkbox(&mut self.snow.enabled, label("зимнее оформление: снег, сугробы и гирлянда"));
+        let text = if snow::in_season(unix_now()) {
+            "Снег идёт с декабря по февраль и только пока окно приложения активно: в игре и в трее \
+             он стоит и не нагружает компьютер. Погода и цвет снега — в шапке окна."
+        } else {
+            "Включится само в декабре и продержится до конца февраля."
+        };
+        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(theme::TEXT_MUTED)).wrap());
+        ui.add_space(4.0);
+        ui.add_enabled_ui(self.snow.enabled, |ui| {
+            ui.checkbox(&mut self.snow.hints, label("подсказки: что можно делать со снегом — внизу главного экрана"));
+        });
+        ui.add_space(8.0);
+        ui.label(RichText::new("что можно делать со снегом").size(11.5).color(theme::TEXT_HINT));
+        for (key, what) in SNOW_ACTIONS {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(key).font(theme::mono(12.0)).color(theme::TEXT));
+                ui.label(RichText::new(what).size(12.0).color(theme::TEXT_MUTED));
+            });
         }
     }
 
@@ -1631,7 +1955,10 @@ impl App {
         }
         let scroll_to_cursor = std::mem::take(&mut self.scroll_to_cursor);
         // Панели аккаунта нужно ~190 px, остальное — таблице.
-        const DETAILS_HEIGHT: f32 = 196.0;
+        // Зимой над панелью — место для снега.
+        let winter = self.snow.visible(unix_now());
+        let details_gap = if winter { snow::CAP_GAP } else { 12.0 };
+        let details_height = 184.0 + details_gap;
         let table = terminal::Table {
             accounts: &visible,
             cursor: self.cursor,
@@ -1641,13 +1968,17 @@ impl App {
             refreshing: &self.refreshing,
             errors: &self.errors,
             scroll_to_cursor,
-            max_height: (ui.available_height() - DETAILS_HEIGHT).max(terminal::ROW_HEIGHT * 3.0),
+            max_height: (ui.available_height() - details_height).max(terminal::ROW_HEIGHT * 3.0),
         };
         if let Some(id) = table.show(ui) {
             out.push(Invocation::on(Action::Select, id));
         }
-        ui.add_space(12.0);
+        ui.add_space(details_gap);
         if let Some(account) = visible.iter().find(|a| Some(a.id) == self.cursor) {
+            if winter {
+                let top = ui.cursor().top();
+                self.snow.panel_area(ui, ui.max_rect().left(), top, ui.max_rect().width());
+            }
             let details = terminal::Details {
                 account,
                 in_client: in_client == Some(account.id),
@@ -1658,6 +1989,9 @@ impl App {
             };
             if let Some(run) = details.show(ui) {
                 out.push(run);
+            }
+            if winter {
+                self.snow.panel_bottom(ui.cursor().top());
             }
         }
         out
@@ -2391,6 +2725,11 @@ impl App {
             theme::panel().inner_margin(Margin::same(16)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.game_settings(ui);
+            });
+            ui.add_space(12.0);
+            theme::panel().inner_margin(Margin::same(16)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.winter_settings(ui);
             });
             ui.add_space(12.0);
             theme::panel().inner_margin(Margin::same(16)).show(ui, |ui| {
@@ -3229,9 +3568,15 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // Фон — первым: всё остальное рисуется поверх (панели прозрачные).
         window_frame::background(ui);
-        self.request_images();
         // Context — дешёвый клон (указатель).
         let ctx = ui.ctx().clone();
+        // Зимой — снег сразу поверх фона, под всем остальным.
+        let winter = self.snow.visible(unix_now());
+        if winter {
+            let tier = self.client_tier();
+            self.snow.begin(&ctx, ui.painter(), tier);
+        }
+        self.request_images();
         self.close_to_tray(&ctx);
         self.expire_notice(&ctx);
         // Арты образов, которые давно не рисовались, — из памяти (их тысячи на «Обоях»).
@@ -3240,7 +3585,13 @@ impl eframe::App for App {
         let mut actions = self.hotkeys(&ctx);
         // Порядок важен: сначала верхняя и нижняя панели, CentralPanel — последней.
         self.header(ui);
+        if winter {
+            self.garland_band(ui);
+        }
         actions.extend(self.footer(ui));
+        if winter {
+            self.drift_band(ui);
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(Margin {
                 left: 16,
@@ -3248,62 +3599,12 @@ impl eframe::App for App {
                 top: 12,
                 bottom: 8,
             }))
-            .show(ui, |ui| match self.page {
-                Page::Accounts => actions.extend(self.accounts_page(ui)),
-                Page::Lobby => {
-                    // Клиент сообщает об идущем турнире Clash — показываем его вместо лобби.
-                    if self.clash.is_shown() {
-                        if let Some(request) = clash_view::show(ui, &self.clash) {
-                            self.open_clash_history(request);
-                        }
-                    } else {
-                        let region = self.client_region();
-                        let mut auto_accept = self.auto_accept;
-                        let action = lobby_view::show(ui, &self.lobby, region, &self.clash.schedule, &mut auto_accept);
-                        self.set_auto_accept(auto_accept);
-                        match action {
-                            lobby_view::LobbyAction::None => {}
-                            lobby_view::LobbyAction::OpenedProfile => self.notify("Профиль открыт в браузере"),
-                            lobby_view::LobbyAction::OpenMatch(game) => {
-                                match self.accounts.iter().find(|a| a.id == game.account_id) {
-                                    Some(account) => {
-                                        let owner = account.riot_id.clone();
-                                        self.open_match(game.account_id, owner, game.summary);
-                                    }
-                                    None => self.notify("Аккаунт этой игры уже удалён"),
-                                }
-                            }
-                        }
-                    }
+            .show(ui, |ui| {
+                // Пустое место под виджетами: щелчок — горсть снега, зажать — снежок.
+                if winter {
+                    self.snow.free_area(ui, ui.max_rect());
                 }
-                Page::Wallpapers => {
-                    // Каталог грузим один раз — при первом открытии вкладки.
-                    if !self.wallpapers.requested {
-                        self.wallpapers.requested = true;
-                        self.wallpapers.loading = true;
-                        self.backend.send(Command::LoadSkins);
-                    }
-                    let connected = self.lcu_connected();
-                    let (action, needed) = wallpapers_view::show(ui, &mut self.wallpapers, &self.images, connected);
-                    // Арты видимых плиток и превью — каждый просим один раз.
-                    for key in self.images.take_missing(needed) {
-                        self.backend.send(Command::LoadImage(key));
-                    }
-                    match action {
-                        wallpapers_view::Action::Load => {
-                            self.wallpapers.loading = true;
-                            self.wallpapers.load_error = None;
-                            self.backend.send(Command::LoadSkins);
-                        }
-                        wallpapers_view::Action::Set(id) => {
-                            self.wallpapers.setting = true;
-                            self.wallpapers.status = None;
-                            self.backend.send(Command::SetBackground { skin_id: id });
-                        }
-                        wallpapers_view::Action::None => {}
-                    }
-                }
-                Page::Settings => self.settings_page(ui, frame),
+                self.page_contents(ui, frame, &mut actions);
             });
         if !actions.is_empty() {
             ctx.request_repaint();
@@ -3311,17 +3612,10 @@ impl eframe::App for App {
         for action in actions {
             self.run(action, &ctx);
         }
-        // Карточка «после игры» и модальные окна — поверх всего.
-        if let Some(card) = &mut self.post_game
-            && card.show(&ctx, &self.images)
-        {
-            self.post_game = None;
-        }
-        self.dialogs(&ctx);
-        // Установщик новой версии запущен: закрываемся, чтобы он смог заменить exe-файл.
-        if self.update.installing {
-            self.desktop.quitting = true; // не в трей, а закрыться по-настоящему
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.overlays(&ctx);
+        // Снег на панели аккаунта, снеговик, снежок и комья — поверх текста.
+        if winter {
+            self.snow.end(&ctx, ui.painter());
         }
         window_frame::border(&ctx);
         // Последним: курсор «изменить размер» у краёв окна не должен перебиваться.
@@ -3339,6 +3633,10 @@ impl eframe::App for App {
         storage.set_string(NOTIFY_KEY, notifications.to_string());
         let hotkey = if self.desktop.hotkey.is_some() { "1" } else { "0" };
         storage.set_string(HOTKEY_KEY, hotkey.to_string());
+        storage.set_string(WINTER_KEY, if self.snow.enabled { "1" } else { "0" }.to_string());
+        storage.set_string(SNOW_HINTS_KEY, if self.snow.hints { "1" } else { "0" }.to_string());
+        storage.set_string(WEATHER_KEY, self.snow.mode.key().to_string());
+        storage.set_string(SNOW_COLOR_KEY, self.snow.color.key().to_string());
     }
 
     /// Внутреннее состояние egui (прокрутка, раскрытые блоки и т. п.) не сохраняем:
