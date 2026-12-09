@@ -4,7 +4,9 @@
 //!
 //! Пометки после ника: «↺3» — вы уже играли с ним (или против него) 3 раза, по архиву игр
 //! всех ваших аккаунтов; «смурф?» — новый аккаунт, который играет как опытный. Подробности —
-//! в подсказке при наведении на строку. Пока лобби нет — расписание турниров Clash.
+//! в подсказке при наведении на строку. Противники, которые, похоже, играют вместе (общие
+//! игры за одну команду в истории), подкрашены цветом своей пати; порядок строк не меняется.
+//! Пока лобби нет — расписание турниров Clash.
 
 use eframe::egui::{self, Align, Color32, CursorIcon, Layout, Rect, RichText, Sense, Stroke, pos2, vec2};
 
@@ -117,11 +119,12 @@ fn section_title(ui: &mut egui::Ui, title: &str, color: Color32) {
 }
 
 /// Шапка таблицы: названия колонок и черта под ними.
-fn table_head(ui: &mut egui::Ui, headers: &[&str], columns: &[f32]) {
+/// `inset` — отступ слева (у противников под ним полоска пати).
+fn table_head(ui: &mut egui::Ui, headers: &[&str], columns: &[f32], inset: f32) {
     let font = theme::mono(FONT);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     let painter = ui.painter();
-    let mut x = head.left();
+    let mut x = head.left() + inset;
     for (index, title) in headers.iter().enumerate() {
         painter.text(pos2(x, head.center().y), egui::Align2::LEFT_CENTER, *title, font.clone(), theme::TEXT_HINT);
         x += columns.get(index).copied().unwrap_or(0.0);
@@ -323,16 +326,37 @@ fn met_row(ui: &egui::Ui, rect: Rect, game: &MetGame, now: i64, hovered: bool) {
 
 /// Таблица противников.
 fn enemy_table(ui: &mut egui::Ui, enemies: &[EnemyPlayer], region: Option<Region>, action: &mut LobbyAction) {
-    table_head(ui, &ENEMY_HEADERS, &ENEMY_COLUMNS);
+    table_head(ui, &ENEMY_HEADERS, &ENEMY_COLUMNS, PREMADE_INSET);
     ui.push_id("lobby_enemies", |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for enemy in enemies {
             let smurf = lobby::smurf_hint(enemy.profile.as_ref(), enemy.form.as_ref());
-            let notes = notes(enemy.met.as_ref(), smurf.as_deref());
+            let mut notes = notes(enemy.met.as_ref(), smurf.as_deref());
+            notes.extend(enemy.premade.as_ref().map(premade_note));
             let (rect, hovered) = link_row(ui, region, enemy.riot_id.as_ref(), &notes, enemy.met.as_ref(), action);
             enemy_row(ui, rect, enemy, smurf.is_some(), hovered);
         }
     });
+}
+
+/// Отступ слева у строк противников: под ним полоска пати.
+const PREMADE_INSET: f32 = 10.0;
+/// Цвета пати в команде (в одной команде больше двух пати не бывает).
+const PREMADE_COLORS: [Color32; 2] = [Color32::from_rgb(0x5C, 0xC8, 0xE0), Color32::from_rgb(0xC0, 0x8B, 0xF0)];
+
+/// «Похоже, играет вместе с Ник на Ари: 6 общих игр за одну команду среди последних».
+fn premade_note(premade: &lobby::Premade) -> String {
+    let mates: Vec<String> = premade
+        .mates
+        .iter()
+        .map(|(who, games)| format!("{who} ({})", lobby::games_count(*games)))
+        .collect();
+    format!(
+        "Похоже, играет вместе с: {}. Это общие игры за одну команду среди последних {} — \
+         догадка по истории, а не данные клиента.",
+        mates.join(", "),
+        crate::riot::models::FETCH_MATCHES
+    )
 }
 
 /// Пояснения к пометкам строки — для подсказки при наведении.
@@ -402,6 +426,12 @@ pub(crate) fn recent_form(form: Option<&RecentForm>) -> Vec<(String, Color32)> {
 /// Строка противника: «бот  ник#тег  джинкс  алмаз II 64lp · 120W  3 игры · 67%  55% из 20 …».
 fn enemy_row(ui: &egui::Ui, rect: Rect, enemy: &EnemyPlayer, smurf: bool, hovered: bool) {
     let painter = ui.painter_at(rect);
+    // Пати: строка подкрашена цветом группы, слева — полоска того же цвета.
+    if let Some(premade) = &enemy.premade {
+        let color = PREMADE_COLORS[premade.group % PREMADE_COLORS.len()];
+        painter.rect_filled(rect, 0, theme::alpha(color, 20));
+        painter.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 0, color);
+    }
     if hovered {
         painter.rect_filled(rect, 0, white(7));
     }
@@ -431,7 +461,7 @@ fn enemy_row(ui: &egui::Ui, rect: Rect, enemy: &EnemyPlayer, smurf: bool, hovere
         job(&[(&on_champion, on_champion_color)], &font),
         job(&form, &font),
     ];
-    let mut x = rect.left();
+    let mut x = rect.left() + PREMADE_INSET;
     for (index, mut cell) in cells.into_iter().enumerate() {
         let width = ENEMY_COLUMNS.get(index).copied().unwrap_or(rect.right() - x) - 8.0;
         cell.wrap = egui::text::TextWrapping::truncate_at_width(width.max(8.0));
@@ -584,7 +614,7 @@ pub(crate) fn rank_cell(stats: Option<Option<&RankedStats>>) -> (String, Color32
 
 /// Таблица игроков.
 fn table(ui: &mut egui::Ui, state: &LobbyState, region: Option<Region>, action: &mut LobbyAction) {
-    table_head(ui, &HEADERS, &COLUMNS);
+    table_head(ui, &HEADERS, &COLUMNS, 0.0);
     ui.push_id("lobby_table", |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for player in &state.players {
@@ -715,6 +745,10 @@ mod tests {
             enemies: vec![EnemyPlayer {
                 riot_id: RiotId::parse("Foe#RU1").ok(),
                 met: Some(met),
+                premade: Some(lobby::Premade {
+                    group: 1,
+                    mates: vec![("Mate на Ари".into(), 3)],
+                }),
                 ..EnemyPlayer::default()
             }],
             ..LobbyState::default()

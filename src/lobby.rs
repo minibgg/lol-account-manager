@@ -230,8 +230,87 @@ pub struct EnemyPlayer {
     pub profile: Option<PlayerProfile>,
     /// Последние игры; `None` — ещё не загружены.
     pub form: Option<RecentForm>,
+    /// Последние игры без ремейков: (номер игры, победа) — чтобы найти, кто играет вместе.
+    pub recent_games: Vec<(String, bool)>,
+    /// Похоже, играет вместе с кем-то из этой команды (см. [`mark_premades`]).
+    pub premade: Option<Premade>,
     /// Прошлые игры с этим игроком (по архиву всех ваших аккаунтов); `None` — не встречались.
     pub met: Option<Encounters>,
+}
+
+// ----- Кто играет вместе ----------------------------------------------------------
+
+/// Сколько общих игр за одну команду среди последних нужно, чтобы считать игроков пати.
+/// Одна общая игра бывает и у незнакомых (попали вместе случайно), две — уже вряд ли.
+pub const PREMADE_MIN_GAMES: u32 = 2;
+
+/// Игрок, похоже, в пати с кем-то из своей команды.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Premade {
+    /// Номер пати в команде: 0, 1… — по нему цвет подсветки.
+    pub group: usize,
+    /// С кем: «ник на Чемпионе» и сколько общих игр за одну команду.
+    pub mates: Vec<(String, u32)>,
+}
+
+/// Ищет пати в команде: двое, у кого в последних играх есть одни и те же игры и в них
+/// одинаковый исход (значит, были в одной команде). Связанные цепочкой — одна пати.
+pub fn mark_premades(players: &mut [EnemyPlayer]) {
+    let n = players.len();
+    let mut pairs: Vec<(usize, usize, u32)> = Vec::new();
+    for i in 0..n {
+        for j in i + 1..n {
+            let shared = players[i]
+                .recent_games
+                .iter()
+                .filter(|game| players[j].recent_games.contains(game))
+                .count() as u32;
+            if shared >= PREMADE_MIN_GAMES {
+                pairs.push((i, j, shared));
+            }
+        }
+    }
+    // Пати — связные группы: у каждого игрока номер «главного» в его группе.
+    let mut leader: Vec<usize> = (0..n).collect();
+    for &(i, j, _) in &pairs {
+        let (a, b) = (leader[i], leader[j]);
+        for l in &mut leader {
+            if *l == b {
+                *l = a;
+            }
+        }
+    }
+    let name = |p: &EnemyPlayer| {
+        let who = p.riot_id.as_ref().map_or("игрок", |id| id.game_name.as_str());
+        match &p.champion {
+            Some(champion) => format!("{who} на {champion}"),
+            None => who.to_string(),
+        }
+    };
+    let mut groups: Vec<usize> = Vec::new();
+    let marks: Vec<Option<Premade>> = (0..n)
+        .map(|i| {
+            let mates: Vec<(String, u32)> = pairs
+                .iter()
+                .filter_map(|&(a, b, shared)| match i {
+                    _ if i == a => Some((name(&players[b]), shared)),
+                    _ if i == b => Some((name(&players[a]), shared)),
+                    _ => None,
+                })
+                .collect();
+            if mates.is_empty() {
+                return None;
+            }
+            let group = groups.iter().position(|&l| l == leader[i]).unwrap_or_else(|| {
+                groups.push(leader[i]);
+                groups.len() - 1
+            });
+            Some(Premade { group, mates })
+        })
+        .collect();
+    for (player, mark) in players.iter_mut().zip(marks) {
+        player.premade = mark;
+    }
 }
 
 // ----- «Уже встречались» и «похоже на смурфа» ------------------------------------
@@ -918,6 +997,39 @@ mod tests {
                 me: Default::default(),
             }),
         }
+    }
+
+    /// Пати: две общие игры с одинаковым исходом — вместе; одна общая игра или разный
+    /// исход (были в разных командах) — нет. Цепочка A–B, B–C — одна пати.
+    #[test]
+    fn premades_need_two_shared_games_on_one_side() {
+        let player = |name: &str, games: &[(&str, bool)]| EnemyPlayer {
+            riot_id: RiotId::parse(&format!("{name}#RU1")).ok(),
+            champion: Some(format!("Чемп{name}")),
+            recent_games: games.iter().map(|(id, win)| (id.to_string(), *win)).collect(),
+            ..EnemyPlayer::default()
+        };
+        let mut team = vec![
+            player("A", &[("g1", true), ("g2", false), ("g9", true)]),
+            player("B", &[("g1", true), ("g2", false), ("g3", true), ("g4", true)]),
+            player("C", &[("g3", true), ("g4", true)]),
+            player("D", &[("g5", true), ("g6", true), ("g9", true)]),
+            player("E", &[("g5", false), ("g6", false), ("g7", true), ("g8", true)]),
+        ];
+        // F и G — отдельная пати во второй группе.
+        team.push(player("F", &[("g7", true), ("g8", true)]));
+        team.push(player("G", &[("g7", true), ("g8", true)]));
+        mark_premades(&mut team);
+        let groups: Vec<Option<usize>> = team.iter().map(|p| p.premade.as_ref().map(|m| m.group)).collect();
+        assert_eq!(groups, [Some(0), Some(0), Some(0), None, Some(1), Some(1), Some(1)]);
+        let b = team[1].premade.as_ref().unwrap();
+        assert_eq!(b.mates, [("A на ЧемпA".to_string(), 2), ("C на ЧемпC".to_string(), 2)]);
+        // Истории нет — пометки снимаются.
+        for p in &mut team {
+            p.recent_games.clear();
+        }
+        mark_premades(&mut team);
+        assert!(team.iter().all(|p| p.premade.is_none()));
     }
 
     /// Общие игры — новые первыми, каждая один раз, не больше [`MET_GAMES_SHOWN`].

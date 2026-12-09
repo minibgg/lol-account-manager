@@ -132,7 +132,10 @@ impl PostGame {
         let opacity = appear.min(left.as_secs_f32() / FADE.as_secs_f32()).min(1.0);
         let animating = self.change_at.elapsed() < ANIMATION;
         if appear < 1.0 || animating || left < FADE {
-            ctx.request_repaint();
+            // Анимации остановлены (неактивное окно) — проснуться хотя бы к концу показа.
+            if !super::perf::animate(ctx) {
+                ctx.request_repaint_after(left);
+            }
         } else {
             ctx.request_repaint_after(left - FADE);
         }

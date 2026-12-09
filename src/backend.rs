@@ -839,11 +839,16 @@ impl Worker {
             }
             if enemy.form.is_none() {
                 match self.lcu.recent_matches(&enemy.puuid).await {
-                    Ok(matches) => enemy.form = Some(RecentForm::from_matches(&matches, enemy.champion_id)),
+                    Ok(matches) => {
+                        enemy.form = Some(RecentForm::from_matches(&matches, enemy.champion_id));
+                        enemy.recent_games =
+                            matches.iter().filter(|m| !m.remake).map(|m| (m.id.clone(), m.win)).collect();
+                    }
                     Err(e) => debug!(error = %e, "история противника не загрузилась"),
                 }
             }
         }
+        lobby::mark_premades(&mut enemies);
         cache.enemies = enemies;
     }
 

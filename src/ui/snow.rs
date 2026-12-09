@@ -671,18 +671,24 @@ impl Snow {
         self.area = area;
         let (minimized, dt) = ctx.input(|i| (i.viewport().minimized.unwrap_or(false), i.unstable_dt));
         let off = self.mode == WeatherMode::Off;
-        // Снег идёт всегда, в том числе в неактивном окне; стоит, только когда окно свёрнуто
-        // (его всё равно не видно) или погода «выкл».
-        let animate = !minimized && !off;
+        // Снег стоит, когда окно свёрнуто (его всё равно не видно), погода «выкл»
+        // или в неактивном окне анимации остановлены (см. ui/perf.rs).
+        let animate = !minimized && !off && super::perf::pace(ctx) != super::perf::Pace::Stopped;
         let target = match self.color {
             SnowColor::White => WHITE,
             SnowColor::Client => client_tier.map_or(WHITE, tier_rgb),
             SnowColor::Tier(tier) => tier_rgb(tier),
         };
         if animate {
-            let k = dt.clamp(0.0, 0.05) * MOCKUP_FPS;
-            self.step(k, dt.clamp(0.0, 0.05), target);
-            ctx.request_repaint();
+            // Шаг физики — не больше 0.05 с: при 10 кадрах/с делаем несколько шагов за кадр,
+            // чтобы снег падал с той же скоростью. После долгой паузы — не больше 0.25 с.
+            let mut left = dt.clamp(0.0, 0.25);
+            while left > 0.0 {
+                let step = left.min(0.05);
+                self.step(step * MOCKUP_FPS, step, target);
+                left -= step;
+            }
+            super::perf::animate(ctx);
         } else {
             self.color_now = target.map(f32::from);
         }

@@ -126,7 +126,7 @@ const COMMANDS: &[Spec] = &[
     Spec { kind: Kind::Go(Screen::Lobby), names: &["лобби", "lobby"], hint: "экран лобби" },
     Spec { kind: Kind::Go(Screen::Settings), names: &["настройки", "settings"], hint: "экран настроек" },
     Spec { kind: Kind::Overview, names: &["сводка", "overview", "итоги"], hint: "все аккаунты за период" },
-    Spec { kind: Kind::Collection, names: &["коллекция", "collection", "чемпион", "образ", "скин"], hint: "на каком аккаунте есть чемпион или образ" },
+    Spec { kind: Kind::Collection, names: &["коллекция", "collection", "чемпион", "образ", "скин"], hint: "на каком аккаунте есть образ" },
     Spec { kind: Kind::Help, names: &["помощь", "help", "?"], hint: "горячие клавиши" },
     Spec { kind: Kind::Quit, names: &["выход", "quit", "exit"], hint: "закрыть программу совсем" },
     Spec { kind: Kind::Update, names: &["обновление", "upgrade", "версия"], hint: "проверить новую версию приложения" },

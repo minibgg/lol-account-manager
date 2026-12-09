@@ -38,6 +38,7 @@ use crate::ui::account_card::CardAction;
 use crate::ui::account_form::{AccountForm, FormAction};
 use crate::ui::account_list::{self, ListView, SortOrder};
 use crate::ui::collection_view::CollectionView;
+use crate::ui::perf::{self, FpsMeter, Perf};
 use crate::ui::image_store::ImageStore;
 use crate::ui::theme::{self, Weight};
 use crate::ui::widgets::{self, Button, Icon, Tone};
@@ -101,6 +102,8 @@ const SNOW_HINTS_KEY: &str = "snow_hints";
 const WEATHER_KEY: &str = "snow_weather";
 /// Цвет снега: white, client или ранг (gold…).
 const SNOW_COLOR_KEY: &str = "snow_color";
+/// Производительность: частота кадров, неактивное окно, переходы (см. ui/perf.rs).
+const PERF_KEY: &str = "perf";
 /// Сколько ждём после игры, прежде чем показать уведомление Windows: клиент League
 /// отдаёт новые LP и саму игру не одновременно — собираем всё в одно уведомление.
 const TOAST_DELAY: Duration = Duration::from_secs(8);
@@ -270,6 +273,11 @@ pub struct App {
     rate_limited_until: Option<Instant>,
     notice: Option<Notice>,
     settings: SettingsState,
+    /// Частота кадров и анимации (панель «Производительность»).
+    perf: Perf,
+    /// Раскрыты ли отдельные пункты производительности.
+    perf_details: bool,
+    fps: FpsMeter,
     league_dir: LeagueDirState,
     /// Экспорт / импорт списка (настройки).
     transfer: TransferState,
@@ -328,7 +336,7 @@ pub struct App {
     overview: Option<OverviewView>,
     /// Окно «Профиль» (статистика по архиву игр, клавиша i).
     profile_view: Option<ProfileView>,
-    /// Окно «Коллекция» (на каком аккаунте есть чемпион или образ, клавиша b).
+    /// Окно «Коллекция» (на каком аккаунте есть образ, клавиша b).
     collection: Option<CollectionView>,
     /// Сохранённые инвентари всех аккаунтов (для «Коллекции»); `None` — ещё не загружены.
     inventories: Option<HashMap<AccountId, Inventory>>,
@@ -400,6 +408,9 @@ impl App {
             rate_limited_until: None,
             notice: None,
             settings: SettingsState::default(),
+            perf: cc.storage.and_then(|s| s.get_string(PERF_KEY)).map(|k| Perf::from_key(&k)).unwrap_or_default(),
+            perf_details: false,
+            fps: FpsMeter::default(),
             league_dir: LeagueDirState::default(),
             transfer: TransferState::default(),
             hello: HelloState::default(),
@@ -1722,8 +1733,8 @@ impl App {
         let label = |text: &str| RichText::new(text).size(12.5).color(theme::TEXT);
         ui.checkbox(&mut self.snow.enabled, label("зимнее оформление: снег, сугробы и гирлянда"));
         let text = if snow::in_season(unix_now()) {
-            "Снег идёт с декабря по февраль, в том числе когда окно не активно. Стоит, только когда \
-             приложение свёрнуто. Погода и цвет снега — в шапке окна."
+            "Снег идёт с декабря по февраль. Стоит, когда приложение свёрнуто, а в неактивном окне — \
+             как выбрано в «Производительности» ниже. Погода и цвет снега — в шапке окна."
         } else {
             "Включится само в декабре и продержится до конца февраля."
         };
@@ -2734,6 +2745,11 @@ impl App {
             ui.add_space(12.0);
             theme::panel().inner_margin(Margin::same(16)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                perf::settings(ui, &mut self.perf, &mut self.perf_details, &self.fps, self.desktop.focused);
+            });
+            ui.add_space(12.0);
+            theme::panel().inner_margin(Margin::same(16)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 self.hello_settings(ui);
             });
             ui.add_space(12.0);
@@ -3388,6 +3404,11 @@ fn debug_lobby(accounts: &[Account]) -> LobbyState {
                 champion_wins: [7, 0, 1, 0][index],
                 streak: [4, -3, 1, -1][index],
             }),
+            // Лес и бот — пати (не соседние строки, как бывает и в игре).
+            premade: (index == 1 || index == 3).then(|| crate::lobby::Premade {
+                group: 0,
+                mates: vec![("напарник".into(), 6)],
+            }),
             ..crate::lobby::EnemyPlayer::default()
         })
         .collect();
@@ -3558,16 +3579,18 @@ fn client_status(status: &LcuStatus, phase: LobbyPhase) -> ClientStatus {
 impl eframe::App for App {
     /// Вызывается перед каждым кадром. Забираем все накопившиеся события:
     /// `try_recv` не ждёт, поэтому окно не тормозит, даже если событий нет.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         while let Some(event) = self.backend.try_recv() {
             self.handle_event(event);
         }
         self.desktop_events(ctx);
+        perf::begin_frame(ctx, frame, &self.perf, self.desktop.focused);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // Фон — первым: всё остальное рисуется поверх (панели прозрачные).
         window_frame::background(ui);
+        self.fps.tick();
         // Context — дешёвый клон (указатель).
         let ctx = ui.ctx().clone();
         // Зимой — снег сразу поверх фона, под всем остальным.
@@ -3637,6 +3660,7 @@ impl eframe::App for App {
         storage.set_string(SNOW_HINTS_KEY, if self.snow.hints { "1" } else { "0" }.to_string());
         storage.set_string(WEATHER_KEY, self.snow.mode.key().to_string());
         storage.set_string(SNOW_COLOR_KEY, self.snow.color.key().to_string());
+        storage.set_string(PERF_KEY, self.perf.key());
     }
 
     /// Внутреннее состояние egui (прокрутка, раскрытые блоки и т. п.) не сохраняем:

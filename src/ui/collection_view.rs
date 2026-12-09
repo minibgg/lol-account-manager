@@ -1,13 +1,13 @@
-//! Окно «Коллекция» (клавиша b, команда «коллекция ари»): на каком аккаунте есть чемпион
-//! или образ, и что вообще есть на каждом аккаунте — чемпионы, образы, валюта, честь,
+//! Окно «Коллекция» (клавиша b, команда «коллекция ари»): на каком аккаунте есть образ
+//! (скин), и что вообще есть на каждом аккаунте — чемпионы, образы, валюта, честь,
 //! ограничения.
 //!
 //! Откуда данные: клиент League отдаёт инвентарь только аккаунта, в который в нём выполнен
 //! вход. Приложение запоминает его каждый раз, когда видит аккаунт в клиенте (см.
 //! `backend::inventory`), поэтому здесь — последнее увиденное, с пометкой «когда».
 //!
-//! Пустая строка поиска — таблица аккаунтов; набрали текст — найденные чемпионы и образы:
-//! «есть на» и «нет на». Esc закрывает окно.
+//! Пустая строка поиска — таблица аккаунтов; набрали текст — найденные образы
+//! и на каких аккаунтах они есть. Esc закрывает окно.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -30,22 +30,12 @@ const HEADERS: [&str; 8] = ["аккаунт", "чемп.", "образы", "си
 /// Больше результатов поиска не показываем — уточните запрос.
 const MAX_HITS: usize = 60;
 
-/// Что нашлось: чемпион или образ.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HitKind {
-    Champion,
-    Skin,
-}
-
-/// Найденный чемпион или образ и на каких аккаунтах он есть.
+/// Найденный образ и на каких аккаунтах он есть.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
-    pub kind: HitKind,
     pub name: String,
     /// Аккаунты, на которых он есть.
     pub owners: Vec<AccountId>,
-    /// Аккаунты с известным инвентарём, на которых его нет.
-    pub missing: Vec<AccountId>,
 }
 
 /// Насколько название подходит под запрос: 0 — совпадает, 1 — начинается с него,
@@ -79,8 +69,8 @@ fn best_score<'a>(names: impl IntoIterator<Item = &'a str>, query: &str) -> Opti
 /// и английские — для поиска. Клиент League отдаёт названия на своём языке.
 pub type Catalog<'a> = HashMap<i64, &'a Skin>;
 
-/// Поиск по инвентарям всех аккаунтов. Чемпионы — первыми; образы подходят и по своему
-/// названию, и по названию чемпиона («ари» — все образы Ари). Названия — по-русски из
+/// Поиск образов по инвентарям всех аккаунтов: подходят и по своему названию, и по
+/// названию чемпиона («ари» — все образы Ари). Сами чемпионы в результаты не попадают. Названия — по-русски из
 /// `catalog`, если он загружен; искать можно и по-русски, и по-английски.
 pub fn search(inventories: &[(AccountId, &Inventory)], catalog: &Catalog, query: &str) -> Vec<Hit> {
     let query = query.trim().to_lowercase();
@@ -102,15 +92,14 @@ pub fn search(inventories: &[(AccountId, &Inventory)], catalog: &Catalog, query:
         (shown, names)
     };
     // BTreeMap — по порядку id, чтобы результат не зависел от порядка в HashMap.
-    let mut champions: BTreeMap<i32, (String, Vec<String>, Vec<AccountId>)> = BTreeMap::new();
+    // Чемпионы — только чтобы найти их образы по имени чемпиона; сами в результатах не нужны.
+    let mut champions: BTreeMap<i32, (String, Vec<String>)> = BTreeMap::new();
     let mut skins: BTreeMap<i32, (String, Vec<String>, i32, Vec<AccountId>)> = BTreeMap::new();
     for (account, inventory) in inventories {
         for champion in &inventory.champion_list {
-            let entry = champions.entry(champion.id).or_insert_with(|| {
-                let (shown, names) = named(i64::from(champion.id) * 1000, &champion.name, true);
-                (shown, names, Vec::new())
-            });
-            entry.2.push(*account);
+            champions
+                .entry(champion.id)
+                .or_insert_with(|| named(i64::from(champion.id) * 1000, &champion.name, true));
         }
         for skin in &inventory.skin_list {
             let entry = skins.entry(skin.id).or_insert_with(|| {
@@ -120,37 +109,13 @@ pub fn search(inventories: &[(AccountId, &Inventory)], catalog: &Catalog, query:
             entry.3.push(*account);
         }
     }
-    let with_champions: Vec<AccountId> = inventories
+    let champion_scores: HashMap<i32, u8> = champions
         .iter()
-        .filter(|(_, inv)| !inv.champion_list.is_empty())
-        .map(|(id, _)| *id)
+        .filter_map(|(id, (name, names))| {
+            best_score(names.iter().map(String::as_str).chain([name.as_str()]), &query).map(|s| (*id, s))
+        })
         .collect();
-    let with_skins: Vec<AccountId> = inventories
-        .iter()
-        .filter(|(_, inv)| !inv.skin_list.is_empty())
-        .map(|(id, _)| *id)
-        .collect();
-    let missing = |known: &[AccountId], owners: &[AccountId]| -> Vec<AccountId> {
-        known.iter().filter(|id| !owners.contains(id)).copied().collect()
-    };
-
-    let mut found: Vec<(u8, HitKind, Hit)> = Vec::new();
-    let mut champion_scores: HashMap<i32, u8> = HashMap::new();
-    for (id, (name, names, owners)) in &champions {
-        if let Some(s) = best_score(names.iter().map(String::as_str).chain([name.as_str()]), &query) {
-            champion_scores.insert(*id, s);
-            found.push((
-                s,
-                HitKind::Champion,
-                Hit {
-                    kind: HitKind::Champion,
-                    name: name.clone(),
-                    owners: owners.clone(),
-                    missing: missing(&with_champions, owners),
-                },
-            ));
-        }
-    }
+    let mut found: Vec<(u8, Hit)> = Vec::new();
     for (name, names, champion_id, owners) in skins.values() {
         // Образы чемпиона, который нашёлся по началу названия, — тоже показываем.
         let by_champion = champion_scores.get(champion_id).filter(|s| **s <= 1).copied();
@@ -158,27 +123,21 @@ pub fn search(inventories: &[(AccountId, &Inventory)], catalog: &Catalog, query:
         if let Some(s) = own.into_iter().chain(by_champion).min() {
             found.push((
                 s,
-                HitKind::Skin,
                 Hit {
-                    kind: HitKind::Skin,
                     name: name.clone(),
                     owners: owners.clone(),
-                    missing: missing(&with_skins, owners),
                 },
             ));
         }
     }
     // Есть совпадения с начала слова — совпадения из середины слов («ари» в «Катарина»)
     // только мешают; если других нет — показываем их.
-    if found.iter().any(|(s, _, _)| *s <= 2) {
-        found.retain(|(s, _, _)| *s <= 2);
+    if found.iter().any(|(s, _)| *s <= 2) {
+        found.retain(|(s, _)| *s <= 2);
     }
-    // Чемпионы раньше образов, внутри — лучшие совпадения и по алфавиту.
-    found.sort_by(|a, b| {
-        let kind = |k: HitKind| u8::from(k == HitKind::Skin);
-        (kind(a.1), a.0, a.2.name.to_lowercase()).cmp(&(kind(b.1), b.0, b.2.name.to_lowercase()))
-    });
-    found.into_iter().map(|(_, _, hit)| hit).take(MAX_HITS).collect()
+    // Лучшие совпадения раньше, внутри — по алфавиту.
+    found.sort_by_cached_key(|(score, hit)| (*score, hit.name.to_lowercase()));
+    found.into_iter().map(|(_, hit)| hit).take(MAX_HITS).collect()
 }
 
 /// Открытое окно «Коллекция».
@@ -265,7 +224,7 @@ impl CollectionView {
                     .font(theme::mono(12.5))
                     .text_color(theme::TEXT)
                     .frame(egui::Frame::NONE)
-                    .hint_text(RichText::new("чемпион или образ: ари, звёздная защитница…").color(theme::TEXT_HINT))
+                    .hint_text(RichText::new("образ или чемпион: ари, звёздная защитница…").color(theme::TEXT_HINT))
                     .desired_width(420.0),
             );
             if std::mem::take(&mut self.focus) {
@@ -366,7 +325,7 @@ fn accounts_table(ui: &mut egui::Ui, accounts: &[Account], inventories: Option<&
     ui.label(job(&parts, &font));
 }
 
-/// Результаты поиска: «чемпион  Ари   есть: main#ru1, alt#ru1   нет: smurf#ru1».
+/// Результаты поиска: «Ари-лисица   есть: main#ru1, alt#ru1».
 fn hits(ui: &mut egui::Ui, hits: &[Hit], names: &HashMap<AccountId, String>, with_data: usize, height: f32) {
     let font = theme::mono(FONT);
     if with_data == 0 {
@@ -391,25 +350,13 @@ fn hits(ui: &mut egui::Ui, hits: &[Hit], names: &HashMap<AccountId, String>, wit
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
             for hit in hits {
-                let kind = match hit.kind {
-                    HitKind::Champion => "чемпион",
-                    HitKind::Skin => "образ  ",
-                };
                 let mut parts = vec![
-                    (format!("{kind}  "), theme::TEXT_HINT),
                     (hit.name.clone(), theme::TEXT),
                     ("   ".into(), theme::TEXT),
                 ];
-                if hit.owners.is_empty() {
-                    parts.push(("нет ни на одном".into(), theme::TEXT_HINT));
-                } else {
-                    parts.push(("есть: ".into(), theme::TEXT_HINT));
-                    parts.push((list(&hit.owners), theme::GREEN_TEXT));
-                }
-                if !hit.missing.is_empty() {
-                    parts.push(("   нет: ".into(), theme::TEXT_HINT));
-                    parts.push((list(&hit.missing), theme::TEXT_MUTED));
-                }
+                // Результаты берутся из инвентарей, поэтому владелец есть всегда.
+                parts.push(("есть: ".into(), theme::TEXT_HINT));
+                parts.push((list(&hit.owners), theme::GREEN_TEXT));
                 let parts: Vec<(&str, Color32)> = parts.iter().map(|(t, c)| (t.as_str(), *c)).collect();
                 let mut text = job(&parts, &font);
                 text.wrap.max_width = ui.available_width();
@@ -448,10 +395,14 @@ mod tests {
     }
 
     #[test]
-    fn finds_champions_and_their_skins_on_every_account() {
+    fn finds_skins_on_every_account() {
         let main = inventory(
             &[(103, "Ари"), (245, "Экко"), (21, "Мисс Фортуна"), (55, "Катарина")],
-            &[(103_001, 103, "Ари-лисица"), (245_002, 245, "Экко из Звёздной защиты")],
+            &[
+                (103_001, 103, "Ари-лисица"),
+                (245_002, 245, "Экко из Звёздной защиты"),
+                (55_001, 55, "Катарина из Кровавой луны"),
+            ],
         );
         let alt = inventory(&[(103, "Ари")], &[(103_015, 103, "Звёздная защитница Ари")]);
         let empty = Inventory::default(); // старая запись без списков — не участвует
@@ -459,26 +410,26 @@ mod tests {
 
         let none = Catalog::new();
         let found = search(&all, &none, "ари");
-        let seen: Vec<_> = found.iter().map(|h| (h.kind, h.name.as_str(), h.owners.clone(), h.missing.clone())).collect();
+        let seen: Vec<_> = found.iter().map(|h| (h.name.as_str(), h.owners.clone())).collect();
         assert_eq!(
             seen,
             [
-                (HitKind::Champion, "Ари", vec![1, 2], vec![]),
-                // Образы Ари: по названию чемпиона («ари» совпало целиком) и по слову в названии.
-                (HitKind::Skin, "Ари-лисица", vec![1], vec![2]),
-                (HitKind::Skin, "Звёздная защитница Ари", vec![2], vec![1]),
+                // Сам чемпион Ари не показывается — только образы: по названию чемпиона
+                // («ари» совпало целиком) и по слову в названии.
+                ("Ари-лисица", vec![1]),
+                ("Звёздная защитница Ари", vec![2]),
             ]
         );
-        // Не та раскладка: «frr»… → «экк» не нужен; «'rrj» → «экко».
+        // Не та раскладка: «'rrj» → «экко» — образы Экко.
         let found = search(&all, &none, "'rrj");
-        assert_eq!(found[0].name, "Экко");
-        assert_eq!(found[0].missing, vec![2], "на втором аккаунте Экко нет");
-        // По слову внутри названия.
-        assert!(search(&all, &none, "фортуна").iter().any(|h| h.name == "Мисс Фортуна"));
+        assert_eq!(found[0].name, "Экко из Звёздной защиты");
+        assert_eq!(found[0].owners, vec![1]);
+        // Чемпион есть, а образов нет — ничего.
+        assert!(search(&all, &none, "фортуна").is_empty());
         // «ари» внутри «Катарины» не показываем, пока есть совпадения с начала слова…
-        assert!(!search(&all, &none, "ари").iter().any(|h| h.name == "Катарина"));
+        assert!(!search(&all, &none, "ари").iter().any(|h| h.name.starts_with("Катарина")));
         // …а если других нет — показываем.
-        assert_eq!(search(&all, &none, "тарин")[0].name, "Катарина");
+        assert_eq!(search(&all, &none, "тарин")[0].name, "Катарина из Кровавой луны");
         assert!(search(&all, &none, "   ").is_empty());
         assert!(search(&all, &none, "зззз").is_empty());
     }
@@ -494,7 +445,7 @@ mod tests {
         let catalog: Catalog = [(base.id, &base), (dynasty.id, &dynasty)].into_iter().collect();
         for query in ["ари", "ahri", "fhb"] {
             let names: Vec<_> = search(&all, &catalog, query).into_iter().map(|h| h.name).collect();
-            assert_eq!(names, ["Ари", "Ари Династии"], "запрос {query}");
+            assert_eq!(names, ["Ари Династии"], "запрос {query}");
         }
         let names: Vec<_> = search(&all, &catalog, "династ").into_iter().map(|h| h.name).collect();
         assert_eq!(names, ["Ари Династии"]);
