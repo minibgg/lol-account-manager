@@ -77,7 +77,7 @@ fn main() {
         if let Some(met) = &e.met {
             println!("             {}", met.describe(lol_account_manager::storage::unix_now()).replace('\n', " "));
         }
-        if let Some(hint) = lobby::smurf_hint(e.profile.as_ref(), e.form.as_ref()) {
+        if let Some(hint) = lobby::smurf_hint(e.profile.as_ref()) {
             println!("             {hint}");
         }
     }

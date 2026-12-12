@@ -460,40 +460,25 @@ pub fn games_count(n: u32) -> String {
 /// Ниже этого уровня аккаунт считаем новым (для пометки «смурф?»).
 pub const SMURF_LEVEL: i64 = 60;
 
-/// Похоже ли на смурфа: аккаунт новый (уровень ниже [`SMURF_LEVEL`]), а играет как
-/// опытный — высокий ранг или очень много побед. Возвращает пояснение для подсказки;
-/// `None` — не похоже или данных мало. Это только догадка по цифрам, а не приговор.
-pub fn smurf_hint(profile: Option<&PlayerProfile>, form: Option<&RecentForm>) -> Option<String> {
+/// Сколько игр в solo/duo нужно, чтобы винрейту можно было верить.
+pub const SMURF_MIN_GAMES: u32 = 15;
+/// Винрейт в solo/duo (в процентах), начиная с которого новый аккаунт похож на смурфа.
+pub const SMURF_WINRATE: f32 = 60.0;
+
+/// Похоже ли на смурфа: аккаунт новый (уровень ниже [`SMURF_LEVEL`]) и много побеждает
+/// в solo/duo (от [`SMURF_WINRATE`]% хотя бы за [`SMURF_MIN_GAMES`] игр). Возвращает
+/// пояснение для подсказки; `None` — не похоже или поражения неизвестны (клиент скрывает
+/// их у чужих аккаунтов, а Riot API-ключа нет). Это только догадка по цифрам.
+pub fn smurf_hint(profile: Option<&PlayerProfile>) -> Option<String> {
     let profile = profile?;
     let level = profile.summoner_level;
     if level <= 0 || level >= SMURF_LEVEL {
         return None;
     }
-    let mut reasons = Vec::new();
-    if let Some(f) = form
-        && f.games >= 8
-        && let Some(wr) = f.winrate()
-        && wr >= 65
-    {
-        reasons.push(format!("{wr}% побед в последних {}", games_count(f.games)));
-    }
-    let queues = [("solo/duo", profile.ranked.solo.as_ref()), ("flex", profile.ranked.flex.as_ref())];
-    if let Some((queue, stats)) = queues
-        .iter()
-        .filter_map(|(q, s)| s.map(|s| (*q, s)))
-        .filter(|(_, s)| s.tier >= crate::riot::Tier::Emerald)
-        .max_by_key(|(_, s)| s.tier)
-    {
-        reasons.push(format!("{} в {queue}", stats.rank_label().to_lowercase()));
-    }
-    if let Some(stats) = profile.ranked.solo.as_ref()
-        && stats.games().is_some_and(|g| g >= 20)
-        && let Some(wr) = stats.winrate()
-        && wr >= 65.0
-    {
-        reasons.push(format!("{wr:.0}% побед в solo/duo"));
-    }
-    (!reasons.is_empty()).then(|| format!("Похоже на смурфа: уровень {level}, {}.", reasons.join(", ")))
+    let solo = profile.ranked.solo.as_ref()?;
+    let games = solo.games().filter(|g| *g >= SMURF_MIN_GAMES)?;
+    let winrate = solo.winrate().filter(|wr| *wr >= SMURF_WINRATE)?;
+    Some(format!("Похоже на смурфа: уровень {level}, {winrate:.0}% побед в solo/duo за {}.", games_count(games)))
 }
 
 /// Форма игрока по последним играм (без ремейков).
@@ -1080,46 +1065,40 @@ mod tests {
     }
 
     #[test]
-    fn smurf_needs_low_level_and_strong_play() {
+    fn smurf_needs_low_level_and_high_solo_winrate() {
         use crate::riot::{Division, RankedStats, Tier};
-        let stats = |tier, wins, losses| RankedStats {
-            tier,
-            division: Division::Two,
-            lp: 10,
-            wins,
-            losses,
-        };
-        let profile = |level, solo| PlayerProfile {
+        let profile = |level, wins, losses| PlayerProfile {
             profile_icon_id: 1,
             summoner_level: level,
-            ranked: RankedQueues { solo, flex: None },
+            ranked: RankedQueues {
+                solo: Some(RankedStats {
+                    tier: Tier::Gold,
+                    division: Division::Two,
+                    lp: 10,
+                    wins,
+                    losses,
+                }),
+                flex: None,
+            },
         };
-        let hot = RecentForm {
-            games: 15,
-            wins: 12,
-            ..RecentForm::default()
+        // Новый аккаунт, 70% побед за 30 игр.
+        let hint = smurf_hint(Some(&profile(35, 21, Some(9)))).unwrap();
+        assert!(hint.contains("уровень 35") && hint.contains("70% побед в solo/duo за 30 игр"), "{hint}");
+        // Тот же винрейт на старом аккаунте — нет.
+        assert_eq!(smurf_hint(Some(&profile(300, 21, Some(9)))), None);
+        // Новый, но винрейт обычный — нет.
+        assert_eq!(smurf_hint(Some(&profile(35, 16, Some(14)))), None);
+        // Мало игр (8 из 10) — рано судить.
+        assert_eq!(smurf_hint(Some(&profile(35, 8, Some(2)))), None);
+        // Поражения скрыты — не знаем винрейт, ничего не утверждаем.
+        assert_eq!(smurf_hint(Some(&profile(35, 40, None))), None);
+        // Без ранга в solo/duo и без профиля — тоже нет.
+        let unranked = PlayerProfile {
+            profile_icon_id: 1,
+            summoner_level: 20,
+            ranked: RankedQueues::default(),
         };
-        // Новый аккаунт с 80% побед.
-        let hint = smurf_hint(Some(&profile(35, None)), Some(&hot)).unwrap();
-        assert!(hint.contains("уровень 35") && hint.contains("80% побед"), "{hint}");
-        // Тот же винрейт на старом аккаунте — не смурф.
-        assert_eq!(smurf_hint(Some(&profile(300, None)), Some(&hot)), None);
-        // Новый, но с обычной формой и низким рангом — тоже нет.
-        let usual = RecentForm {
-            games: 20,
-            wins: 10,
-            ..RecentForm::default()
-        };
-        let silver = Some(stats(Tier::Silver, 10, None));
-        assert_eq!(smurf_hint(Some(&profile(40, silver)), Some(&usual)), None);
-        // Высокий ранг на новом аккаунте — да (даже без истории).
-        let emerald = Some(stats(Tier::Emerald, 30, None));
-        let hint = smurf_hint(Some(&profile(45, emerald)), None).unwrap();
-        assert!(hint.contains("изумруд"), "{hint}");
-        // Свой аккаунт с известными поражениями: 70% побед в 30 играх.
-        let winning = Some(stats(Tier::Gold, 21, Some(9)));
-        assert!(smurf_hint(Some(&profile(50, winning)), None).unwrap().contains("70% побед в solo/duo"));
-        // Без профиля — ничего не утверждаем.
-        assert_eq!(smurf_hint(None, Some(&hot)), None);
+        assert_eq!(smurf_hint(Some(&unranked)), None);
+        assert_eq!(smurf_hint(None), None);
     }
 }

@@ -944,7 +944,18 @@ impl Worker {
 
     async fn player_profile(&self, puuid: &str) -> AppResult<(Option<RiotId>, PlayerProfile)> {
         let summoner = self.lcu.summoner_by_puuid(puuid).await?;
-        let ranked = self.lcu.ranked_by_puuid(puuid).await?;
+        let mut ranked = self.lcu.ranked_by_puuid(puuid).await?;
+        // Поражения чужих аккаунтов клиент скрывает — без них нет ни винрейта, ни пометки
+        // «смурф?». С API-ключом берём их из Riot API (1 запрос на игрока за лобби).
+        if ranked.has_hidden_losses()
+            && self.riot.has_api_key()
+            && let Ok(region) = self.lcu.region().await
+        {
+            match self.riot.ranked_by_puuid(puuid, region).await {
+                Ok(full) => ranked = full,
+                Err(e) => debug!(error = %e, "поражения игрока лобби из Riot API не загрузились"),
+            }
+        }
         Ok((
             lobby::riot_id(&summoner.game_name, &summoner.tag_line),
             PlayerProfile {

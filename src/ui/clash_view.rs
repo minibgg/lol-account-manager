@@ -17,7 +17,7 @@ use crate::ui::terminal::{FONT, ROW_HEIGHT, job};
 use crate::ui::theme::{self, white};
 
 /// Ширины колонок: позиция, игрок, solo/duo, flex; остальное — чемпионы.
-const COLUMNS: [f32; 4] = [86.0, 250.0, 180.0, 170.0];
+const COLUMNS: [f32; 4] = [86.0, 220.0, 230.0, 230.0];
 const HEADERS: [&str; 5] = ["поз", "игрок", "solo/duo 5×5", "flex 5×5", "чемпионы сезона"];
 
 /// Riot ID команды, к которой относятся `c` / `o`.
@@ -393,7 +393,7 @@ fn champions_text(player: &ClashPlayer) -> (String, Color32) {
     }
 }
 
-/// Строка игрока: «мид  ник#тег ★  алмаз II 86lp · 120W  …  ривен 9 · 56%».
+/// Строка игрока: «мид  ник#тег ★  алмаз II 86lp · 52% из 230  …  ривен 9 · 56%».
 fn row(ui: &egui::Ui, rect: Rect, player: &ClashPlayer, hovered: bool) {
     let painter = ui.painter_at(rect);
     if hovered {

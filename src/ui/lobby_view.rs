@@ -3,7 +3,7 @@
 //! скопировать ники, `o` — мультипоиск op.gg (они же — подсказки в нижней строке окна).
 //!
 //! Пометки после ника: «↺3» — вы уже играли с ним (или против него) 3 раза, по архиву игр
-//! всех ваших аккаунтов; «смурф?» — новый аккаунт, который играет как опытный. Подробности —
+//! всех ваших аккаунтов; «смурф?» — низкий уровень и много побед в solo/duo. Подробности —
 //! в подсказке при наведении на строку. Противники, которые, похоже, играют вместе (общие
 //! игры за одну команду в истории), подкрашены цветом своей пати; порядок строк не меняется.
 //! Пока лобби нет — расписание турниров Clash.
@@ -19,10 +19,10 @@ use crate::ui::terminal::{self, FONT, ROW_HEIGHT, job};
 use crate::ui::theme::{self, white};
 
 /// Ширины колонок: позиция, игрок, чемпион, solo/duo, flex; дальше — уровень.
-const COLUMNS: [f32; 5] = [96.0, 260.0, 150.0, 190.0, 190.0];
+const COLUMNS: [f32; 5] = [96.0, 240.0, 110.0, 230.0, 230.0];
 const HEADERS: [&str; 6] = ["поз", "игрок", "чемпион", "solo/duo 5×5", "flex 5×5", "ур."];
 /// Противники: позиция, игрок, чемпион, solo/duo, игры на этом чемпионе; дальше — форма.
-const ENEMY_COLUMNS: [f32; 5] = [96.0, 240.0, 150.0, 180.0, 150.0];
+const ENEMY_COLUMNS: [f32; 5] = [96.0, 220.0, 110.0, 230.0, 150.0];
 const ENEMY_HEADERS: [&str; 6] = ["поз", "игрок", "чемпион", "solo/duo 5×5", "на чемпионе", "последние игры"];
 
 /// Riot ID для `c` / `o`: противники, если идёт игра и они известны, иначе игроки лобби.
@@ -330,7 +330,7 @@ fn enemy_table(ui: &mut egui::Ui, enemies: &[EnemyPlayer], region: Option<Region
     ui.push_id("lobby_enemies", |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for enemy in enemies {
-            let smurf = lobby::smurf_hint(enemy.profile.as_ref(), enemy.form.as_ref());
+            let smurf = lobby::smurf_hint(enemy.profile.as_ref());
             let mut notes = notes(enemy.met.as_ref(), smurf.as_deref());
             notes.extend(enemy.premade.as_ref().map(premade_note));
             let (rect, hovered) = link_row(ui, region, enemy.riot_id.as_ref(), &notes, enemy.met.as_ref(), action);
@@ -423,7 +423,7 @@ pub(crate) fn recent_form(form: Option<&RecentForm>) -> Vec<(String, Color32)> {
     parts
 }
 
-/// Строка противника: «бот  ник#тег  джинкс  алмаз II 64lp · 120W  3 игры · 67%  55% из 20 …».
+/// Строка противника: «бот  ник#тег  джинкс  алмаз II 64lp · 52% из 230  3 игры · 67%  55% из 20 …».
 fn enemy_row(ui: &egui::Ui, rect: Rect, enemy: &EnemyPlayer, smurf: bool, hovered: bool) {
     let painter = ui.painter_at(rect);
     // Пати: строка подкрашена цветом группы, слева — полоска того же цвета.
@@ -597,15 +597,16 @@ fn clash_schedule(ui: &mut egui::Ui, days: &[ClashDay]) {
     }
 }
 
-/// «алмаз II 64lp · 52%» / «алмаз II 64lp · 119 побед» (поражения чужих аккаунтов клиент скрывает).
+/// «алмаз II 64lp · 52% из 212» — винрейт и все игры в очереди; «алмаз II 64lp · 119W»,
+/// если поражения неизвестны (чужие аккаунты без Riot API-ключа: клиент их скрывает).
 pub(crate) fn rank_cell(stats: Option<Option<&RankedStats>>) -> (String, Color32) {
     match stats {
         None => ("—".into(), theme::TEXT_HINT),
         Some(None) => ("без ранга".into(), theme::TEXT_HINT),
         Some(Some(s)) => {
-            let extra = match s.winrate() {
-                Some(wr) => format!(" · {wr:.0}%"),
-                None => format!(" · {}W", s.wins),
+            let extra = match (s.winrate(), s.games()) {
+                (Some(wr), Some(games)) => format!(" · {wr:.0}% из {games}"),
+                _ => format!(" · {}W", s.wins),
             };
             (format!("{}{extra}", terminal::rank_text(s)), theme::tier_color(Some(s.tier)))
         }
@@ -618,10 +619,7 @@ fn table(ui: &mut egui::Ui, state: &LobbyState, region: Option<Region>, action: 
     ui.push_id("lobby_table", |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for player in &state.players {
-            // У союзников истории нет — смурфа видно только по уровню и рангу.
-            let smurf = (!player.is_self)
-                .then(|| lobby::smurf_hint(player.profile.as_ref(), None))
-                .flatten();
+            let smurf = (!player.is_self).then(|| lobby::smurf_hint(player.profile.as_ref())).flatten();
             let notes = notes(player.met.as_ref(), smurf.as_deref());
             let (rect, hovered) = link_row(ui, region, player.riot_id.as_ref(), &notes, player.met.as_ref(), action);
             row(ui, rect, player, smurf.is_some(), hovered);
@@ -629,7 +627,7 @@ fn table(ui: &mut egui::Ui, state: &LobbyState, region: Option<Region>, action: 
     });
 }
 
-/// Строка игрока: «мид  quiet otter#00ex (вы)  экко  алмаз II 86lp · 52%  …  469».
+/// Строка игрока: «мид  quiet otter#00ex (вы)  экко  алмаз II 86lp · 52% из 230  …  469».
 fn row(ui: &egui::Ui, rect: Rect, player: &LobbyPlayer, smurf: bool, hovered: bool) {
     let painter = ui.painter_at(rect);
     if hovered {
