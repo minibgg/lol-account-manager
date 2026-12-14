@@ -105,6 +105,11 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX matches_played ON matches(account_id, played_at);
     "#,
+    // v6: друзья — игроки, добавленные только по Riot ID (вкладка «Друзья»): без логина
+    // и пароля; в «общие игры» лобби, сводку и предупреждения о сгорании не попадают.
+    r#"
+    ALTER TABLE accounts ADD COLUMN friend INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// За сколько дней загружаем время ранговых игр вместе со списком аккаунтов.
@@ -131,7 +136,7 @@ const SELECT_HISTORY: &str = "
 
 const SELECT_ACCOUNT: &str = "
     SELECT a.id, a.game_name, a.tag_line, a.region, a.puuid, a.lcu_puuid, a.note, a.tags, a.secret_ref,
-           a.has_login, a.has_password, a.created_at,
+           a.has_login, a.has_password, a.created_at, a.friend,
            c.profile_icon_id, c.summoner_level, c.ranked_json, c.matches_json, c.fetched_at,
            (SELECT COUNT(*) FROM matches m WHERE m.account_id = a.id) AS archived_games
     FROM accounts a
@@ -154,6 +159,8 @@ pub struct Account {
     pub has_login: bool,
     pub has_password: bool,
     pub created_at: i64,
+    /// Друг (вкладка «Друзья»), а не свой аккаунт.
+    pub friend: bool,
     /// Последние полученные данные — чтобы показывать их без сети.
     pub cache: Option<CachedProfile>,
     /// Как менялись ранги (обе очереди вперемешку, по порядку времени): последние
@@ -184,6 +191,8 @@ pub struct AccountInput {
     pub region: Region,
     pub note: String,
     pub tags: Vec<String>,
+    /// Друг (вкладка «Друзья»), а не свой аккаунт.
+    pub friend: bool,
 }
 
 pub struct Db {
@@ -341,8 +350,8 @@ impl Db {
         self.ensure_unique(&input.riot_id, input.region, None)?;
         let secret_ref = uuid::Uuid::new_v4().to_string();
         self.conn.execute(
-            "INSERT INTO accounts (game_name, tag_line, region, note, tags, secret_ref, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO accounts (game_name, tag_line, region, note, tags, secret_ref, created_at, friend)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 input.riot_id.game_name,
                 input.riot_id.tag_line,
@@ -351,6 +360,7 @@ impl Db {
                 tags_json(&input.tags),
                 secret_ref,
                 unix_now(),
+                input.friend,
             ],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -368,14 +378,15 @@ impl Db {
 
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE accounts SET game_name = ?1, tag_line = ?2, region = ?3, note = ?4, tags = ?5
-             WHERE id = ?6",
+            "UPDATE accounts SET game_name = ?1, tag_line = ?2, region = ?3, note = ?4, tags = ?5, friend = ?6
+             WHERE id = ?7",
             params![
                 input.riot_id.game_name,
                 input.riot_id.tag_line,
                 input.region.label(),
                 input.note.trim(),
                 tags_json(&input.tags),
+                input.friend,
                 id,
             ],
         )?;
@@ -642,6 +653,7 @@ impl Db {
                   json_each(m.details_json, '$.teams') t,
                   json_each(t.value, '$.players') p
              WHERE m.details_json IS NOT NULL
+               AND a.friend = 0
                AND json_extract(m.details_json, '$.remake') = 0
                AND json_extract(p.value, '$.is_me') = 0
                AND lower(json_extract(p.value, '$.riot_id.tag_line')) IN ({})",
@@ -799,6 +811,7 @@ fn account_from_row(row: &Row<'_>) -> AppResult<Account> {
         has_login: row.get("has_login")?,
         has_password: row.get("has_password")?,
         created_at: row.get("created_at")?,
+        friend: row.get("friend")?,
         cache,
         history: Vec::new(), // заполняют list_accounts / get_account
         archived_games: row.get::<_, i64>("archived_games")? as usize,
@@ -984,6 +997,7 @@ mod tests {
             region,
             note: "  заметка  ".into(),
             tags: vec!["main".into(), " Main ".into(), "".into(), "смурф".into()],
+            friend: false,
         }
     }
 
@@ -1180,6 +1194,23 @@ mod tests {
         // Владелец архива сам себе не «встреча».
         assert!(db.meetings(&[RiotId::parse("Main#EUW").unwrap()]).unwrap().is_empty());
         assert!(db.meetings(&[]).unwrap().is_empty());
+
+        // Игры друзей — не наши встречи.
+        let friend = db.insert_account(&AccountInput { friend: true, ..input("Friend#EUW", Region::Euw) }).unwrap();
+        assert!(friend.friend);
+        save(&mut db, friend.id, "Friend#EUW", "EUW1_4", false, true, "Pal#EUW", "Foe#EUW");
+        assert_eq!(db.meetings(std::slice::from_ref(&pal)).unwrap().len(), 2);
+    }
+
+    /// Друг остаётся другом после правки, а свой аккаунт можно перенести в друзья.
+    #[test]
+    fn friend_flag_is_stored() {
+        let mut db = Db::open_in_memory().unwrap();
+        let own = db.insert_account(&input("Own#EUW", Region::Euw)).unwrap();
+        assert!(!own.friend);
+        let moved = db.update_account(own.id, &AccountInput { friend: true, ..input("Own#EUW", Region::Euw) }).unwrap();
+        assert!(moved.friend);
+        assert!(db.list_accounts().unwrap()[0].friend);
     }
 
     /// Игроки игры: все, кроме самого аккаунта; своя команда — по отметке is_me (даже
@@ -1514,7 +1545,7 @@ mod bench {
     #[ignore]
     fn archive_bench() {
         let mut db = Db::open_in_memory().unwrap();
-        let input = AccountInput { riot_id: RiotId::parse("Me#EUW").unwrap(), region: Region::Euw, note: String::new(), tags: vec![] };
+        let input = AccountInput { riot_id: RiotId::parse("Me#EUW").unwrap(), region: Region::Euw, note: String::new(), tags: vec![], friend: false };
         let a = db.insert_account(&input).unwrap();
         let stats = |n: usize| PlayerStats {
             champion_id: n as i32,

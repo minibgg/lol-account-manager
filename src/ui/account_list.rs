@@ -55,6 +55,8 @@ pub struct ListView {
     /// `None` — все теги.
     pub tag: Option<String>,
     pub sort: SortOrder,
+    /// Какой список: друзья (вкладка «Друзья») или свои аккаунты.
+    pub friends: bool,
 }
 
 impl ListView {
@@ -70,7 +72,7 @@ impl ListView {
         let query = self.search.trim().to_lowercase();
         let mut list: Vec<&Account> = accounts
             .iter()
-            .filter(|a| matches_search(a, &query) && self.matches_tag(a))
+            .filter(|a| a.friend == self.friends && matches_search(a, &query) && self.matches_tag(a))
             .collect();
 
         // sort_by — устойчивая сортировка: у равных элементов сохраняется исходный порядок.
@@ -168,6 +170,7 @@ mod tests {
             secret_ref: String::new(),
             has_login: false,
             has_password: false,
+            friend: false,
             created_at: id,
             cache: Some(CachedProfile {
                 profile_icon_id: 1,
@@ -246,5 +249,16 @@ mod tests {
         assert!(tag.is_filtered());
 
         assert_eq!(all_tags(&accounts), ["main", "smurf", "other", "aram"]);
+    }
+
+    #[test]
+    fn friends_and_own_accounts_are_separate_lists() {
+        let own = account(1, "Мой#RU1", None, 1);
+        let mut friend = account(2, "Друг#RU1", None, 1);
+        friend.friend = true;
+        let accounts = vec![own, friend];
+        assert_eq!(names(&ListView::default().apply(&accounts)), ["Мой"]);
+        let friends = ListView { friends: true, ..Default::default() };
+        assert_eq!(names(&friends.apply(&accounts)), ["Друг"]);
     }
 }

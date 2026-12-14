@@ -316,6 +316,8 @@ pub struct App {
     login_flow: Option<LoginFlow>,
     /// Аккаунт под курсором (янтарная строка таблицы).
     cursor: Option<AccountId>,
+    /// Курсор другого списка (аккаунты ↔ друзья) — вернётся на место при переключении.
+    other_cursor: Option<AccountId>,
     /// Отмеченные аккаунты (пробел): r, Delete и «метка» действуют на них все.
     marked: HashSet<AccountId>,
     /// Курсор сдвинули с клавиатуры — прокрутить таблицу к нему.
@@ -380,6 +382,8 @@ impl App {
         // или форму сразу — чтобы проверять внешний вид по скриншотам без кликов.
         let (page, form) = match std::env::var("LOLAM_DEBUG_PAGE").as_deref() {
             Ok("lobby") if cfg!(debug_assertions) => (Page::Lobby, None),
+            Ok("friends") if cfg!(debug_assertions) => (Page::Friends, None),
+            Ok("add-friend") if cfg!(debug_assertions) => (Page::Friends, Some(AccountForm::add_friend(Region::Ru))),
             // «wallpapers-selected» — то же, и сразу выбрать третий образ (см. Event::SkinsLoaded).
             Ok("wallpapers" | "wallpapers-selected") if cfg!(debug_assertions) => (Page::Wallpapers, None),
             Ok("settings" | "update") if cfg!(debug_assertions) => (Page::Settings, None),
@@ -388,6 +392,7 @@ impl App {
             Ok("match") if cfg!(debug_assertions) => (Page::Accounts, None),
             _ => (Page::Accounts, None),
         };
+        view.friends = page == Page::Friends;
         Self {
             page,
             // Клон Context — дешёвый указатель на общий контекст egui. Через него
@@ -439,6 +444,7 @@ impl App {
                 .filter(|_| cfg!(debug_assertions)),
             login_flow: None,
             cursor: None,
+            other_cursor: None,
             marked: HashSet::new(),
             scroll_to_cursor: false,
             search_open: false,
@@ -614,6 +620,8 @@ impl App {
         let mut urgent: Vec<(String, decay::Decay)> = self
             .accounts
             .iter()
+            // Ранг друзей — их забота.
+            .filter(|account| !account.friend)
             .filter_map(|account| {
                 let (queue, decay) = decay::warning(account, now).filter(|(_, d)| d.is_urgent())?;
                 Some((format!("{} ({})", account.riot_id, queue.label()), decay))
@@ -740,7 +748,8 @@ impl App {
                 if self.form.as_ref().is_some_and(AccountForm::is_add) {
                     self.form = None;
                 }
-                self.notify(format!("Аккаунт {} добавлен", account.riot_id));
+                let what = if account.friend { "Друг" } else { "Аккаунт" };
+                self.notify(format!("{what} {} добавлен", account.riot_id));
                 if let Some(error) = fetch_error {
                     self.errors.insert(account.id, error);
                 }
@@ -756,7 +765,8 @@ impl App {
                 if self.form.as_ref().and_then(AccountForm::editing) == Some(account.id) {
                     self.form = None;
                 }
-                self.notify(format!("Аккаунт {} сохранён", account.riot_id));
+                let what = if account.friend { "Друг" } else { "Аккаунт" };
+                self.notify(format!("{what} {} сохранён", account.riot_id));
                 self.replace_account(account);
             }
             Event::EditFailed { id, error } => match &mut self.form {
@@ -1106,8 +1116,14 @@ impl App {
         }
     }
 
+    /// Форма «Новый аккаунт», а на «Друзьях» — «Новый друг» (только ник).
     fn open_add_form(&mut self) {
-        self.form = Some(AccountForm::add(self.default_region()));
+        let region = self.default_region();
+        self.form = Some(if self.page == Page::Friends {
+            AccountForm::add_friend(region)
+        } else {
+            AccountForm::add(region)
+        });
     }
 
     /// Нажатие кнопки на карточке.
@@ -1419,6 +1435,8 @@ impl App {
         let session = self.client_session();
         let lobby_active = self.lobby.phase.is_active();
         let lobby_active = lobby_active || self.clash.is_shown();
+        // Зелёная точка на «Друзьях»: кто-то из друзей сейчас в игре.
+        let friends_playing = self.accounts.iter().any(|a| a.friend && self.live.contains_key(&a.id));
         let (status, status_color, status_hint) = terminal_status(&self.lcu, self.lobby.phase);
         let new_version = self.update.available.as_ref().map(|info| info.version);
         let winter = self.snow.visible(unix_now());
@@ -1443,7 +1461,11 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 18.0;
                     ui.label(RichText::new("lol-accounts").font(theme::mono(13.0)).color(theme::TEXT).semibold());
                     for screen in Screen::ALL {
-                        let dot = screen == Screen::Lobby && lobby_active;
+                        let dot = match screen {
+                            Screen::Lobby => lobby_active,
+                            Screen::Friends => friends_playing,
+                            _ => false,
+                        };
                         if screen_tab(ui, screen, self.page == screen, dot, bar.bottom()) {
                             go = Some(screen);
                         }
@@ -1481,7 +1503,7 @@ impl App {
     /// Содержимое текущей вкладки.
     fn page_contents(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame, actions: &mut Vec<Invocation>) {
         match self.page {
-            Page::Accounts => actions.extend(self.accounts_page(ui)),
+            Page::Accounts | Page::Friends => actions.extend(self.accounts_page(ui)),
             Page::Lobby => {
                 // Клиент сообщает об идущем турнире Clash — показываем его вместо лобби.
                 if self.clash.is_shown() {
@@ -1814,7 +1836,7 @@ impl App {
                         CommandEvent::Close => close_command = true,
                         CommandEvent::None => {}
                     },
-                    None => message_line(ui, self.notice.as_ref(), rate_limit_left, self.page == Page::Accounts),
+                    None => message_line(ui, self.notice.as_ref(), rate_limit_left, self.page.is_list()),
                 });
             });
         if close_command {
@@ -1836,18 +1858,25 @@ impl App {
                     Hint::new("?", "помощь", A::Help),
                 ];
             }
-            Page::Wallpapers => {
+            Page::Wallpapers | Page::Settings => {
                 return vec![
                     Hint::new("ctrl+1", "аккаунты", A::Screen(Screen::Accounts)),
                     Hint::new("ctrl+2", "лобби", A::Screen(Screen::Lobby)),
+                    Hint::new("ctrl+3", "друзья", A::Screen(Screen::Friends)),
                     Hint::new(":", "команда", A::CommandLine),
                     Hint::new("?", "помощь", A::Help),
                 ];
             }
-            Page::Settings => {
+            // У друзей нет логина и пароля: Enter открывает их игры.
+            Page::Friends => {
                 return vec![
-                    Hint::new("ctrl+1", "аккаунты", A::Screen(Screen::Accounts)),
-                    Hint::new("ctrl+2", "лобби", A::Screen(Screen::Lobby)),
+                    Hint::new("enter", "все игры", A::Games),
+                    Hint::new("r", "обновить", A::Refresh),
+                    Hint::new("h", "история", A::History),
+                    Hint::new("i", "профиль", A::Profile),
+                    Hint::new("o", "op.gg", A::OpGg),
+                    Hint::new("n", "добавить", A::Add),
+                    Hint::new("/", "поиск", A::Search),
                     Hint::new(":", "команда", A::CommandLine),
                     Hint::new("?", "помощь", A::Help),
                 ];
@@ -1874,16 +1903,18 @@ impl App {
         ]
     }
 
-    /// Подсказки командной строки: все аккаунты (без фильтра) в порядке сортировки.
+    /// Подсказки командной строки: все аккаунты (без фильтра) в порядке сортировки,
+    /// за ними — друзья.
     fn command_suggestions(&self, input: &str) -> Vec<Suggestion> {
-        let all = ListView {
+        let all = |friends| ListView {
             search: String::new(),
             tag: None,
             sort: self.view.sort,
+            friends,
         };
-        let targets: Vec<Target> = all
-            .apply(&self.accounts)
-            .iter()
+        let targets: Vec<Target> = [false, true]
+            .into_iter()
+            .flat_map(|friends| all(friends).apply(&self.accounts))
             .map(|a| Target {
                 id: a.id,
                 name: a.riot_id.to_string(),
@@ -1928,18 +1959,24 @@ impl App {
         self.list_status(ui, &mut out);
         ui.add_space(8.0);
 
-        if self.accounts.is_empty() {
+        let friends = self.view.friends;
+        if !self.accounts.iter().any(|a| a.friend == friends) {
+            let (empty, add, hint) = if friends {
+                (
+                    "друзей пока нет",
+                    "добавить по нику",
+                    "только Riot ID и регион — видно ранги, последние игры и кто сейчас в игре",
+                )
+            } else {
+                ("аккаунтов пока нет", "добавить", "Riot ID, регион и, если нужно, логин с паролем")
+            };
             ui.add_space(16.0);
-            ui.label(RichText::new("аккаунтов пока нет").font(font.clone()).color(theme::TEXT));
+            ui.label(RichText::new(empty).font(font.clone()).color(theme::TEXT));
             ui.horizontal(|ui| {
-                if terminal::key_button(ui, "n", "добавить", true).clicked() {
+                if terminal::key_button(ui, "n", add, true).clicked() {
                     out.push(Invocation::new(Action::Add));
                 }
-                ui.label(
-                    RichText::new("Riot ID, регион и, если нужно, логин с паролем")
-                        .font(font.clone())
-                        .color(theme::TEXT_HINT),
-                );
+                ui.label(RichText::new(hint).font(font.clone()).color(theme::TEXT_HINT));
             });
             return out;
         }
@@ -2012,13 +2049,20 @@ impl App {
     /// Тег и сортировка — тоже кнопки (как клавиши t и s).
     fn list_status(&mut self, ui: &mut egui::Ui, out: &mut Vec<Invocation>) {
         let font = theme::mono(12.5);
+        let friends = self.view.friends;
         let shown = self.view.apply(&self.accounts).len();
-        let total = self.accounts.len();
+        let list: Vec<&Account> = self.accounts.iter().filter(|a| a.friend == friends).collect();
+        let total = list.len();
+        let playing = list.iter().filter(|a| self.live.contains_key(&a.id)).count();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            ui.label(RichText::new("аккаунты").font(font.clone()).color(theme::TEXT));
+            let title = if friends { "друзья" } else { "аккаунты" };
+            ui.label(RichText::new(title).font(font.clone()).color(theme::TEXT));
             let count = if shown == total { total.to_string() } else { format!("{shown} из {total}") };
             ui.label(RichText::new(count).font(font.clone()).color(theme::TEXT_MUTED));
+            if friends && playing > 0 {
+                ui.label(RichText::new(format!("● в игре {playing}")).font(font.clone()).color(theme::GREEN_TEXT));
+            }
             if self.search_open {
                 ui.label(RichText::new("/").font(font.clone()).color(theme::ACCENT_TEXT));
                 self.search_field(ui);
@@ -2045,7 +2089,8 @@ impl App {
                 out.push(Invocation::new(Action::NextSort));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if terminal::key_button(ui, "n", "добавить", false).clicked() {
+                let add = if friends { "добавить по нику" } else { "добавить" };
+                if terminal::key_button(ui, "n", add, false).clicked() {
                     out.push(Invocation::new(Action::Add));
                 }
                 let label = if self.refresh_all_running { "обновляю…" } else { "обновить все" };
@@ -2218,7 +2263,8 @@ impl App {
             A::Tag(tag) => self.view.tag = tag,
             A::Sort(order) => self.view.sort = order,
             A::Search => {
-                self.go_to(Page::Accounts);
+                // Поиск — в том списке, что открыт последним (аккаунты или друзья).
+                self.go_to(if self.view.friends { Page::Friends } else { Page::Accounts });
                 self.search_open = true;
                 self.search_focus = true;
             }
@@ -2274,6 +2320,12 @@ impl App {
         let in_client = self.is_in_client(account);
         let (has_login, has_password) = (account.has_login, account.has_password);
         let (riot_id, region) = (account.riot_id.clone(), account.region);
+        let friend = account.friend;
+        // У друга нет логина и пароля: Enter открывает его игры.
+        let action = match action {
+            A::Login | A::AutoLogin if friend => A::Games,
+            other => other,
+        };
         let game = match action {
             A::Game(n) => account
                 .cache
@@ -2284,9 +2336,19 @@ impl App {
             _ => None,
         };
 
+        // Аккаунт из другого списка (например, друг из командной строки) — переходим к нему.
+        if friend != self.view.friends {
+            self.switch_list(friend);
+            if self.page.is_list() {
+                self.page = if friend { Page::Friends } else { Page::Accounts };
+            }
+        }
         self.cursor = Some(id);
         self.scroll_to_cursor = true;
         match action {
+            A::CopyLogin | A::CopyPassword if friend => {
+                self.notify_error_text(format!("{riot_id} — друг: логина и пароля у него здесь нет"));
+            }
             A::Select => {
                 // Аккаунт скрыт фильтром — сбрасываем фильтр, чтобы курсор был виден.
                 if !self.view.apply(&self.accounts).iter().any(|a| a.id == id) {
@@ -2424,6 +2486,7 @@ impl App {
                         region: a.region,
                         note: a.note.clone(),
                         tags,
+                        friend: a.friend,
                     },
                     login: SecretChange::Keep,
                     password: SecretChange::Keep,
@@ -2486,10 +2549,26 @@ impl App {
     }
 
     fn go_to(&mut self, screen: Page) {
-        self.page = screen;
-        if screen != Page::Accounts {
-            self.search_open = false;
+        match screen {
+            Page::Accounts => self.switch_list(false),
+            Page::Friends => self.switch_list(true),
+            _ => self.search_open = false,
         }
+        self.page = screen;
+    }
+
+    /// Переключает список: свои аккаунты ↔ друзья. Курсор каждого списка запоминается,
+    /// а отметки, поиск и тег относятся к одному списку — их сбрасываем.
+    fn switch_list(&mut self, friends: bool) {
+        if self.view.friends == friends {
+            return;
+        }
+        self.view.friends = friends;
+        std::mem::swap(&mut self.cursor, &mut self.other_cursor);
+        self.marked.clear();
+        self.view.search.clear();
+        self.view.tag = None;
+        self.search_open = false;
     }
 
     // ----- Окна поверх списка ------------------------------------------------
@@ -2518,8 +2597,9 @@ impl App {
                 self.history_dialog = None;
             }
         }
+        // Сводка и коллекция — про свои аккаунты: друзей в них нет.
         if let Some(view) = &mut self.overview {
-            match view.show(ctx, &self.accounts) {
+            match view.show(ctx, &own_accounts(&self.accounts)) {
                 OverviewAction::None => {}
                 OverviewAction::Close => self.overview = None,
                 OverviewAction::Select(id) => {
@@ -2529,7 +2609,7 @@ impl App {
             }
         }
         if let Some(view) = &mut self.collection
-            && view.show(ctx, &self.accounts, self.inventories.as_ref(), &self.wallpapers.skins)
+            && view.show(ctx, &own_accounts(&self.accounts), self.inventories.as_ref(), &self.wallpapers.skins)
         {
             self.collection = None;
         }
@@ -3510,6 +3590,11 @@ fn screen_tab(ui: &mut egui::Ui, screen: Screen, active: bool, dot: bool, bar_bo
         );
     }
     response.clicked()
+}
+
+/// Свои аккаунты без друзей — для сводки и коллекции.
+fn own_accounts(accounts: &[Account]) -> Vec<Account> {
+    accounts.iter().filter(|a| !a.friend).cloned().collect()
 }
 
 /// Текст-кнопка моноширинным шрифтом с подсказкой. Возвращает true при щелчке.

@@ -140,8 +140,11 @@ impl Table<'_> {
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
         let painter = ui.painter();
         let mut x = head.left();
+        // На «Друзьях» первая колонка — «игрок»: это не наши аккаунты.
+        let friends = self.accounts.first().is_some_and(|a| a.friend);
         for (index, title) in HEADERS.iter().enumerate() {
-            painter.text(pos2(x, head.center().y), egui::Align2::LEFT_CENTER, *title, font.clone(), theme::TEXT_HINT);
+            let title = if index == 1 && friends { "игрок" } else { *title };
+            painter.text(pos2(x, head.center().y), egui::Align2::LEFT_CENTER, title, font.clone(), theme::TEXT_HINT);
             x += COLUMNS.get(index).copied().unwrap_or(0.0);
         }
         painter.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, theme::BORDER));
@@ -292,7 +295,8 @@ impl Details<'_> {
                 let k = theme::TEXT_HINT;
 
                 // Строка 1: кто это и что за неделю.
-                let mut who = vec![("аккаунт ", k), (&account.riot_id.game_name as &str, theme::TEXT)];
+                let kind = if account.friend { "друг " } else { "аккаунт " };
+                let mut who = vec![(kind, k), (&account.riot_id.game_name as &str, theme::TEXT)];
                 let tag = format!("#{}", account.riot_id.tag_line);
                 who.push((&tag, theme::TEXT_MUTED));
                 let level = account.cache.as_ref().map(|c| format!(" · ур. {}", c.summoner_level));

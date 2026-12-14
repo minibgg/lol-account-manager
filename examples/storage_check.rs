@@ -160,6 +160,7 @@ async fn add(args: &[String]) -> CliResult {
         region: region_arg.parse()?,
         note: String::new(),
         tags: tags.to_vec(),
+        friend: false,
     };
     println!("Добавляю {} [{}] (через клиент League или Riot API)...", input.riot_id, input.region);
 
@@ -305,6 +306,7 @@ fn self_test() -> CliResult {
         region: Region::Euw,
         note: "проверка".into(),
         tags: vec!["main".into()],
+        friend: false,
     };
 
     let account = storage.add_account(

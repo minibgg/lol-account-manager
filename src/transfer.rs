@@ -45,6 +45,9 @@ struct ExportedAccount {
     tags: Vec<String>,
     #[serde(default)]
     note: String,
+    /// Друг (вкладка «Друзья»). В старых файлах поля нет — свой аккаунт.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    friend: bool,
 }
 
 /// Что получилось прочитать из файла импорта.
@@ -68,6 +71,7 @@ pub fn export_json(accounts: &[Account], exported_at: i64) -> String {
                 region: a.region.label().to_string(),
                 tags: a.tags.clone(),
                 note: a.note.clone(),
+                friend: a.friend,
             })
             .collect(),
     };
@@ -95,6 +99,7 @@ pub fn parse_import(bytes: &[u8]) -> AppResult<ImportPlan> {
                 region,
                 note: entry.note.trim().to_string(),
                 tags: entry.tags,
+                friend: entry.friend,
             }),
             _ => invalid += 1,
         }
@@ -140,6 +145,7 @@ mod tests {
             secret_ref: "6f1c2d3e-0000-4000-8000-000000000000".into(),
             has_login: true,
             has_password: true,
+            friend: false,
             created_at: 0,
             cache: None,
             history: vec![],
@@ -150,10 +156,9 @@ mod tests {
 
     #[test]
     fn export_roundtrip_without_secrets() {
-        let accounts = [
-            account("Шрек#RU1", Region::Ru, &["main"], "Основной"),
-            account("Big Boss#EUW", Region::Euw, &[], ""),
-        ];
+        let mut friend = account("Big Boss#EUW", Region::Euw, &[], "");
+        friend.friend = true;
+        let accounts = [account("Шрек#RU1", Region::Ru, &["main"], "Основной"), friend];
         let json = export_json(&accounts, 1_794_009_600);
         // В файле нет ничего служебного или секретного.
         for forbidden in ["secret_ref", "6f1c2d3e", "puuid", "login", "password"] {
@@ -166,6 +171,9 @@ mod tests {
         assert_eq!(names, ["Шрек#RU1 RU", "Big Boss#EUW EUW"]);
         assert_eq!(plan.accounts[0].tags, ["main"]);
         assert_eq!(plan.accounts[0].note, "Основной");
+        // Друг остаётся другом; у своего аккаунта пометки в файле нет вовсе.
+        assert_eq!(plan.accounts.iter().map(|a| a.friend).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(json.matches("\"friend\"").count(), 1);
     }
 
     #[test]

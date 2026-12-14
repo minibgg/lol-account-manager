@@ -20,31 +20,40 @@ use crate::ui::account_list::SortOrder;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Accounts,
+    /// Друзья: игроки, добавленные только по Riot ID (без логина и пароля).
+    Friends,
     Lobby,
     Wallpapers,
     Settings,
 }
 
 impl Screen {
-    pub const ALL: [Self; 4] = [Self::Accounts, Self::Lobby, Self::Wallpapers, Self::Settings];
+    pub const ALL: [Self; 5] = [Self::Accounts, Self::Lobby, Self::Friends, Self::Wallpapers, Self::Settings];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Accounts => "аккаунты",
             Self::Lobby => "лобби",
+            Self::Friends => "друзья",
             Self::Wallpapers => "обои",
             Self::Settings => "настройки",
         }
     }
 
-    /// Номер для Ctrl+1…4.
+    /// Номер для Ctrl+1…5.
     pub fn number(self) -> usize {
         match self {
             Self::Accounts => 1,
             Self::Lobby => 2,
-            Self::Wallpapers => 3,
-            Self::Settings => 4,
+            Self::Friends => 3,
+            Self::Wallpapers => 4,
+            Self::Settings => 5,
         }
+    }
+
+    /// Экран со списком (аккаунты или друзья): таблица, курсор, поиск.
+    pub fn is_list(self) -> bool {
+        matches!(self, Self::Accounts | Self::Friends)
     }
 }
 
@@ -170,8 +179,9 @@ pub fn for_key(key: Key, mods: Modifiers) -> Option<Action> {
         (true, false, Key::A) => A::MarkAll,
         (true, false, Key::Num1) => A::Screen(Screen::Accounts),
         (true, false, Key::Num2) => A::Screen(Screen::Lobby),
-        (true, false, Key::Num3) => A::Screen(Screen::Wallpapers),
-        (true, false, Key::Num4) => A::Screen(Screen::Settings),
+        (true, false, Key::Num3) => A::Screen(Screen::Friends),
+        (true, false, Key::Num4) => A::Screen(Screen::Wallpapers),
+        (true, false, Key::Num5) => A::Screen(Screen::Settings),
         (true, _, _) => return None,
 
         (false, true, Key::R) => A::RefreshAll,
@@ -254,7 +264,8 @@ pub fn take_actions(ctx: &egui::Context, screen: Screen) -> Vec<Action> {
 /// `c` / `o` (скопировать ники, мультипоиск op.gg); в «Настройках» — только общие.
 pub fn works_on(action: &Action, screen: Screen) -> bool {
     match screen {
-        Screen::Accounts => true,
+        // На «Друзьях» — те же клавиши, что и на «Аккаунтах» (вход и пароль там объяснят, что их нет).
+        Screen::Accounts | Screen::Friends => true,
         Screen::Lobby => action.is_global() || matches!(action, Action::CopyRiotId | Action::OpGg),
         // На «Обоях» и в «Настройках» буквы отдаём полям ввода (поиск, API-ключ):
         // перехватываем только общие сочетания (Ctrl+…, Esc и т.п.).
@@ -328,9 +339,9 @@ pub const HELP: &[HelpSection] = &[
             (":  Ctrl+K", "командная строка: «войти fr0st», «пароль quiet», «обновить все»"),
             (": обновление", "проверить, нет ли новой версии приложения"),
             (": выход", "закрыть программу совсем (с треем крестик только прячет окно)"),
-            ("n  Ctrl+N", "добавить аккаунт"),
+            ("n  Ctrl+N", "добавить аккаунт (на «Друзьях» — друга по нику)"),
             ("Shift+R  F5", "обновить все аккаунты"),
-            ("Ctrl+1 … 4", "аккаунты / лобби / обои / настройки"),
+            ("Ctrl+1 … 5", "аккаунты / лобби / друзья / обои / настройки"),
             ("?  F1", "эта справка"),
             (crate::hotkey::LABEL, "из любой программы: показать окно (ещё раз — спрятать)"),
             ("Esc", "закрыть окно или командную строку"),
@@ -439,6 +450,6 @@ mod tests {
         assert!(!Action::RefreshAll.needs_account());
         assert!(Action::Screen(Screen::Settings).is_global());
         assert!(!Action::Down.is_global());
-        assert_eq!(Screen::ALL.map(Screen::number), [1, 2, 3, 4]);
+        assert_eq!(Screen::ALL.map(Screen::number), [1, 2, 3, 4, 5]);
     }
 }

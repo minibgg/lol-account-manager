@@ -124,6 +124,7 @@ const COMMANDS: &[Spec] = &[
     Spec { kind: Kind::Sort, names: &["сортировка", "sort"], hint: "порядок списка" },
     Spec { kind: Kind::Go(Screen::Accounts), names: &["аккаунты", "accounts"], hint: "экран аккаунтов" },
     Spec { kind: Kind::Go(Screen::Lobby), names: &["лобби", "lobby"], hint: "экран лобби" },
+    Spec { kind: Kind::Go(Screen::Friends), names: &["друзья", "friends"], hint: "экран друзей" },
     Spec { kind: Kind::Go(Screen::Settings), names: &["настройки", "settings"], hint: "экран настроек" },
     Spec { kind: Kind::Overview, names: &["сводка", "overview", "итоги"], hint: "все аккаунты за период" },
     Spec { kind: Kind::Collection, names: &["коллекция", "collection", "чемпион", "образ", "скин"], hint: "на каком аккаунте есть образ" },

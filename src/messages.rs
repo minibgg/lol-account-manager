@@ -367,6 +367,7 @@ mod tests {
             region: Region::Euw,
             note: String::new(),
             tags: vec![],
+            friend: false,
         };
         let commands = [
             Command::AddAccount {

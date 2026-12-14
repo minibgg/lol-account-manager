@@ -53,6 +53,7 @@ fn input(id: &str, region: Region, tags: &[&str], note: &str) -> AccountInput {
         region,
         note: note.into(),
         tags: tags.iter().map(|t| t.to_string()).collect(),
+        friend: false,
     }
 }
 

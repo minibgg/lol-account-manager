@@ -112,6 +112,7 @@ fn add_copy_autoclear_delete() {
             region: Region::Euw,
             note: String::new(),
             tags: vec!["test".into()],
+            friend: false,
         },
         credentials: Credentials::new(Some(LOGIN.into()), Some(PASSWORD.into())),
     });

@@ -604,6 +604,7 @@ mod tests {
             secret_ref: String::new(),
             has_login: true,
             has_password: true,
+            friend: false,
             created_at: 0,
             cache: Some(CachedProfile {
                 profile_icon_id: 1,

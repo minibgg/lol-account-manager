@@ -20,6 +20,8 @@ use crate::ui::widgets::{self, Button};
 
 /// Две колонки: слева — аккаунт, справа — данные для входа.
 const FORM_WIDTH: f32 = 760.0;
+/// Друг — одна колонка (без данных для входа).
+const FRIEND_FORM_WIDTH: f32 = 380.0;
 /// Отступ между полями формы.
 const FIELD_GAP: f32 = 10.0;
 
@@ -57,6 +59,8 @@ pub struct AccountForm {
     /// Команда отправлена, ждём ответа фонового потока.
     busy: bool,
     error: Option<String>,
+    /// Друг (вкладка «Друзья»): только Riot ID, регион и заметка — без логина и пароля.
+    friend: bool,
     /// Поставить курсор в поле Riot ID при первом показе.
     focus_pending: bool,
 }
@@ -76,7 +80,16 @@ impl AccountForm {
             clear_password: false,
             busy: false,
             error: None,
+            friend: false,
             focus_pending: true,
+        }
+    }
+
+    /// Пустая форма «добавить друга»: только Riot ID, регион и заметка.
+    pub fn add_friend(region: Region) -> Self {
+        Self {
+            friend: true,
+            ..Self::add(region)
         }
     }
 
@@ -92,6 +105,7 @@ impl AccountForm {
             region: account.region,
             tags: tag_list(&account.tags),
             note: account.note.clone(),
+            friend: account.friend,
             // `..Self::add(...)` — остальные поля взять из пустой формы.
             ..Self::add(account.region)
         }
@@ -130,11 +144,13 @@ impl AccountForm {
     }
 
     fn contents(&mut self, ui: &mut egui::Ui, client: Option<(Region, RiotId)>) -> FormAction {
-        ui.set_width(FORM_WIDTH);
-        let (title, subtitle) = if self.is_add() {
-            ("Новый аккаунт", "Riot ID проверяется через клиент League или Riot API")
-        } else {
-            ("Изменить аккаунт", "Пустые поля логина и пароля — оставить как есть")
+        // У друга нет логина и пароля — форма в одну колонку.
+        ui.set_width(if self.friend { FRIEND_FORM_WIDTH } else { FORM_WIDTH });
+        let (title, subtitle) = match (self.friend, self.is_add()) {
+            (false, true) => ("Новый аккаунт", "Riot ID проверяется через клиент League или Riot API"),
+            (false, false) => ("Изменить аккаунт", "Пустые поля логина и пароля — оставить как есть"),
+            (true, true) => ("Новый друг", "Только ник: ранги, игры и «в игре сейчас» — без логина и пароля"),
+            (true, false) => ("Изменить друга", "Ник, регион и заметка"),
         };
         ui.label(RichText::new(title).size(16.0).semibold().color(theme::TEXT));
         ui.label(RichText::new(subtitle).size(11.5).color(theme::TEXT_MUTED));
@@ -144,6 +160,11 @@ impl AccountForm {
         // Пока ждём ответа, поля заблокированы: add_enabled_ui выключает всё внутри.
         // Две колонки — так форма помещается и в невысокое окно.
         ui.add_enabled_ui(!self.busy, |ui| {
+            if self.friend {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                enter_pressed |= self.account_fields(ui, None);
+                return;
+            }
             ui.columns(2, |columns| {
                 columns[0].spacing_mut().item_spacing.y = 4.0;
                 columns[1].spacing_mut().item_spacing.y = 4.0;
@@ -225,20 +246,28 @@ impl AccountForm {
             });
         ui.add_space(FIELD_GAP);
 
-        ui.label(theme::caps("Теги"));
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            // `(tag, selected)` — разбираем пару; `selected` — изменяемая ссылка на bool.
-            for (tag, selected) in &mut self.tags {
-                widgets::toggle_chip(ui, selected, tag.as_str());
-            }
-        });
-        ui.add_space(FIELD_GAP);
+        // Теги main / smurf / other — про свои аккаунты; у друга они не нужны (свои теги сохраняются).
+        if !self.friend {
+            ui.label(theme::caps("Теги"));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                // `(tag, selected)` — разбираем пару; `selected` — изменяемая ссылка на bool.
+                for (tag, selected) in &mut self.tags {
+                    widgets::toggle_chip(ui, selected, tag.as_str());
+                }
+            });
+            ui.add_space(FIELD_GAP);
+        }
 
         ui.label(theme::caps("Заметка"));
+        let hint = if self.friend {
+            "Например: Саня, играем по пятницам"
+        } else {
+            "Например: для ARAM, ранг на конец сезона…"
+        };
         ui.add(
             egui::TextEdit::multiline(&mut self.note)
-                .hint_text("Например: для ARAM, ранг на конец сезона…")
+                .hint_text(hint)
                 .desired_rows(2)
                 .desired_width(f32::INFINITY),
         );
@@ -299,6 +328,7 @@ impl AccountForm {
                 .filter(|(_, selected)| *selected)
                 .map(|(tag, _)| tag.clone())
                 .collect(),
+            friend: self.friend,
         };
 
         self.busy = true;
@@ -306,10 +336,12 @@ impl AccountForm {
         Some(match self.mode {
             Mode::Add => Command::AddAccount {
                 input,
-                credentials: Credentials::new(
-                    Some(self.login.clone()),
-                    Some(self.password.clone()),
-                ),
+                // У друга логина и пароля нет (и полей для них в форме тоже).
+                credentials: if self.friend {
+                    Credentials::default()
+                } else {
+                    Credentials::new(Some(self.login.clone()), Some(self.password.clone()))
+                },
             },
             Mode::Edit { id, .. } => Command::UpdateAccount {
                 id,
@@ -435,5 +467,16 @@ mod tests {
         form.riot_id = "без решётки".into();
         assert!(form.submit().is_none());
         assert!(form.error.is_some() && !form.busy);
+    }
+
+    #[test]
+    fn friend_is_added_without_credentials() {
+        let mut form = AccountForm::add_friend(Region::Euw);
+        form.riot_id = "Kotik#EUW".into();
+        let Some(Command::AddAccount { input, credentials }) = form.submit() else {
+            panic!("ожидалась команда AddAccount");
+        };
+        assert!(input.friend);
+        assert!(credentials.is_empty());
     }
 }

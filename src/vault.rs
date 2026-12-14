@@ -71,6 +71,9 @@ struct VaultAccount {
     tags: Vec<String>,
     #[serde(default)]
     note: String,
+    /// Друг (вкладка «Друзья»). В старых копиях поля нет — свой аккаунт.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    friend: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     login: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +144,7 @@ fn seal_with(
             region: account.region.label().to_string(),
             tags: account.tags.clone(),
             note: account.note.clone(),
+            friend: account.friend,
             login: credentials.login.clone(),
             password: credentials.password.clone(),
         })
@@ -206,6 +210,7 @@ pub fn open(bytes: &[u8], password: &str) -> AppResult<VaultPlan> {
                     region,
                     note: entry.note.trim().to_string(),
                     tags: std::mem::take(&mut entry.tags),
+                    friend: entry.friend,
                 },
                 // take() — забрать из записи (у неё есть Drop, поля просто так не вынуть).
                 credentials: Credentials::new(entry.login.take(), entry.password.take()),
@@ -237,6 +242,7 @@ mod tests {
             secret_ref: "keyring-ref".into(),
             has_login: true,
             has_password: true,
+            friend: false,
             created_at: 0,
             cache: None,
             history: vec![],
