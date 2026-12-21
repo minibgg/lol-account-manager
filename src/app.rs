@@ -1731,65 +1731,65 @@ impl App {
             });
     }
 
-    /// Меню по правому щелчку на сугробе или снеговике: погода и цвет снега.
-    /// Настраивается один раз, поэтому живёт не в шапке. true — что-то выбрали.
+    /// Меню по правому щелчку на сугробе или снеговике: погода и цвет снега, по строке
+    /// на каждое — маленькое, настраивается один раз. true — что-то выбрали.
     fn snow_menu_contents(&mut self, ui: &mut egui::Ui) -> bool {
+        let font = theme::mono(11.5);
         let tier = self.client_tier();
         let client = self.client_solo().map(|(account, solo)| format!("{} · {}", account.riot_id, terminal::rank_text(solo)));
         let white = snow::rgb([0xF5, 0xFA, 0xFF]);
         let tier_color = |t: crate::riot::Tier| snow::rgb(snow::tier_rgb(t));
-        let hint = |text: &str| RichText::new(text).size(11.5).color(theme::TEXT_HINT);
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 6.0);
 
-        let (weather, dir, left) = self.snow.weather_now();
-        let arrow = match (weather, dir > 0.0) {
-            (snow::Weather::Wind, true) => " →",
-            (snow::Weather::Wind, false) => " ←",
-            _ => "",
+        // Погода: «↻ авто · тихо * снег ~ ветер ○ выкл».
+        let (weather, _, left) = self.snow.weather_now();
+        let auto_hint = match left {
+            Some(secs) => format!("Меняется сама. Сейчас {}, ещё {secs} с", weather.label()),
+            None => "Меняется сама".into(),
         };
-        let now = format!("{}{arrow}", weather.label());
         let mode = self.snow.mode;
         let mut pick = None;
-        ui.label(hint("погода"));
-        let auto_note = match left {
-            Some(secs) => format!("сейчас {now}, ещё {secs} с"),
-            None => "меняется сама".into(),
-        };
-        if ui.selectable_label(mode == WeatherMode::Auto, ("↻ авто  ", hint(&auto_note))).clicked() {
-            pick = Some(WeatherMode::Auto);
-        }
-        for (m, w, note) in [
-            (WeatherMode::Calm, snow::Weather::Calm, "редкий, без ветра"),
-            (WeatherMode::Snow, snow::Weather::Snow, "обычный"),
-            (WeatherMode::Wind, snow::Weather::Wind, "снег летит вбок"),
-        ] {
-            if ui.selectable_label(mode == m, (format!("{} {}  ", w.icon(), w.label()), hint(note))).clicked() {
-                pick = Some(m);
+        ui.horizontal(|ui| {
+            for (m, text, hint) in [
+                (WeatherMode::Auto, "↻ авто", auto_hint.as_str()),
+                (WeatherMode::Calm, "· тихо", "Тихий снег: редкий, без ветра"),
+                (WeatherMode::Snow, "* снег", "Снегопад"),
+                (WeatherMode::Wind, "~ ветер", "Снег летит вбок"),
+                (WeatherMode::Off, "○ выкл", "Снег и гирлянда стоят"),
+            ] {
+                let color = if mode == m { theme::ACCENT_TEXT } else { theme::TEXT_MUTED };
+                if ui.selectable_label(mode == m, RichText::new(text).font(font.clone()).color(color)).on_hover_text(hint).clicked() {
+                    pick = Some(m);
+                }
             }
-        }
-        if ui.selectable_label(mode == WeatherMode::Off, ("○ выкл  ", hint("снег и гирлянда стоят"))).clicked() {
-            pick = Some(WeatherMode::Off);
-        }
+        });
 
-        ui.separator();
+        // Цвет снега: квадратики — белый, ранг в клиенте, цвета рангов; название — при наведении.
         let current = self.snow.color;
         let mut chosen = None;
-        ui.label(hint("цвет снега"));
-        if ui.selectable_label(current == SnowColor::White, (RichText::new("■ ").color(white), "белый")).clicked() {
-            chosen = Some(SnowColor::White);
-        }
-        let note = client.unwrap_or_else(|| "клиент League не запущен".into());
-        let item = (RichText::new("■ ").color(tier.map_or(white, tier_color)), "ранг в клиенте  ", hint(&note));
-        if ui.selectable_label(current == SnowColor::Client, item).clicked() {
-            chosen = Some(SnowColor::Client);
-        }
-        egui::Grid::new("snow_tiers").num_columns(2).show(ui, |ui| {
-            for (i, (t, _, name, rgb)) in snow::TIERS.iter().enumerate() {
-                let item = (RichText::new("■ ").color(snow::rgb(*rgb)), *name);
-                if ui.selectable_label(current == SnowColor::Tier(*t), item).clicked() {
-                    chosen = Some(SnowColor::Tier(*t));
+        let client_note = client.unwrap_or_else(|| "клиент League не запущен".into());
+        let mut swatches = vec![
+            (SnowColor::White, white, "белый".to_string()),
+            (SnowColor::Client, tier.map_or(white, tier_color), format!("ранг в клиенте — {client_note}")),
+        ];
+        swatches.extend(snow::TIERS.iter().map(|(t, _, name, rgb)| (SnowColor::Tier(*t), snow::rgb(*rgb), name.to_string())));
+        ui.horizontal(|ui| {
+            for (i, (value, color, name)) in swatches.into_iter().enumerate() {
+                if i == 2 {
+                    ui.add_space(6.0); // белый и «как в клиенте» — отдельно от рангов
                 }
-                if i % 2 == 1 {
-                    ui.end_row();
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                let painter = ui.painter();
+                painter.rect_filled(rect.shrink(2.0), 2.0, color);
+                if value == SnowColor::Client {
+                    // «Как в клиенте» — с меткой, чтобы не путать с обычным цветом.
+                    painter.rect_filled(egui::Rect::from_center_size(rect.center(), egui::vec2(4.0, 4.0)), 1.0, theme::BG);
+                }
+                if value == current {
+                    painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Inside);
+                }
+                if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name).clicked() {
+                    chosen = Some(value);
                 }
             }
         });
