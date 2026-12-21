@@ -91,6 +91,8 @@ pub const LEAGUE_DIR_SETTING: &str = "league_dir";
 
 /// Настройка «проверять обновления при запуске»: «0» — выключено, иначе включено.
 pub const UPDATE_CHECK_SETTING: &str = "update_check";
+/// Версия, чей раздел «Что нового» пользователь уже закрыл (✕ на строке над списком).
+pub const WHATS_NEW_SETTING: &str = "whats_new_seen";
 /// Ключ настройки «принимать найденную игру автоматически» («1» — да).
 pub const AUTO_ACCEPT_SETTING: &str = "auto_accept";
 
@@ -108,8 +110,8 @@ const HELLO_GRACE: Duration = Duration::from_secs(120);
 
 /// Первая проверка обновлений — чуть погодя после запуска, чтобы не мешать загрузке списка.
 const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(8);
-/// Приложение может работать сутками — проверяем ещё и раз в 6 часов.
-const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Приложение может работать сутками — проверяем ещё и раз в 30 минут.
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Как часто сообщать окну о ходе скачивания.
 const UPDATE_PROGRESS_STEP: Duration = Duration::from_millis(100);
 
@@ -128,7 +130,7 @@ pub struct BackendConfig {
     pub image_cache_dir: PathBuf,
     /// Куда скачивать установщик новой версии.
     pub update_dir: PathBuf,
-    /// Самим проверять обновления (при запуске и раз в 6 часов). В тестах выключено:
+    /// Самим проверять обновления (при запуске и раз в 30 минут). В тестах выключено:
     /// им незачем ходить в сеть.
     pub auto_update_check: bool,
 }
@@ -370,13 +372,14 @@ impl Worker {
         } = config;
         // Открыть базу и найти папку клиента League (папка из настроек + стандартные
         // места) — всё это блокирующие операции с диском, поэтому в `blocking`.
-        let (storage, (league_dir, dirs), update_check, hello_lock, auto_accept) = blocking(move || {
-            let storage = open_storage()?;
+        let (storage, (league_dir, dirs), update_check, hello_lock, auto_accept, whats_new) = blocking(move || {
+            let mut storage = open_storage()?;
+            let whats_new = whats_new_pending(&mut storage)?;
             let custom = storage.setting(LEAGUE_DIR_SETTING)?;
             let update_check = update_check_enabled(storage.setting(UPDATE_CHECK_SETTING)?);
             let hello_lock = storage.setting(HELLO_LOCK_SETTING)?.as_deref() == Some("1");
             let auto_accept = storage.setting(AUTO_ACCEPT_SETTING)?.as_deref() == Some("1");
-            Ok((storage, league_dirs(custom), update_check, hello_lock, auto_accept))
+            Ok((storage, league_dirs(custom), update_check, hello_lock, auto_accept, whats_new))
         })
         .await?;
         debug!(?dirs, "где искать клиент League");
@@ -432,6 +435,7 @@ impl Worker {
             update_check,
             hello_lock,
             auto_accept,
+            whats_new,
         });
         worker.reload_accounts().await;
 
@@ -448,7 +452,7 @@ impl Worker {
 
     // ----- Обновление приложения --------------------------------------------
 
-    /// Проверяет обновления вскоре после запуска и потом раз в 6 часов —
+    /// Проверяет обновления вскоре после запуска и потом раз в 30 минут —
     /// если это не выключено в настройках.
     async fn watch_updates(self) {
         // Установщик от прошлого обновления больше не нужен.
@@ -516,6 +520,15 @@ impl Worker {
             })
             .await?;
         blocking(move || update::launch_installer(&path)).await
+    }
+
+    /// Строку «обновлено до …» закрыли — больше не показывать её для этой версии.
+    async fn dismiss_whats_new(&self) {
+        let current = Version::current().to_string();
+        let saved = self.with_storage(move |s| s.set_setting(WHATS_NEW_SETTING, &current)).await;
+        if let Err(error) = saved {
+            self.events.send(Event::Warning(error));
+        }
     }
 
     async fn set_update_check(&self, enabled: bool) {
@@ -1491,6 +1504,7 @@ impl Worker {
                 Command::CheckUpdate => worker.check_update(true).await,
                 Command::InstallUpdate(info) => worker.install_update(info).await,
                 Command::SetUpdateCheck(enabled) => worker.set_update_check(enabled).await,
+                Command::DismissWhatsNew => worker.dismiss_whats_new().await,
                 Command::SetAutoAccept(enabled) => worker.set_auto_accept(enabled).await,
                 Command::SetHelloLock(enabled) => {
                     let result = worker.set_hello_lock(enabled).await;
@@ -2514,6 +2528,21 @@ struct ClashCache {
 
 /// Где искать клиент League с учётом папки из настроек, и где игра нашлась.
 /// Блокирующая функция (проверяет диск).
+/// Показать ли «обновлено до …» над списком: эту версию ещё не видели. Новая установка
+/// (настройки нет и аккаунтов нет) — не обновление: запоминаем версию и молчим.
+/// Настройки нет, а аккаунты есть — обновились с версии, где её ещё не было.
+fn whats_new_pending(storage: &mut Storage) -> AppResult<bool> {
+    let current = Version::current().to_string();
+    match storage.setting(WHATS_NEW_SETTING)? {
+        Some(seen) => Ok(seen != current),
+        None if storage.list_accounts()?.is_empty() => {
+            storage.set_setting(WHATS_NEW_SETTING, &current)?;
+            Ok(false)
+        }
+        None => Ok(true),
+    }
+}
+
 /// Значение настройки «проверять обновления»: выключает только явный «0».
 fn update_check_enabled(setting: Option<String>) -> bool {
     setting.as_deref() != Some("0")

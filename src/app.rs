@@ -132,7 +132,7 @@ struct DesktopState {
     /// Выходим по-настоящему: закрытие окна больше не перехватываем.
     quitting: bool,
     /// Вторая копия программы (или щелчок по уведомлению) просит показать окно.
-    show_requests: Receiver<()>,
+    show_requests: Receiver<WindowRequest>,
     /// Уведомления Windows. `None` — на этой системе их нет.
     notifier: Option<Notifier>,
     /// Галочка «уведомления Windows» в настройках.
@@ -236,7 +236,30 @@ struct UpdateState {
     /// Можно ли обновиться кнопкой (программа запущена из папки установки).
     can_install: bool,
     result: Option<Result<String, AppError>>,
+    /// Новая версия нашлась во время игры — сказать о ней, когда игра кончится.
+    announce_pending: bool,
+    /// Строка «обновлено до …» над списком: висит, пока её не закроют.
+    whats_new: Option<WhatsNew>,
 }
+
+/// «Что нового» в установленной версии (раздел CHANGELOG.md).
+struct WhatsNew {
+    notes: Vec<String>,
+    /// Раскрыта ли строка (щелчок по «что нового»).
+    open: bool,
+}
+
+/// Что просят окно извне: вторая копия программы, щелчок по уведомлению Windows.
+enum WindowRequest {
+    Show,
+    /// Кнопка «Обновить» на уведомлении о новой версии.
+    InstallUpdate,
+}
+
+/// Действие кнопки «Обновить» на уведомлении (уходит в Windows и возвращается обратно).
+const TOAST_UPDATE: &str = "update";
+/// Кнопка «Позже» на том же уведомлении.
+const TOAST_LATER: &str = "later";
 
 #[derive(Default)]
 struct LeagueDirState {
@@ -469,8 +492,14 @@ impl App {
         // Щелчок по уведомлению Windows — тоже «покажи окно».
         let notifier = notify::is_supported().then(|| {
             let (tx, ctx) = (show_tx.clone(), cc.egui_ctx.clone());
-            Notifier::new(move || {
-                let _ = tx.send(());
+            Notifier::new(move |action| {
+                let request = match action.as_deref() {
+                    Some(TOAST_UPDATE) => WindowRequest::InstallUpdate,
+                    // «Позже» — просто убрать карточку.
+                    Some(TOAST_LATER) => return,
+                    _ => WindowRequest::Show,
+                };
+                let _ = tx.send(request);
                 ctx.request_repaint();
             })
         });
@@ -478,7 +507,7 @@ impl App {
         if let Some(listener) = startup.listener {
             let ctx = cc.egui_ctx.clone();
             single_instance::listen(listener, move || {
-                let _ = show_tx.send(());
+                let _ = show_tx.send(WindowRequest::Show);
                 ctx.request_repaint(); // разбудить окно, даже если оно спрятано
             });
         }
@@ -529,7 +558,15 @@ impl App {
     fn desktop_events(&mut self, ctx: &egui::Context) {
         self.desktop.focused = ctx.input(|i| i.viewport().focused) == Some(true);
         self.pending_notifications(ctx);
-        let mut show = self.desktop.show_requests.try_recv().is_ok();
+        let mut show = false;
+        let mut install = false;
+        while let Ok(request) = self.desktop.show_requests.try_recv() {
+            show = true;
+            install |= matches!(request, WindowRequest::InstallUpdate);
+        }
+        if install {
+            self.install_available_update(ctx);
+        }
         let mut quit = false;
         if let Some(tray) = &self.desktop.tray {
             while let Some(action) = tray.poll() {
@@ -590,6 +627,13 @@ impl App {
 
     /// Отложенные уведомления: результат игры и сгорание рангов.
     fn pending_notifications(&mut self, ctx: &egui::Context) {
+        // О новой версии, найденной во время игры, — после неё.
+        if self.update.announce_pending && !self.in_game() {
+            self.update.announce_pending = false;
+            if let Some(info) = self.update.available.clone() {
+                self.announce_update(&info);
+            }
+        }
         let now = Instant::now();
         // `due` — пришло ли время; если нет, просим разбудить нас к этому моменту
         // (иначе спрятанное окно просто спит и ничего не проверяет).
@@ -688,7 +732,23 @@ impl App {
                 update_check,
                 hello_lock,
                 auto_accept,
+                whats_new,
             } => {
+                // LOLAM_DEBUG_PAGE=whats-new(-open) — строка «обновлено до …» для скриншотов.
+                let page = std::env::var("LOLAM_DEBUG_PAGE");
+                let debug = cfg!(debug_assertions) && matches!(page.as_deref(), Ok("whats-new" | "whats-new-open"));
+                if whats_new || debug {
+                    let notes = update::release_notes(Version::current());
+                    let notes = if notes.is_empty() && debug {
+                        update::release_notes(Version { major: 0, minor: 6, patch: 10 })
+                    } else {
+                        notes
+                    };
+                    if !notes.is_empty() {
+                        let open = debug && page.as_deref() == Ok("whats-new-open");
+                        self.update.whats_new = Some(WhatsNew { notes, open });
+                    }
+                }
                 self.state = BackendState::Ready;
                 self.hello.enabled = hello_lock;
                 self.auto_accept = auto_accept;
@@ -1040,16 +1100,14 @@ impl App {
         self.update.checking = false;
         match result {
             Ok(Some(info)) => {
-                // О каждой новой версии говорим один раз, а не каждые 6 часов.
+                // О каждой новой версии говорим один раз, а не каждые 30 минут.
+                // Во время игры — молчим до её конца (см. pending_notifications).
                 if self.update.available.as_ref() != Some(&info) {
-                    self.toast(
-                        Message::new(format!("Доступна версия {}", info.version), "Откройте настройки → обновление")
-                            .detail("LoL Account Manager"),
-                    );
-                    self.notify(format!(
-                        "Доступна версия {} — настройки → обновление (или команда «обновление»)",
-                        info.version
-                    ));
+                    if manual || !self.in_game() {
+                        self.announce_update(&info);
+                    } else {
+                        self.update.announce_pending = true;
+                    }
                 }
                 self.update.available = Some(info);
                 self.update.result = None;
@@ -1065,6 +1123,39 @@ impl App {
     }
 
     /// «Проверить сейчас» (кнопка в настройках или команда «обновление»).
+    /// Сказать о новой версии: уведомление Windows с кнопкой «Обновить» и строка снизу.
+    fn announce_update(&mut self, info: &UpdateInfo) {
+        let one_click = self.update.can_install && info.installer.is_some();
+        let mut message = Message::new(format!("Доступна версия {}", info.version), "Обновить можно одной кнопкой в шапке")
+            .detail("LoL Account Manager");
+        if one_click {
+            message = message.button("Обновить", TOAST_UPDATE).button("Позже", TOAST_LATER);
+        }
+        self.toast(message);
+        self.notify(format!("Доступна версия {} — кнопка «обновить» в шапке", info.version));
+    }
+
+    /// Идёт выбор чемпионов, поиск игры или сама игра — не отвлекаем обновлением.
+    fn in_game(&self) -> bool {
+        matches!(self.lobby.phase, LobbyPhase::Queue | LobbyPhase::ChampSelect | LobbyPhase::InGame)
+    }
+
+    /// Скачать и поставить найденную версию — кнопка в шапке, в настройках или на уведомлении.
+    /// Не из папки установки (переносная версия) — открыть страницу выпуска.
+    fn install_available_update(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.update.available.clone() else { return };
+        if self.update.checking || self.update.progress.is_some() || self.update.installing {
+            return;
+        }
+        if !(self.update.can_install && info.installer.is_some()) {
+            ctx.open_url(egui::OpenUrl::new_tab(&info.page_url));
+            return;
+        }
+        self.update.progress = Some((0, info.installer.as_ref().map_or(0, |i| i.size)));
+        self.update.result = None;
+        self.backend.send(Command::InstallUpdate(info));
+    }
+
     fn check_update(&mut self) {
         if self.update.checking || self.update.progress.is_some() {
             return;
@@ -1438,7 +1529,18 @@ impl App {
         // Зелёная точка на «Друзьях»: кто-то из друзей сейчас в игре.
         let friends_playing = self.accounts.iter().any(|a| a.friend && self.live.contains_key(&a.id));
         let (status, status_color, status_hint) = terminal_status(&self.lcu, self.lobby.phase);
-        let new_version = self.update.available.as_ref().map(|info| info.version);
+        let update_badge = self.update.available.as_ref().map(|info| {
+            if self.update.installing {
+                UpdateBadge::Restarting
+            } else if let Some((received, total)) = self.update.progress {
+                UpdateBadge::Downloading(if total > 0 { received as f32 / total as f32 } else { 0.0 })
+            } else if self.in_game() {
+                UpdateBadge::AfterGame(info.version)
+            } else {
+                UpdateBadge::Ready(info.version)
+            }
+        });
+        let mut install = false;
         let winter = self.snow.visible(unix_now());
         let mut go = None;
         egui::Panel::top("header")
@@ -1479,24 +1581,30 @@ impl App {
                         }
                         ui.label(RichText::new(status).font(theme::mono(12.0)).color(status_color))
                             .on_hover_text(status_hint);
-                        if let Some(version) = new_version
-                            && link(
-                                ui,
-                                &format!("↑ {version}"),
-                                theme::ACCENT_TEXT,
-                                "Доступна новая версия приложения — открыть настройки",
-                            )
+                        if let Some(badge) = update_badge
+                            && update_button(ui, badge)
                         {
-                            go = Some(Screen::Settings);
+                            install = true;
                         }
+                        // Меню погоды и снега — в оставшееся место до вкладок. Мало места
+                        // (узкое окно, кнопка обновления) — только значки; совсем нет — прячем,
+                        // чтобы они не наезжали на вкладки.
                         if winter {
-                            self.snow_menus(ui);
+                            let room = ui.available_width();
+                            if room >= SNOW_MENUS_FULL {
+                                self.snow_menus(ui, false);
+                            } else if room >= SNOW_MENUS_COMPACT {
+                                self.snow_menus(ui, true);
+                            }
                         }
                     });
                 });
             });
         if let Some(screen) = go {
             self.go_to(screen);
+        }
+        if install {
+            self.install_available_update(ui.ctx());
         }
     }
 
@@ -1631,7 +1739,8 @@ impl App {
     }
 
     /// Меню «погода» и «цвет снега» в шапке.
-    fn snow_menus(&mut self, ui: &mut egui::Ui) {
+    /// `compact` — без слов, только значки (в шапке мало места).
+    fn snow_menus(&mut self, ui: &mut egui::Ui, compact: bool) {
         let font = theme::mono(12.0);
         let tier = self.client_tier();
         let client = self.client_solo().map(|(account, solo)| format!("{} · {}", account.riot_id, terminal::rank_text(solo)));
@@ -1650,7 +1759,7 @@ impl App {
             SnowColor::Tier(t) => snow::tier_name(t),
         };
         let title = (
-            RichText::new("снег ").font(font.clone()).color(theme::TEXT_MUTED),
+            RichText::new(if compact { "" } else { "снег " }).font(font.clone()).color(theme::TEXT_MUTED),
             RichText::new("■").font(font.clone()).color(swatch),
             RichText::new(" ▾").font(font.clone()).color(theme::TEXT_HINT),
         );
@@ -1707,7 +1816,7 @@ impl App {
         };
         let title = (
             RichText::new(format!("{icon} ")).font(font.clone()).color(theme::TEXT),
-            RichText::new(short).font(font.clone()).color(theme::TEXT_MUTED),
+            RichText::new(if compact { String::new() } else { short }).font(font.clone()).color(theme::TEXT_MUTED),
             RichText::new(" ▾").font(font).color(theme::TEXT_HINT),
         );
         let mode = self.snow.mode;
@@ -1937,6 +2046,51 @@ impl App {
 
     /// Экран «Аккаунты»: строка состояния списка, таблица и панель выбранного аккаунта.
     /// Возвращает, что нажали мышью (выполнит `run`).
+    /// «✓ обновлено до X · что нового ▸» над списком. Щелчок раскрывает пункты из
+    /// CHANGELOG.md; строка висит, пока её не закроют ✕ (это запоминается в базе).
+    fn whats_new_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(whats_new) = &mut self.update.whats_new else { return };
+        let font = theme::mono(terminal::FONT);
+        let mut dismiss = false;
+        egui::Frame::new()
+            .fill(theme::alpha(theme::GREEN, 18))
+            .stroke(egui::Stroke::new(1.0, theme::alpha(theme::GREEN_TEXT, 90)))
+            .corner_radius(theme::RADIUS)
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let version = Version::current();
+                    ui.label(RichText::new(format!("✓ обновлено до {version}")).font(font.clone()).color(theme::GREEN_TEXT));
+                    let arrow = if whats_new.open { "▾" } else { "▸" };
+                    if link(ui, &format!("что нового {arrow}"), theme::ACCENT_TEXT, "Показать, что изменилось") {
+                        whats_new.open = !whats_new.open;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if link(ui, "✕", theme::TEXT_HINT, "Скрыть — для этой версии больше не покажется") {
+                            dismiss = true;
+                        }
+                    });
+                });
+                if whats_new.open {
+                    ui.add_space(4.0);
+                    for note in &whats_new.notes {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("·").font(font.clone()).color(theme::TEXT_HINT));
+                            ui.add(egui::Label::new(release_note_job(note, &font)).wrap());
+                        });
+                    }
+                }
+            });
+        ui.add_space(6.0);
+        if dismiss {
+            self.update.whats_new = None;
+            self.backend.send(Command::DismissWhatsNew);
+        }
+    }
+
     fn accounts_page(&mut self, ui: &mut egui::Ui) -> Vec<Invocation> {
         let mut out = Vec::new();
         let font = theme::mono(terminal::FONT);
@@ -1956,6 +2110,7 @@ impl App {
         // Время «обновлено N мин назад» меняется само по себе — перерисуем через 30 с.
         ui.ctx().request_repaint_after(Duration::from_secs(30));
 
+        self.whats_new_banner(ui);
         self.list_status(ui, &mut out);
         ui.add_space(8.0);
 
@@ -3031,10 +3186,8 @@ impl App {
                 widgets::spinner(ui, 14.0);
             }
         });
-        if let Some(info) = install {
-            self.update.progress = Some((0, info.installer.as_ref().map_or(0, |i| i.size)));
-            self.update.result = None;
-            self.backend.send(Command::InstallUpdate(info));
+        if install.is_some() {
+            self.install_available_update(ui.ctx());
         }
         if check {
             self.check_update();
@@ -3066,7 +3219,9 @@ impl App {
 
         ui.add_space(8.0);
         let mut auto = self.update.auto;
-        let label = RichText::new("проверять обновления при запуске").size(12.0).color(theme::TEXT_MUTED);
+        let label = RichText::new("проверять обновления автоматически (при запуске и раз в 30 минут)")
+            .size(12.0)
+            .color(theme::TEXT_MUTED);
         if ui.checkbox(&mut auto, label).changed() {
             self.update.auto = auto;
             self.backend.send(Command::SetUpdateCheck(auto));
@@ -3598,6 +3753,74 @@ fn own_accounts(accounts: &[Account]) -> Vec<Account> {
 }
 
 /// Текст-кнопка моноширинным шрифтом с подсказкой. Возвращает true при щелчке.
+/// Пункт «что нового»: `**жирное**` — светлым, остальное — приглушённым.
+fn release_note_job(note: &str, font: &egui::FontId) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    for (index, part) in note.split("**").enumerate() {
+        let color = if index % 2 == 1 { theme::TEXT } else { theme::TEXT_MUTED };
+        job.append(&part.replace('`', ""), 0.0, egui::TextFormat::simple(font.clone(), color));
+    }
+    job
+}
+
+/// Сколько места в шапке нужно меню погоды и снега: со словами и одними значками
+/// (с запасом до вкладок).
+const SNOW_MENUS_FULL: f32 = 260.0;
+const SNOW_MENUS_COMPACT: f32 = 140.0;
+
+/// Кнопка обновления в шапке.
+#[derive(Clone, Copy)]
+enum UpdateBadge {
+    /// «↓ обновить» — один щелчок, и установщик скачивается.
+    Ready(Version),
+    /// Идёт игра — кнопка приглушена и ждёт её конца.
+    AfterGame(Version),
+    /// Установщик скачивается: доля от 0 до 1.
+    Downloading(f32),
+    /// Установщик запущен, окно сейчас закроется.
+    Restarting,
+}
+
+/// Рисует кнопку обновления. true — по ней щёлкнули (только в состоянии `Ready`).
+fn update_button(ui: &mut egui::Ui, badge: UpdateBadge) -> bool {
+    let font = theme::mono(12.0);
+    match badge {
+        UpdateBadge::Ready(version) => {
+            // Коротко: зимой в шапке ещё меню погоды и снега, места мало. Версия — в подсказке.
+            let text = RichText::new("↓ обновить").font(font).strong().color(theme::ON_ACCENT);
+            ui.add(egui::Button::new(text).fill(theme::ACCENT).stroke(egui::Stroke::NONE).corner_radius(theme::RADIUS))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!(
+                    "Обновить до {version}: скачать и перезапустить приложение. Аккаунты и настройки не затрагиваются."
+                ))
+                .clicked()
+        }
+        UpdateBadge::AfterGame(version) => {
+            let text = RichText::new("↓ после игры").font(font).color(theme::TEXT_MUTED);
+            ui.add_enabled(false, egui::Button::new(text).fill(Color32::TRANSPARENT).corner_radius(theme::RADIUS))
+                .on_disabled_hover_text(format!("Обновление до {version} подождёт, пока не закончится игра"));
+            false
+        }
+        UpdateBadge::Downloading(share) => {
+            let galley = ui.painter().layout_no_wrap(format!("↓ {:.0}%", share * 100.0), font, theme::ACCENT_TEXT);
+            let size = galley.size() + egui::vec2(20.0, 8.0);
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let painter = ui.painter();
+            let mut filled = rect;
+            filled.set_width(rect.width() * share.clamp(0.0, 1.0));
+            painter.rect_filled(filled, theme::RADIUS, theme::alpha(theme::ACCENT, 70));
+            painter.rect_stroke(rect, theme::RADIUS, egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+            painter.galley(rect.center() - galley.size() / 2.0, galley, theme::ACCENT_TEXT);
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+            false
+        }
+        UpdateBadge::Restarting => {
+            ui.label(RichText::new("✓ перезапуск").font(font).color(theme::GREEN_TEXT));
+            false
+        }
+    }
+}
+
 fn link(ui: &mut egui::Ui, text: &str, color: Color32, hint: &str) -> bool {
     ui.add(egui::Label::new(RichText::new(text).font(theme::mono(12.5)).color(color)).sense(egui::Sense::click()))
         .on_hover_cursor(egui::CursorIcon::PointingHand)

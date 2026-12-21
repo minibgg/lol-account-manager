@@ -20,6 +20,8 @@ pub struct Message {
     pub text: String,
     /// Вторая строка, серым (например, чей аккаунт).
     pub detail: Option<String>,
+    /// Кнопки внизу карточки: (надпись, действие). Действие приходит в `on_click`.
+    pub buttons: Vec<(String, String)>,
 }
 
 impl Message {
@@ -28,7 +30,14 @@ impl Message {
             title: title.into(),
             text: text.into(),
             detail: None,
+            buttons: Vec::new(),
         }
+    }
+
+    /// Кнопка на карточке; по щелчку `on_click` получит `action`.
+    pub fn button(mut self, label: impl Into<String>, action: impl Into<String>) -> Self {
+        self.buttons.push((label.into(), action.into()));
+        self
     }
 
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
@@ -42,9 +51,10 @@ pub fn is_supported() -> bool {
     cfg!(windows)
 }
 
-/// Что сделать по щелчку на уведомлении (показать окно). `Arc<dyn Fn>` — общая
-/// «функция в коробке»: её можно отдать каждому уведомлению, не копируя.
-type OnClick = Arc<dyn Fn() + Send + Sync>;
+/// Что сделать по щелчку на уведомлении (показать окно). Аргумент — действие нажатой
+/// кнопки (`None` — щёлкнули по самой карточке). `Arc<dyn Fn>` — общая «функция
+/// в коробке»: её можно отдать каждому уведомлению, не копируя.
+type OnClick = Arc<dyn Fn(Option<String>) + Send + Sync>;
 
 /// Показывает уведомления. Создаётся один раз при запуске.
 pub struct Notifier {
@@ -54,8 +64,9 @@ pub struct Notifier {
 }
 
 impl Notifier {
-    /// `on_click` вызывается (из системного потока), когда по уведомлению щёлкнули.
-    pub fn new(on_click: impl Fn() + Send + Sync + 'static) -> Self {
+    /// `on_click` вызывается (из системного потока), когда по уведомлению или его
+    /// кнопке щёлкнули.
+    pub fn new(on_click: impl Fn(Option<String>) + Send + Sync + 'static) -> Self {
         let registered = match imp::register() {
             Ok(()) => true,
             Err(error) => {
@@ -132,10 +143,13 @@ mod imp {
             .title(&message.title)
             .text1(&message.text)
             .duration(Duration::Short)
-            .on_activated(move |_| {
-                on_click();
+            .on_activated(move |action| {
+                on_click(action);
                 Ok(())
             });
+        for (label, action) in &message.buttons {
+            toast = toast.add_button(label, action);
+        }
         if let Some(detail) = &message.detail {
             toast = toast.text2(detail);
         }

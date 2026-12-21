@@ -102,7 +102,8 @@ fn add_copy_autoclear_delete() {
 
     // 1. Запуск: в тестовом хранилище ключа нет.
     let ready = wait_for(&mut backend, "Ready", |e| matches!(e, Event::Ready { .. }));
-    assert!(matches!(ready, Event::Ready { has_api_key: false, .. }));
+    // Новая база без аккаунтов — новая установка, а не обновление: «что нового» не показываем.
+    assert!(matches!(ready, Event::Ready { has_api_key: false, whats_new: false, .. }));
 
     // 2. Добавление. Регион EUW: клиент League (если запущен) на другом сервере,
     //    ключа нет — аккаунт сохраняется без данных, с понятной причиной.

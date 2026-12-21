@@ -17,7 +17,7 @@ fn main() {
     // Arc<AtomicBool> — флаг, который можно менять из другого потока.
     let clicked = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&clicked);
-    let notifier = Notifier::new(move || flag.store(true, Ordering::SeqCst));
+    let notifier = Notifier::new(move |_| flag.store(true, Ordering::SeqCst));
     notifier.show(
         Message::new("Победа · Экко 14/5/7", "+18 LP → Золото II · 54 LP").detail("Проверка уведомлений · Name#RU1"),
     );

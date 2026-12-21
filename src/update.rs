@@ -353,9 +353,56 @@ fn check_installer(installer: &Installer) -> AppResult<()> {
     }
 }
 
+/// CHANGELOG.md, вшитый в программу: из него — «что нового» после обновления.
+const CHANGELOG: &str = include_str!("../CHANGELOG.md");
+
+/// Пункты раздела `## X.Y.Z` из CHANGELOG.md: по строке на пункт «- …», перенесённые
+/// строки склеены. `**жирный**` оставлен как есть — его разбирает окно. Раздела нет —
+/// пустой список.
+pub fn release_notes(version: Version) -> Vec<String> {
+    notes_in(CHANGELOG, version)
+}
+
+fn notes_in(changelog: &str, version: Version) -> Vec<String> {
+    let heading = format!("## {version}");
+    let mut notes: Vec<String> = Vec::new();
+    let mut inside = false;
+    for line in changelog.lines() {
+        let line = line.trim_end();
+        if line.starts_with("## ") {
+            if inside {
+                break;
+            }
+            inside = line == heading;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if let Some(item) = line.strip_prefix("- ") {
+            notes.push(item.trim().to_string());
+        } else if let (Some(last), true) = (notes.last_mut(), line.starts_with(' ')) {
+            last.push(' ');
+            last.push_str(line.trim());
+        }
+    }
+    notes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_notes_take_one_section() {
+        let changelog = "# Что нового\n\nвступление\n\n## 0.2.0\n\n- **Первое.** Длинный\n  пункт.\n- Второе.\n\n## 0.1.0\n\n- Старое.\n";
+        let v = |minor| Version { major: 0, minor, patch: 0 };
+        assert_eq!(notes_in(changelog, v(2)), vec!["**Первое.** Длинный пункт.", "Второе."]);
+        assert_eq!(notes_in(changelog, v(1)), vec!["Старое."]);
+        assert!(notes_in(changelog, v(3)).is_empty());
+        // У вышедшей версии раздел в настоящем CHANGELOG есть.
+        assert!(!release_notes(Version { major: 0, minor: 6, patch: 10 }).is_empty());
+    }
 
     const V010: Version = Version { major: 0, minor: 1, patch: 0 };
 

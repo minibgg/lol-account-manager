@@ -53,19 +53,23 @@ const BAR_CELLS: usize = 10;
 /// Сколько последних игр показать буквами W/L.
 const FORM_GAMES: usize = 24;
 
-/// За какое время считать (← →).
+/// За какое время считать (← →): последние N игр или последние N дней.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Period {
+    Last20,
+    Last50,
     Month,
     Quarter,
     All,
 }
 
 impl Period {
-    const ALL: [Self; 3] = [Self::Month, Self::Quarter, Self::All];
+    const ALL: [Self; 5] = [Self::Last20, Self::Last50, Self::Month, Self::Quarter, Self::All];
 
     fn label(self) -> &'static str {
         match self {
+            Self::Last20 => "20 игр",
+            Self::Last50 => "50 игр",
             Self::Month => "30 дней",
             Self::Quarter => "90 дней",
             Self::All => "всё время",
@@ -77,7 +81,16 @@ impl Period {
         match self {
             Self::Month => now - 30 * DAY,
             Self::Quarter => now - 90 * DAY,
-            Self::All => i64::MIN,
+            Self::Last20 | Self::Last50 | Self::All => i64::MIN,
+        }
+    }
+
+    /// Сколько последних игр (под фильтром очереди) брать; `usize::MAX` — без ограничения.
+    fn limit(self) -> usize {
+        match self {
+            Self::Last20 => 20,
+            Self::Last50 => 50,
+            Self::Month | Self::Quarter | Self::All => usize::MAX,
         }
     }
 }
@@ -190,6 +203,7 @@ impl ProfileView {
             Some(Ok(games)) => games
                 .iter()
                 .filter(|g| self.filter.accepts(g) && g.played_at >= since)
+                .take(self.period.limit())
                 .collect(),
             _ => Vec::new(),
         }
@@ -901,6 +915,27 @@ mod tests {
         assert_eq!(view.visible(now).len(), 1);
         view.period = Period::All;
         assert_eq!(view.visible(now).len(), 2);
+    }
+
+    /// «20 игр» — последние 20 игр выбранной очереди, а не 20 игр вообще.
+    #[test]
+    fn last_games_count_after_the_queue_filter() {
+        let mut view = ProfileView::new(1);
+        // Новые первыми: чередуем solo/duo и ARAM.
+        let games = (0..60).map(|i| game(i, if i % 2 == 0 { 420 } else { 450 }, true, i64::from(i))).collect();
+        view.games = Some(Ok(games));
+        let now = unix_now();
+        view.period = Period::Last20;
+        assert_eq!(view.visible(now).len(), 20);
+        view.period = Period::Last50;
+        assert_eq!(view.visible(now).len(), 50);
+        view.filter = Filter::Solo;
+        assert_eq!(view.visible(now).len(), 30, "solo/duo всего 30 — берём все");
+        view.period = Period::Last20;
+        let visible = view.visible(now);
+        assert_eq!(visible.len(), 20);
+        assert!(visible.iter().all(|g| g.queue_id == 420));
+        assert_eq!(visible[0].me.champion_id, 0, "самые новые");
     }
 
     /// Окно рисуется во всех состояниях; клавиши переключают очередь, период, сортировку
