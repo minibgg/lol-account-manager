@@ -51,8 +51,7 @@ pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
 }
 
-/// Толщина шрифта (ось `wght` у Inter и JetBrains Mono): обычный, средний, полужирный.
-pub const REGULAR: f32 = 400.0;
+/// Толщина шрифта (ось `wght` у Inter и JetBrains Mono): средний и полужирный.
 pub const MEDIUM: f32 = 500.0;
 pub const SEMIBOLD: f32 = 600.0;
 

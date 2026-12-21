@@ -1382,7 +1382,6 @@ impl Worker {
         let worker = self.clone();
         tokio::spawn(async move {
             match command {
-                Command::ReloadAccounts => worker.reload_accounts().await,
                 Command::AddAccount { input, credentials } => {
                     worker.add_account(input, credentials).await
                 }

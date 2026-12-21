@@ -201,26 +201,6 @@ pub fn progress_since(history: &[RankPoint], queue: Queue, since: i64) -> Option
     (!std::ptr::eq(base, last)).then(|| Progress::between(&base.stats, &last.stats))
 }
 
-/// Точки графика очереди за период: (время, «лестница»). Начинается с ранга на момент
-/// `since` (если он известен), заканчивается текущим рангом в момент `now`.
-pub fn series(history: &[RankPoint], queue: Queue, since: i64, now: i64) -> Vec<(i64, i32)> {
-    let mut out = Vec::new();
-    if let Some(base) = of_queue(history, queue).rev().find(|p| p.taken_at < since) {
-        out.push((since, ladder(&base.stats)));
-    }
-    out.extend(
-        of_queue(history, queue)
-            .filter(|p| p.taken_at >= since)
-            .map(|p| (p.taken_at, ladder(&p.stats))),
-    );
-    if let Some(&(time, value)) = out.last()
-        && time < now
-    {
-        out.push((now, value));
-    }
-    out
-}
-
 /// Изменения по очереди — пары (предыдущая точка, точка), новые первыми.
 pub fn steps(history: &[RankPoint], queue: Queue) -> Vec<(&RankPoint, &RankPoint)> {
     let points: Vec<&RankPoint> = of_queue(history, queue).collect();
@@ -551,18 +531,6 @@ mod tests {
         assert_eq!(progress_since(&history, Queue::Flex, now - 7 * DAY), None);
         // Последнее изменение раньше периода — за период ничего.
         assert_eq!(progress_since(&history, Queue::Solo, now - DAY / 2), None);
-
-        let line = series(&history, Queue::Solo, now - 7 * DAY, now);
-        let base = ladder(&gold(Division::Three, 20, 0, 0));
-        assert_eq!(
-            line,
-            vec![
-                (now - 7 * DAY, base),
-                (now - 5 * DAY, base + 20),
-                (now - DAY, base + 90),
-                (now, base + 90),
-            ]
-        );
 
         let steps = steps(&history, Queue::Solo);
         assert_eq!(steps.len(), 2);

@@ -60,11 +60,6 @@ pub struct ListView {
 }
 
 impl ListView {
-    /// Включены поиск или фильтр (тогда показываем «Показано N из M»).
-    pub fn is_filtered(&self) -> bool {
-        !self.search.trim().is_empty() || self.tag.is_some()
-    }
-
     /// Аккаунты, которые надо показать, в нужном порядке.
     /// Возвращает ссылки (`&'a Account`) — сами аккаунты не копируются.
     /// `'a` связывает время жизни результата со списком `accounts`.
@@ -246,7 +241,6 @@ mod tests {
 
         let tag = ListView { tag: Some("smurf".into()), ..Default::default() };
         assert_eq!(names(&tag.apply(&accounts)), ["Осёл"]);
-        assert!(tag.is_filtered());
 
         assert_eq!(all_tags(&accounts), ["main", "smurf", "other", "aram"]);
     }

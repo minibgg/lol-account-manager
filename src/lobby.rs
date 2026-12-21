@@ -91,17 +91,6 @@ impl Position {
             Self::Utility => "Поддержка",
         }
     }
-
-    /// Для плашки под иконкой игрока.
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Top => "ТОП",
-            Self::Jungle => "ЛЕС",
-            Self::Middle => "МИД",
-            Self::Bottom => "БОТ",
-            Self::Utility => "САП",
-        }
-    }
 }
 
 /// Уровень, иконка и ранги игрока (из клиента League).

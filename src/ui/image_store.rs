@@ -123,7 +123,7 @@ mod tests {
     #[test]
     fn requests_each_image_once() {
         let mut store = ImageStore::default();
-        let icon = ImageKey::ProfileIcon(1);
+        let icon = ImageKey::Item(1);
         let emblem = ImageKey::Emblem(None);
         assert_eq!(store.take_missing([icon, emblem, icon]), [icon, emblem]);
         assert!(store.take_missing([icon, emblem]).is_empty(), "уже грузятся");
@@ -141,7 +141,7 @@ mod tests {
     fn unused_skin_art_is_unloaded() {
         let mut store = ImageStore::default();
         let bytes = || ImageBytes(Arc::from(&b"jpg"[..]));
-        let (old, fresh, icon) = (ImageKey::SkinThumb(1), ImageKey::SkinSplash(2), ImageKey::ProfileIcon(3));
+        let (old, fresh, icon) = (ImageKey::SkinThumb(1), ImageKey::SkinSplash(2), ImageKey::Item(3));
         for key in [old, fresh, icon] {
             store.take_missing([key]);
             store.loaded(key, bytes());

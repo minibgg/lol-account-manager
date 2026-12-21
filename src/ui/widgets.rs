@@ -175,11 +175,6 @@ impl IconButton {
         self.size = size;
         self
     }
-
-    pub fn color(mut self, color: Color32) -> Self {
-        self.color = color;
-        self
-    }
 }
 
 impl Widget for IconButton {
@@ -253,11 +248,6 @@ impl Tone {
             Self::Red => (alpha(theme::RED, 38), alpha(theme::RED, 77), theme::RED_TEXT),
         }
     }
-
-    /// Цвет текста этого тона.
-    pub fn text(self) -> Color32 {
-        self.colors().2
-    }
 }
 
 /// Маленькая плашка: «v0.1.0», «3», «в клиенте», «4/5 найдено».
@@ -315,14 +305,10 @@ pub fn spinner(ui: &mut Ui, size: f32) -> Response {
 
 // ----- Переключатель вкладок -------------------------------------------------
 
-/// Один вариант переключателя: значение, подпись и, если нужно, счётчик или точка.
+/// Один вариант переключателя: значение и подпись.
 pub struct Segment<T> {
     pub value: T,
     pub label: String,
-    /// Число рядом с подписью («Аккаунты 3»), бледнее основного текста.
-    pub count: Option<usize>,
-    /// Цветная точка («Лобби ●» — идёт выбор чемпионов).
-    pub dot: Option<Color32>,
 }
 
 impl<T> Segment<T> {
@@ -330,19 +316,7 @@ impl<T> Segment<T> {
         Self {
             value,
             label: label.into(),
-            count: None,
-            dot: None,
         }
-    }
-
-    pub fn count(mut self, count: usize) -> Self {
-        self.count = Some(count);
-        self
-    }
-
-    pub fn dot(mut self, color: Option<Color32>) -> Self {
-        self.dot = color;
-        self
     }
 }
 
@@ -364,15 +338,11 @@ pub fn segmented<T: PartialEq + Clone>(
         .iter()
         .map(|s| {
             let label = text_galley(ui, RichText::new(&s.label).size(font_size).medium());
-            let count = s
-                .count
-                .map(|n| text_galley(ui, RichText::new(n.to_string()).size(font_size - 1.5).medium()));
-            let extra = count.as_ref().map_or(0.0, |c| c.size().x + 5.0) + if s.dot.is_some() { 10.0 } else { 0.0 };
-            let width = label.size().x + extra + 20.0;
-            (label, count, width)
+            let width = label.size().x + 20.0;
+            (label, width)
         })
         .collect();
-    let total = items.iter().map(|(_, _, w)| w).sum::<f32>() + PAD * 2.0;
+    let total = items.iter().map(|(_, w)| w).sum::<f32>() + PAD * 2.0;
     let (outer, _) = ui.allocate_exact_size(vec2(total, height), Sense::hover());
 
     let painter = ui.painter();
@@ -380,7 +350,7 @@ pub fn segmented<T: PartialEq + Clone>(
 
     let mut changed = false;
     let mut x = outer.left() + PAD;
-    for (index, (segment, (label, count, width))) in segments.iter().zip(items).enumerate() {
+    for (index, (segment, (label, width))) in segments.iter().zip(items).enumerate() {
         let rect = Rect::from_min_size(pos2(x, outer.top() + PAD), vec2(width, height - PAD * 2.0));
         x += width;
         let response = ui
@@ -403,22 +373,7 @@ pub fn segmented<T: PartialEq + Clone>(
             theme::TEXT_MUTED
         };
 
-        let content = label.size().x
-            + count.as_ref().map_or(0.0, |c| c.size().x + 5.0)
-            + if segment.dot.is_some() { 10.0 } else { 0.0 };
-        let mut cx = rect.center().x - content / 2.0;
-        let label_width = label.size().x;
-        painter.galley(pos2(cx, rect.center().y - label.size().y / 2.0), label, color);
-        cx += label_width;
-        if let Some(count) = count {
-            cx += 5.0;
-            let count_width = count.size().x;
-            painter.galley(pos2(cx, rect.center().y - count.size().y / 2.0), count, color.gamma_multiply(0.7));
-            cx += count_width;
-        }
-        if let Some(dot) = segment.dot {
-            painter.circle_filled(pos2(cx + 6.0, rect.center().y), 2.5, dot);
-        }
+        painter.galley(rect.center() - label.size() / 2.0, label, color);
     }
     changed
 }
@@ -429,18 +384,9 @@ pub fn segmented<T: PartialEq + Clone>(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
     Refresh,
-    Edit,
     Trash,
-    User,
-    Key,
-    Copy,
-    ExternalLink,
-    Plus,
-    Search,
     Check,
     Warning,
-    Play,
-    Login,
     /// Стрелка вниз в лоток — «сохранить в файл».
     Download,
     /// Стрелка вверх из лотка — «загрузить из файла».
@@ -483,23 +429,11 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.rect_stroke(Rect::from_min_max(p(3.5, 5.5), p(10.5, 12.5)), 1.5 * scale, stroke, StrokeKind::Middle);
             line(&[p(5.5, 5.5), p(5.5, 3.5), p(12.5, 3.5), p(12.5, 10.5), p(10.5, 10.5)]);
         }
-        Icon::Plus => {
-            line(&[p(8.0, 3.5), p(8.0, 12.5)]);
-            line(&[p(3.5, 8.0), p(12.5, 8.0)]);
-        }
-        Icon::Search => {
-            painter.circle_stroke(p(7.0, 7.0), 4.0 * scale, stroke);
-            line(&[p(10.0, 10.0), p(13.0, 13.0)]);
-        }
         Icon::Check => line(&[p(3.5, 8.5), p(6.5, 11.5), p(12.5, 4.5)]),
         Icon::Refresh => {
             // Дуга почти по кругу и стрелка на конце.
             line(&arc(p(8.0, 8.0), 4.8 * scale, -0.15 * PI, 1.5 * PI));
             line(&[p(5.6, 1.4), p(8.0, 3.2), p(6.2, 5.6)]);
-        }
-        Icon::Edit => {
-            line(&[p(3.5, 12.5), p(4.0, 9.8), p(10.3, 3.5), p(12.5, 5.7), p(6.2, 12.0), p(3.5, 12.5)]);
-            line(&[p(9.0, 4.8), p(11.2, 7.0)]);
         }
         Icon::Trash => {
             line(&[p(3.0, 4.5), p(13.0, 4.5)]);
@@ -507,31 +441,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             line(&[p(4.3, 4.5), p(5.0, 13.2), p(11.0, 13.2), p(11.7, 4.5)]);
             line(&[p(6.8, 7.0), p(6.8, 10.8)]);
             line(&[p(9.2, 7.0), p(9.2, 10.8)]);
-        }
-        Icon::User => {
-            painter.circle_stroke(p(8.0, 5.5), 2.6 * scale, stroke);
-            line(&arc(p(8.0, 14.0), 5.0 * scale, PI * 1.08, PI * 1.92));
-        }
-        Icon::Key => {
-            painter.circle_stroke(p(5.2, 10.8), 2.6 * scale, stroke);
-            line(&[p(7.1, 8.9), p(12.8, 3.2)]);
-            line(&[p(10.6, 5.4), p(12.3, 7.1)]);
-            line(&[p(12.0, 4.0), p(13.4, 5.4)]);
-        }
-        Icon::Copy => {
-            painter.rect_stroke(Rect::from_min_max(p(5.5, 5.5), p(12.5, 12.5)), 1.5 * scale, stroke, StrokeKind::Middle);
-            line(&[p(3.5, 10.0), p(3.5, 3.5), p(10.0, 3.5)]);
-        }
-        Icon::ExternalLink => {
-            line(&[p(11.5, 9.0), p(11.5, 12.5), p(3.5, 12.5), p(3.5, 4.5), p(7.0, 4.5)]);
-            line(&[p(9.0, 3.5), p(12.5, 3.5), p(12.5, 7.0)]);
-            line(&[p(12.5, 3.5), p(7.5, 8.5)]);
-        }
-        Icon::Login => {
-            // Стрелка в дверь: «войти».
-            line(&[p(9.0, 3.5), p(12.5, 3.5), p(12.5, 12.5), p(9.0, 12.5)]);
-            line(&[p(3.0, 8.0), p(9.5, 8.0)]);
-            line(&[p(7.0, 5.5), p(9.5, 8.0), p(7.0, 10.5)]);
         }
         Icon::Download => {
             line(&[p(3.0, 10.0), p(3.0, 13.0), p(13.0, 13.0), p(13.0, 10.0)]);
@@ -547,13 +456,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             line(&[p(8.0, 2.8), p(13.8, 12.8), p(2.2, 12.8), p(8.0, 2.8)]);
             line(&[p(8.0, 6.5), p(8.0, 9.3)]);
             painter.circle_filled(p(8.0, 11.0), 0.8 * scale, color);
-        }
-        Icon::Play => {
-            painter.add(egui::Shape::convex_polygon(
-                vec![p(5.5, 4.0), p(12.0, 8.0), p(5.5, 12.0)],
-                color,
-                Stroke::NONE,
-            ));
         }
     }
 }

@@ -65,7 +65,6 @@ const MAX_DOWNLOAD: usize = 2 * 1024 * 1024;
 /// Какая картинка нужна.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageKey {
-    ProfileIcon(i32),
     /// Эмблема ранга; `None` — «без ранга».
     Emblem(Option<Tier>),
     /// Иконка чемпиона по его id.
@@ -82,7 +81,6 @@ impl ImageKey {
     /// Имя файла в кэше.
     fn file_name(self) -> String {
         match self {
-            Self::ProfileIcon(id) => format!("profile-icon-{id}.png"),
             Self::Emblem(tier) => format!("emblem-{}.png", emblem_name(tier)),
             Self::Champion(id) => format!("champion-{id}.png"),
             Self::Item(id) => format!("item-{id}.png"),
@@ -118,9 +116,6 @@ impl ImageKey {
     /// приходят из каталога (см. [`ImageCache::set_skin_urls`]).
     fn url(self, ddragon_version: Option<&str>) -> String {
         match self {
-            Self::ProfileIcon(id) => {
-                RiotClient::profile_icon_url(ddragon_version.unwrap_or_default(), id)
-            }
             Self::Emblem(tier) => format!("{EMBLEM_BASE_URL}/{}.png", emblem_name(tier)),
             Self::Champion(id) => format!("{CHAMPION_ICON_BASE_URL}/{id}.png"),
             Self::Item(id) => RiotClient::item_icon_url(ddragon_version.unwrap_or_default(), id),
@@ -256,7 +251,7 @@ impl ImageCache {
         // 2. Скачать. Пропуск семафора держим до конца функции (`_slot`).
         let _slot = self.slots.acquire().await.ok();
         let url = match key {
-            ImageKey::ProfileIcon(_) | ImageKey::Item(_) => {
+            ImageKey::Item(_) => {
                 let version = self
                     .ddragon_version
                     .get_or_try_init(|| self.riot.ddragon_latest_version())
@@ -283,7 +278,7 @@ impl ImageCache {
             ImageKey::Champion(_) => Some(Shrink::Png(CHAMPION_ICON_SIZE)),
             ImageKey::SkinThumb(_) => Some(Shrink::Jpeg(SKIN_THUMB_WIDTH)),
             ImageKey::SkinSplash(_) => Some(Shrink::Jpeg(SKIN_PREVIEW_WIDTH)),
-            ImageKey::ProfileIcon(_) | ImageKey::Item(_) => None,
+            ImageKey::Item(_) => None,
         };
         let bytes: Vec<u8> = match shrink {
             Some(shrink) => tokio::task::spawn_blocking(move || match shrink {
@@ -402,10 +397,10 @@ mod tests {
 
     #[test]
     fn keys_map_to_files_and_urls() {
-        assert_eq!(ImageKey::ProfileIcon(588).uri(), "bytes://profile-icon-588.png");
+        assert_eq!(ImageKey::Item(3031).uri(), "bytes://item-3031.png");
         assert_eq!(
-            ImageKey::ProfileIcon(588).url(Some("16.21.1")),
-            "https://ddragon.leagueoflegends.com/cdn/16.21.1/img/profileicon/588.png"
+            ImageKey::Item(3031).url(Some("16.21.1")),
+            "https://ddragon.leagueoflegends.com/cdn/16.21.1/img/item/3031.png"
         );
         assert_eq!(ImageKey::Emblem(Some(Tier::Grandmaster)).file_name(), "emblem-grandmaster.png");
         assert_eq!(ImageKey::Emblem(None).file_name(), "emblem-unranked.png");
@@ -495,7 +490,7 @@ mod tests {
     async fn downloads_icon_and_emblem_live() {
         let dir = std::env::temp_dir().join(format!("lolam-images-{}", uuid::Uuid::new_v4().simple()));
         let cache = ImageCache::new(dir.clone(), RiotClient::new().unwrap()).unwrap();
-        for key in [ImageKey::ProfileIcon(29), ImageKey::Emblem(Some(Tier::Gold)), ImageKey::Emblem(None)] {
+        for key in [ImageKey::Item(3031), ImageKey::Emblem(Some(Tier::Gold)), ImageKey::Emblem(None)] {
             let bytes = cache.load(key).await.unwrap();
             assert!(bytes.0.starts_with(PNG_SIGNATURE), "{key:?}");
             assert!(dir.join(key.file_name()).is_file(), "{key:?} в кэше");

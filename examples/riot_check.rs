@@ -95,7 +95,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     // Data Dragon — отдельно: если CDN недоступен, это не повод падать.
     let icon = match client.ddragon_latest_version().await {
-        Ok(version) => RiotClient::profile_icon_url(&version, snapshot.profile_icon_id),
+        Ok(version) => format!(
+            "https://ddragon.leagueoflegends.com/cdn/{version}/img/profileicon/{}.png",
+            snapshot.profile_icon_id
+        ),
         Err(e) => format!("(Data Dragon недоступен: {e})"),
     };
 

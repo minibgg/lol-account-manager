@@ -1,5 +1,4 @@
-//! История ранга в интерфейсе: «+34» и мини-график на строке аккаунта, график при
-//! наведении на ранг и окно «История ранга» (щелчок по рангу).
+//! История ранга в интерфейсе: график ранга и окно «История ранга».
 
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 
@@ -11,9 +10,6 @@ use crate::ui::format;
 use crate::ui::image_store::ImageStore;
 use crate::ui::theme::{self, Weight, alpha, white};
 use crate::ui::widgets::{self, Icon, IconButton, Segment, Tone};
-
-/// За сколько дней «+34» на строке аккаунта.
-pub const TREND_DAYS: i64 = 7;
 
 const DIALOG_WIDTH: f32 = 660.0;
 
@@ -52,113 +48,12 @@ pub fn lp_color(lp: i32) -> Color32 {
     }
 }
 
-/// «+34», «−7», «±0» — коротко, для строки аккаунта.
+/// «+34», «−7», «±0» — коротко, для подписей на графике.
 fn short_lp(lp: i32) -> String {
     history::signed_lp(lp).trim_end_matches(" LP").to_string()
 }
 
-// ----- На строке аккаунта ------------------------------------------------------
-
-/// Мини-график и «+34» за [`TREND_DAYS`] дней — справа от заголовка ранга.
-/// Рисуется в раскладке справа налево: сначала число (оно правее), потом график.
-/// Ничего, если за этот срок ранг не менялся.
-pub fn trend(ui: &mut egui::Ui, history: &[RankPoint], queue: Queue) {
-    let now = unix_now();
-    let since = now - TREND_DAYS * DAY;
-    let Some(progress) = history::progress_since(history, queue, since) else {
-        return;
-    };
-    let color = lp_color(progress.lp);
-    ui.label(RichText::new(short_lp(progress.lp)).size(10.5).semibold().color(color));
-    let (rect, _) = ui.allocate_exact_size(vec2(28.0, 11.0), Sense::hover());
-    let series = history::series(history, queue, since, now);
-    sparkline(ui.painter(), rect, &series, (since, now), color);
-}
-
-/// Мини-график без подписей.
-fn sparkline(painter: &egui::Painter, rect: Rect, series: &[(i64, i32)], time: (i64, i64), color: Color32) {
-    let Some(points) = project(rect, series, time, value_range(series)) else {
-        return;
-    };
-    let last = points.last().copied();
-    painter.line(points, Stroke::new(1.4, color));
-    if let Some(last) = last {
-        painter.circle_filled(last, 1.8, color);
-    }
-}
-
-/// Подсказка при наведении на ранг: график за 30 дней и изменения за неделю и месяц.
-pub fn preview(ui: &mut egui::Ui, history: &[RankPoint], queue: Queue, stats: Option<&RankedStats>) {
-    ui.set_max_width(320.0);
-    ui.spacing_mut().item_spacing.y = 4.0;
-    ui.label(theme::caps(&format!("{} · история за 30 дней", queue.label())));
-    let now = unix_now();
-    if history.iter().any(|p| p.queue == queue) {
-        chart(ui, history, queue, now - 30 * DAY, now, vec2(310.0, 110.0), false);
-        for (days, title) in [(TREND_DAYS, "За 7 дней"), (30, "За 30 дней")] {
-            let text = match history::progress_since(history, queue, now - days * DAY) {
-                Some(p) => format!("{title}: {} · {}", history::signed_lp(p.lp), p.record()),
-                None => format!("{title}: без изменений"),
-            };
-            ui.label(RichText::new(text).size(11.5).color(theme::TEXT));
-        }
-    } else {
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "История начнёт копиться с этого обновления: приложение запоминает \
-                     ранг каждый раз, когда он меняется.",
-                )
-                .size(11.5)
-                .color(theme::TEXT_MUTED),
-            )
-            .wrap(),
-        );
-    }
-    if stats.is_some_and(|s| s.losses.is_none()) {
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "Поражения скрыты: клиент League показывает их только у аккаунта, в который \
-                     выполнен вход. С API-ключом (Настройки) они загрузятся из Riot API.",
-                )
-                .size(11.0)
-                .color(theme::AMBER_TEXT),
-            )
-            .wrap(),
-        );
-    }
-    ui.label(RichText::new("Щёлкните — подробная история").size(10.5).color(theme::TEXT_HINT));
-}
-
 // ----- График ---------------------------------------------------------------------
-
-/// Диапазон значений ряда (с запасом, если ранг не менялся — иначе линия легла бы на край).
-fn value_range(series: &[(i64, i32)]) -> (f32, f32) {
-    let min = series.iter().map(|p| p.1).min().unwrap_or(0) as f32;
-    let max = series.iter().map(|p| p.1).max().unwrap_or(0) as f32;
-    if max - min < 1.0 { (min - 1.0, max + 1.0) } else { (min, max) }
-}
-
-/// Точки ряда → координаты в прямоугольнике. `None` — меньше двух точек.
-fn project(rect: Rect, series: &[(i64, i32)], time: (i64, i64), values: (f32, f32)) -> Option<Vec<Pos2>> {
-    if series.len() < 2 {
-        return None;
-    }
-    let span_t = (time.1 - time.0).max(1) as f32;
-    let span_v = (values.1 - values.0).max(1.0);
-    Some(
-        series
-            .iter()
-            .map(|&(t, v)| {
-                pos2(
-                    rect.left() + (t - time.0) as f32 / span_t * rect.width(),
-                    rect.bottom() - (v as f32 - values.0) / span_v * rect.height(),
-                )
-            })
-            .collect(),
-    )
-}
 
 /// Подпись полосы графика, которая начинается на высоте `value`.
 fn band_label(value: i32, step: i32) -> String {

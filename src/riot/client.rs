@@ -421,14 +421,10 @@ impl RiotClient {
             .ok_or_else(|| AppError::Decode("versions.json пустой".into()))
     }
 
-    /// URL иконки профиля. Обычная функция без `self`: вызывается как `RiotClient::profile_icon_url(..)`.
-    /// URL иконки предмета (64×64).
+    /// URL иконки предмета (64×64). Обычная функция без `self`: вызывается как
+    /// `RiotClient::item_icon_url(..)`.
     pub fn item_icon_url(ddragon_version: &str, item_id: i32) -> String {
         format!("https://ddragon.leagueoflegends.com/cdn/{ddragon_version}/img/item/{item_id}.png")
-    }
-
-    pub fn profile_icon_url(ddragon_version: &str, icon_id: i32) -> String {
-        format!("https://ddragon.leagueoflegends.com/cdn/{ddragon_version}/img/profileicon/{icon_id}.png")
     }
 
     // ----- Общий GET с ключом, лимитами и повторами -------------------------
@@ -556,10 +552,10 @@ mod tests {
     }
 
     #[test]
-    fn profile_icon_url_format() {
+    fn item_icon_url_format() {
         assert_eq!(
-            RiotClient::profile_icon_url("16.21.1", 588),
-            "https://ddragon.leagueoflegends.com/cdn/16.21.1/img/profileicon/588.png"
+            RiotClient::item_icon_url("16.21.1", 3031),
+            "https://ddragon.leagueoflegends.com/cdn/16.21.1/img/item/3031.png"
         );
     }
 

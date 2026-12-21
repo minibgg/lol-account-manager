@@ -10,4 +10,4 @@ pub use models::{
     AccountSnapshot, DataSource, Division, Inventory, MatchDetails, MatchSummary, OwnedChampion, OwnedSkin, PlayerLine,
     PlayerStats, RankedQueues, RankedStats, Restriction, RestrictionKind, TeamDetails, Tier,
 };
-pub use routing::{Region, RegionalRoute, RiotId};
+pub use routing::{Region, RiotId};

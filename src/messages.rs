@@ -89,8 +89,6 @@ impl CredentialKind {
 /// Команды от окна к фоновому потоку.
 #[derive(Debug)]
 pub enum Command {
-    /// Перечитать список аккаунтов из базы.
-    ReloadAccounts,
     /// Добавить аккаунт. Riot ID сначала проверяется (через клиент League или Riot API),
     /// если хоть один из них доступен.
     AddAccount {
