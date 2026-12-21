@@ -464,6 +464,11 @@ impl Snow {
         self.track(&response);
     }
 
+    /// Здесь правый щелчок открывает меню погоды и цвета снега: сугробы внизу и снеговик.
+    pub fn menu_spot(&self, pos: Pos2) -> bool {
+        self.drift.is_some_and(|r| r.contains(pos)) || self.snowman_box.is_some_and(|r| r.expand(4.0).contains(pos))
+    }
+
     /// Пустое место экрана: щелчок подбрасывает снег, зажатая кнопка лепит снежок.
     /// Вызывать ДО остальных виджетов области — тогда щелчки по ним достаются им.
     pub fn free_area(&mut self, ui: &mut Ui, rect: Rect) {
@@ -495,7 +500,8 @@ impl Snow {
     }
 
     fn track(&mut self, response: &egui::Response) {
-        if response.is_pointer_button_down_on() {
+        // Только левая кнопка: правая открывает меню погоды (см. `menu_spot`).
+        if response.is_pointer_button_down_on() && response.ctx.input(|i| i.pointer.primary_down()) {
             self.down_now = true;
             if self.press_pos.is_none() {
                 self.press_pos = response.interact_pointer_pos();

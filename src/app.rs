@@ -63,7 +63,7 @@ const SNOW_ACTIONS: [(&str, &str); 7] = [
     ("щелчок по панели аккаунта", "стряхнуть с неё снег"),
     ("щелчок по лампочке", "погасить или зажечь"),
     ("снеговик", "первый щелчок сбивает ведро, второй рассыпает"),
-    ("погода и цвет снега", "в шапке окна"),
+    ("правый щелчок по сугробу", "погода и цвет снега"),
 ];
 
 /// Короткая строка подсказок со снегом внизу экрана.
@@ -368,6 +368,8 @@ pub struct App {
     /// Только для отладки (LOLAM_DEBUG_PAGE=lobby-demo): лобби из тестовых аккаунтов,
     /// клиент League его не перезаписывает.
     debug_lobby: bool,
+    /// Меню погоды и снега (правый щелчок по сугробу): где открыто.
+    snow_menu_at: Option<egui::Pos2>,
 }
 
 impl App {
@@ -481,6 +483,9 @@ impl App {
             collection: None,
             inventories: None,
             debug_lobby: false,
+            // LOLAM_DEBUG_PAGE=snow-menu — меню погоды открыто у правого нижнего угла (для скриншотов).
+            snow_menu_at: (cfg!(debug_assertions) && std::env::var("LOLAM_DEBUG_PAGE").as_deref() == Ok("snow-menu"))
+                .then(|| egui::pos2(1060.0, 640.0)),
         }
     }
 
@@ -1541,7 +1546,6 @@ impl App {
             }
         });
         let mut install = false;
-        let winter = self.snow.visible(unix_now());
         let mut go = None;
         egui::Panel::top("header")
             .frame(egui::Frame::new().inner_margin(Margin {
@@ -1585,17 +1589,6 @@ impl App {
                             && update_button(ui, badge)
                         {
                             install = true;
-                        }
-                        // Меню погоды и снега — в оставшееся место до вкладок. Мало места
-                        // (узкое окно, кнопка обновления) — только значки; совсем нет — прячем,
-                        // чтобы они не наезжали на вкладки.
-                        if winter {
-                            let room = ui.available_width();
-                            if room >= SNOW_MENUS_FULL {
-                                self.snow_menus(ui, false);
-                            } else if room >= SNOW_MENUS_COMPACT {
-                                self.snow_menus(ui, true);
-                            }
                         }
                     });
                 });
@@ -1738,69 +1731,14 @@ impl App {
             });
     }
 
-    /// Меню «погода» и «цвет снега» в шапке.
-    /// `compact` — без слов, только значки (в шапке мало места).
-    fn snow_menus(&mut self, ui: &mut egui::Ui, compact: bool) {
-        let font = theme::mono(12.0);
+    /// Меню по правому щелчку на сугробе или снеговике: погода и цвет снега.
+    /// Настраивается один раз, поэтому живёт не в шапке. true — что-то выбрали.
+    fn snow_menu_contents(&mut self, ui: &mut egui::Ui) -> bool {
         let tier = self.client_tier();
         let client = self.client_solo().map(|(account, solo)| format!("{} · {}", account.riot_id, terminal::rank_text(solo)));
         let white = snow::rgb([0xF5, 0xFA, 0xFF]);
         let tier_color = |t: crate::riot::Tier| snow::rgb(snow::tier_rgb(t));
-
-        // Справа налево: сначала цвет снега, левее — погода.
-        let swatch = match self.snow.color {
-            SnowColor::White => white,
-            SnowColor::Client => tier.map_or(white, tier_color),
-            SnowColor::Tier(t) => tier_color(t),
-        };
-        let color_name = match self.snow.color {
-            SnowColor::White => "белый",
-            SnowColor::Client => "ранг аккаунта в клиенте",
-            SnowColor::Tier(t) => snow::tier_name(t),
-        };
-        let title = (
-            RichText::new(if compact { "" } else { "снег " }).font(font.clone()).color(theme::TEXT_MUTED),
-            RichText::new("■").font(font.clone()).color(swatch),
-            RichText::new(" ▾").font(font.clone()).color(theme::TEXT_HINT),
-        );
-        let current = self.snow.color;
-        let mut chosen = None;
-        ui.menu_button(title, |ui| {
-            ui.label(RichText::new("цвет снега").size(11.5).color(theme::TEXT_HINT));
-            if ui.selectable_label(current == SnowColor::White, (RichText::new("■ ").color(white), "белый")).clicked() {
-                chosen = Some(SnowColor::White);
-            }
-            let note = client.unwrap_or_else(|| "клиент League не запущен".into());
-            let item = (
-                RichText::new("■ ").color(tier.map_or(white, tier_color)),
-                "ранг в клиенте  ",
-                RichText::new(note).size(11.5).color(theme::TEXT_HINT),
-            );
-            if ui.selectable_label(current == SnowColor::Client, item).clicked() {
-                chosen = Some(SnowColor::Client);
-            }
-            ui.separator();
-            ui.label(RichText::new("цвета рангов").size(11.5).color(theme::TEXT_HINT));
-            egui::Grid::new("snow_tiers").num_columns(2).show(ui, |ui| {
-                for (i, (t, _, name, rgb)) in snow::TIERS.iter().enumerate() {
-                    let item = (RichText::new("■ ").color(snow::rgb(*rgb)), *name);
-                    if ui.selectable_label(current == SnowColor::Tier(*t), item).clicked() {
-                        chosen = Some(SnowColor::Tier(*t));
-                    }
-                    if i % 2 == 1 {
-                        ui.end_row();
-                    }
-                }
-            });
-            if chosen.is_some() {
-                ui.close();
-            }
-        })
-        .response
-        .on_hover_text(format!("Цвет снега: {color_name}"));
-        if let Some(color) = chosen {
-            self.snow.color = color;
-        }
+        let hint = |text: &str| RichText::new(text).size(11.5).color(theme::TEXT_HINT);
 
         let (weather, dir, left) = self.snow.weather_now();
         let arrow = match (weather, dir > 0.0) {
@@ -1809,51 +1747,84 @@ impl App {
             _ => "",
         };
         let now = format!("{}{arrow}", weather.label());
-        let (icon, short) = match self.snow.mode {
-            WeatherMode::Auto => ("↻", "авто".to_string()),
-            WeatherMode::Off => ("○", "выкл".to_string()),
-            _ => (weather.icon(), now.clone()),
-        };
-        let title = (
-            RichText::new(format!("{icon} ")).font(font.clone()).color(theme::TEXT),
-            RichText::new(if compact { String::new() } else { short }).font(font.clone()).color(theme::TEXT_MUTED),
-            RichText::new(" ▾").font(font).color(theme::TEXT_HINT),
-        );
         let mode = self.snow.mode;
         let mut pick = None;
-        ui.menu_button(title, |ui| {
-            ui.label(RichText::new("погода").size(11.5).color(theme::TEXT_HINT));
-            let auto_note = match left {
-                Some(secs) => format!("сейчас {now}, ещё {secs} с"),
-                None => "меняется сама".into(),
-            };
-            let item = ("↻ авто  ", RichText::new(auto_note).size(11.5).color(theme::TEXT_HINT));
-            if ui.selectable_label(mode == WeatherMode::Auto, item).clicked() {
-                pick = Some(WeatherMode::Auto);
+        ui.label(hint("погода"));
+        let auto_note = match left {
+            Some(secs) => format!("сейчас {now}, ещё {secs} с"),
+            None => "меняется сама".into(),
+        };
+        if ui.selectable_label(mode == WeatherMode::Auto, ("↻ авто  ", hint(&auto_note))).clicked() {
+            pick = Some(WeatherMode::Auto);
+        }
+        for (m, w, note) in [
+            (WeatherMode::Calm, snow::Weather::Calm, "редкий, без ветра"),
+            (WeatherMode::Snow, snow::Weather::Snow, "обычный"),
+            (WeatherMode::Wind, snow::Weather::Wind, "снег летит вбок"),
+        ] {
+            if ui.selectable_label(mode == m, (format!("{} {}  ", w.icon(), w.label()), hint(note))).clicked() {
+                pick = Some(m);
             }
-            for (m, w, note) in [
-                (WeatherMode::Calm, snow::Weather::Calm, "редкий, без ветра"),
-                (WeatherMode::Snow, snow::Weather::Snow, "обычный"),
-                (WeatherMode::Wind, snow::Weather::Wind, "снег летит вбок"),
-            ] {
-                let item = (format!("{} {}  ", w.icon(), w.label()), RichText::new(note).size(11.5).color(theme::TEXT_HINT));
-                if ui.selectable_label(mode == m, item).clicked() {
-                    pick = Some(m);
+        }
+        if ui.selectable_label(mode == WeatherMode::Off, ("○ выкл  ", hint("снег и гирлянда стоят"))).clicked() {
+            pick = Some(WeatherMode::Off);
+        }
+
+        ui.separator();
+        let current = self.snow.color;
+        let mut chosen = None;
+        ui.label(hint("цвет снега"));
+        if ui.selectable_label(current == SnowColor::White, (RichText::new("■ ").color(white), "белый")).clicked() {
+            chosen = Some(SnowColor::White);
+        }
+        let note = client.unwrap_or_else(|| "клиент League не запущен".into());
+        let item = (RichText::new("■ ").color(tier.map_or(white, tier_color)), "ранг в клиенте  ", hint(&note));
+        if ui.selectable_label(current == SnowColor::Client, item).clicked() {
+            chosen = Some(SnowColor::Client);
+        }
+        egui::Grid::new("snow_tiers").num_columns(2).show(ui, |ui| {
+            for (i, (t, _, name, rgb)) in snow::TIERS.iter().enumerate() {
+                let item = (RichText::new("■ ").color(snow::rgb(*rgb)), *name);
+                if ui.selectable_label(current == SnowColor::Tier(*t), item).clicked() {
+                    chosen = Some(SnowColor::Tier(*t));
+                }
+                if i % 2 == 1 {
+                    ui.end_row();
                 }
             }
-            ui.separator();
-            let item = ("○ выкл  ", RichText::new("снег и гирлянда стоят").size(11.5).color(theme::TEXT_HINT));
-            if ui.selectable_label(mode == WeatherMode::Off, item).clicked() {
-                pick = Some(WeatherMode::Off);
-            }
-            if pick.is_some() {
-                ui.close();
-            }
-        })
-        .response
-        .on_hover_text("Погода. Авто — меняется сама каждые 10–20 секунд");
+        });
+
         if let Some(mode) = pick {
             self.snow.set_mode(mode);
+        }
+        if let Some(color) = chosen {
+            self.snow.color = color;
+        }
+        pick.is_some() || chosen.is_some()
+    }
+
+    /// Правый щелчок по сугробу или снеговику открывает меню погоды и снега у курсора;
+    /// щелчок мимо меню или Esc закрывает его.
+    fn snow_menu(&mut self, ctx: &egui::Context) {
+        let pointer = ctx.input(|i| i.pointer.interact_pos());
+        if ctx.input(|i| i.pointer.secondary_clicked())
+            && let Some(pos) = pointer
+            && self.snow.menu_spot(pos)
+        {
+            self.snow_menu_at = Some(pos);
+            return;
+        }
+        let Some(pos) = self.snow_menu_at else { return };
+        let area = egui::Area::new(egui::Id::unique("snow_menu"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(pos)
+            .constrain(true)
+            .show(ctx, |ui| egui::Frame::popup(ui.style()).show(ui, |ui| self.snow_menu_contents(ui)).inner);
+        let outside = ctx.input(|i| i.pointer.any_click())
+            && pointer.is_some_and(|p| !area.response.rect.contains(p));
+        if area.inner || outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.snow_menu_at = None;
         }
     }
 
@@ -1865,7 +1836,8 @@ impl App {
         ui.checkbox(&mut self.snow.enabled, label("зимнее оформление: снег, сугробы и гирлянда"));
         let text = if snow::in_season(unix_now()) {
             "Снег идёт с декабря по февраль. Стоит, когда приложение свёрнуто, а в неактивном окне — \
-             как выбрано в «Производительности» ниже. Погода и цвет снега — в шапке окна."
+             как выбрано в «Производительности» ниже. Погода и цвет снега — правый щелчок \
+             по сугробу или снеговику."
         } else {
             "Включится само в декабре и продержится до конца февраля."
         };
@@ -3763,11 +3735,6 @@ fn release_note_job(note: &str, font: &egui::FontId) -> egui::text::LayoutJob {
     job
 }
 
-/// Сколько места в шапке нужно меню погоды и снега: со словами и одними значками
-/// (с запасом до вкладок).
-const SNOW_MENUS_FULL: f32 = 260.0;
-const SNOW_MENUS_COMPACT: f32 = 140.0;
-
 /// Кнопка обновления в шапке.
 #[derive(Clone, Copy)]
 enum UpdateBadge {
@@ -3944,6 +3911,9 @@ impl eframe::App for App {
             self.run(action, &ctx);
         }
         self.overlays(&ctx);
+        if winter {
+            self.snow_menu(&ctx);
+        }
         // Снег на панели аккаунта, снеговик, снежок и комья — поверх текста.
         if winter {
             self.snow.end(&ctx, ui.painter());
