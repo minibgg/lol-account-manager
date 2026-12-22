@@ -12,6 +12,7 @@ use crate::images::ImageKey;
 use crate::riot::{
     MatchDetails, MatchSummary, PlayerLine, PlayerStats, RankedQueues, RankedStats, RiotId, TeamDetails,
 };
+use crate::ruin;
 use crate::storage::AccountId;
 use crate::ui::format;
 use crate::ui::image_store::ImageStore;
@@ -511,19 +512,24 @@ fn team_list(
     });
     ui.add_space(4.0);
     ui.spacing_mut().item_spacing.y = 4.0;
-    for player in &team.players {
-        player_row(ui, player, team, details, max_damage, images, ranks, width);
+    let ruin = ruin::find(team, details);
+    for (index, player) in team.players.iter().enumerate() {
+        let reasons = ruin.as_ref().filter(|r| r.player == index).map(|r| r.reasons.as_slice());
+        player_row(ui, player, team, details, reasons, max_damage, images, ranks, width);
     }
 }
 
 /// Строка игрока: иконка, ник, чемпион и ранг, K/D/A, урон с полоской.
 /// При наведении — остальное: золото, CS, обзор, предметы.
+/// `ruin` — почему игра, вероятно, проиграна из-за него: метка «руина?» после ника,
+/// а причины — в подсказке. `None` — обычный игрок.
 #[allow(clippy::too_many_arguments)]
 fn player_row(
     ui: &mut egui::Ui,
     player: &PlayerLine,
     team: &TeamDetails,
     details: &MatchDetails,
+    ruin: Option<&[String]>,
     max_damage: u32,
     images: &ImageStore,
     ranks: Ranks<'_>,
@@ -531,6 +537,7 @@ fn player_row(
 ) {
     const KDA: f32 = 64.0;
     const DAMAGE: f32 = 96.0;
+    const MARK_GAP: f32 = 7.0;
     let stats = &player.stats;
     let (rect, response) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
     let painter = ui.painter_at(rect.expand(2.0));
@@ -556,7 +563,18 @@ fn player_row(
         None => RichText::new("Скрытый игрок").italics().color(theme::TEXT_MUTED),
     };
     let name = if player.is_me { name.strong() } else { name };
-    name_ui.add(egui::Label::new(name.size(12.5)).truncate());
+    // «руина?» — сразу за ником. Длинный ник обрезаем с запасом на метку, чтобы она осталась.
+    let mark = ruin.map(|_| widgets::text_galley(ui, RichText::new("руина?").size(12.5)));
+    let mark_width = mark.as_ref().map_or(0.0, |mark| mark.size().x + MARK_GAP);
+    let name = name_ui
+        .scope(|ui| {
+            ui.set_max_width(name_rect.width() - mark_width);
+            ui.add(egui::Label::new(name.size(12.5)).truncate()).rect
+        })
+        .inner;
+    if let Some(mark) = mark {
+        painter.galley(name.right_top() + vec2(MARK_GAP, 0.0), mark, theme::RED_TEXT);
+    }
     let mut line = vec![(champion_name(stats), theme::TEXT_MUTED)];
     let queues = player.riot_id.as_ref().and_then(|id| ranks.known.get(id));
     match queues.map(|q| pick_rank(q, details.queue_id == QUEUE_FLEX)) {
@@ -608,6 +626,13 @@ fn player_row(
     let team_kills = team.kills();
     response.on_hover_ui(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
+        if let Some(reasons) = ruin {
+            ui.label(RichText::new("Вероятно, тролль — руина").size(12.0).semibold().color(theme::RED_TEXT));
+            for reason in reasons {
+                ui.label(RichText::new(reason).size(12.0).color(theme::TEXT));
+            }
+            ui.separator();
+        }
         let mut kda = format!("KDA {:.2}", stats.kda_ratio());
         if let Some(kp) = player.kill_participation(team_kills) {
             kda.push_str(&format!(" · участие {kp:.0}%"));
@@ -743,6 +768,78 @@ mod tests {
             assert!(rect.top() >= -1.0 && rect.bottom() <= screen.y + 1.0, "{screen:?}: вылезает по высоте: {rect:?}");
             assert!(rect.left() >= -1.0 && rect.right() <= screen.x + 1.0, "{screen:?}: вылезает по ширине: {rect:?}");
         }
+    }
+
+    /// Надписи окна и где они на экране.
+    fn texts(output: &egui::FullOutput) -> Vec<(String, Rect)> {
+        fn collect(shape: &egui::Shape, found: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => found.push((text.galley.text().to_string(), text.visual_bounding_rect())),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, found)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut found));
+        found
+    }
+
+    /// «руина?» стоит сразу за ником и не задевает K/D/A, даже если ник не помещается,
+    /// а причины видны только при наведении на строку. У остальных игроков метки нет.
+    #[test]
+    fn ruin_mark_follows_the_name_and_hover_explains_it() {
+        const TITLE: &str = "Вероятно, тролль — руина";
+        const REASON: &str = "12 смертей — больше всех в игре, у остальных в среднем 3.0";
+        let long_name = "Ш".repeat(40);
+        let mut details = details();
+        // Третий из проигравших соперников: 1/12/2, у остальных по 5/3/7.
+        let ruined = &mut details.teams[1].players[2];
+        ruined.riot_id = Some(RiotId { game_name: long_name.clone(), tag_line: "RU1".into() });
+        (ruined.stats.kills, ruined.stats.deaths, ruined.stats.assists) = (1, 12, 2);
+        let mut dialog = dialog();
+        dialog.details = Some(Ok(details));
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let images = ImageStore::default();
+        let mut time = 0.0;
+        // Кадры идут раз в 0.3 с: подсказка появляется, когда мышь постоит на месте.
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.3;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 720.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                let known = HashMap::new();
+                dialog.show(ui.ctx(), &images, Ranks { known: &known, loading: false });
+            });
+            let shown = texts(&output);
+            output.drop_without_applying_deltas();
+            shown
+        };
+        let mut shown = Vec::new();
+        for _ in 0..4 {
+            shown = frame(Vec::new());
+        }
+        let place = |shown: &[(String, Rect)], text: &str| {
+            let found: Vec<Rect> = shown.iter().filter(|(t, _)| t == text).map(|(_, rect)| *rect).collect();
+            assert_eq!(found.len(), 1, "«{text}» — ровно один раз");
+            found[0]
+        };
+        let (name, mark, kda) = (place(&shown, &long_name), place(&shown, "руина?"), place(&shown, "1/12/2"));
+        assert!(name.right() <= mark.left() && mark.right() <= kda.left(), "ник {name:?}, метка {mark:?}, K/D/A {kda:?}");
+        assert!(mark.y_range().contains(name.center().y), "метка на строке ника: {name:?}, {mark:?}");
+        assert!(!shown.iter().any(|(text, _)| text == TITLE), "без наведения причин не видно");
+
+        frame(vec![egui::Event::PointerMoved(mark.center())]);
+        for _ in 0..4 {
+            shown = frame(Vec::new());
+        }
+        place(&shown, TITLE);
+        place(&shown, REASON);
     }
 
     /// Цифры шапки и метки считаются по своей команде; пока подробностей нет — только

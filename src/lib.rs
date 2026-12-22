@@ -26,6 +26,7 @@ pub mod notify;
 pub mod overview;
 pub mod profile;
 pub mod riot;
+pub mod ruin;
 pub mod single_instance;
 pub mod storage;
 pub mod transfer;
