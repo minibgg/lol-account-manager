@@ -406,7 +406,7 @@ fn stat_tiles(ui: &mut egui::Ui, me: &PlayerStats, game: &MyGame, duration_secs:
     let tiles: [(&str, String, Color32, String); 6] = [
         ("K / D / A", format!("{} / {} / {}", me.kills, me.deaths, me.assists), theme::TEXT, kda_sub),
         ("Участие в убийствах", kill_value, theme::GREEN_TEXT, kill_sub),
-        ("Доля урона", damage_value, theme::ACCENT_TEXT, format!("{} урона по чемпионам", number(me.damage))),
+        ("Доля урона", damage_value, theme::ACCENT_TEXT, format!("{} урона чемпионам", number(me.damage))),
         ("CS", me.cs.to_string(), theme::TEXT, format!("{:.1} в минуту", me.cs as f32 / minutes)),
         ("Золото", number(me.gold), theme::AMBER_TEXT, gold_sub),
         ("Обзор", me.vision.to_string(), theme::TEXT, format!("{:.1} в минуту", me.vision as f32 / minutes)),
@@ -416,14 +416,16 @@ fn stat_tiles(ui: &mut egui::Ui, me: &PlayerStats, game: &MyGame, duration_secs:
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             for (title, value, color, sub) in row {
+                // Поля по бокам — 10: при 12 длинные подписи («KDA 22.00 — лучший в игре»)
+                // обрезались.
                 egui::Frame::new()
                     .fill(white(6))
                     .stroke(Stroke::new(1.0, theme::BORDER))
                     .corner_radius(6)
-                    .inner_margin(Margin::symmetric(12, 9))
+                    .inner_margin(Margin::symmetric(10, 9))
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.set_width(tile_width - 24.0);
+                            ui.set_width(tile_width - 20.0);
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(theme::caps(title));
                             ui.add(egui::Label::new(RichText::new(value).size(19.0).strong().color(*color)).truncate());
@@ -476,7 +478,7 @@ fn teams(ui: &mut egui::Ui, details: &MatchDetails, images: &ImageStore, ranks: 
     });
 }
 
-/// «ВАША КОМАНДА · ПОБЕДА  36 уб. · 9 башен…» и пять строк игроков.
+/// «ваша команда · победа», под ней счёт («36 уб. · башни 9…») и пять строк игроков.
 fn team_list(
     ui: &mut egui::Ui,
     team: &TeamDetails,
@@ -494,22 +496,20 @@ fn team_list(
     } else {
         ("поражение", theme::RED_TEXT)
     };
-    ui.horizontal(|ui| {
-        ui.label(theme::caps(&format!("{who} · {result}")).color(color));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} уб. · башни {} · драконы {} · бароны {}",
-                    team.kills(),
-                    team.towers,
-                    team.dragons,
-                    team.barons
-                ))
-                .size(11.0)
-                .color(theme::TEXT_MUTED),
-            );
-        });
-    });
+    // Счёт — второй строкой: в одну с «поражение» он не помещался, и надписи слипались.
+    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.label(theme::caps(&format!("{who} · {result}")).color(color));
+    ui.label(
+        RichText::new(format!(
+            "{} уб. · башни {} · драконы {} · бароны {}",
+            team.kills(),
+            team.towers,
+            team.dragons,
+            team.barons
+        ))
+        .size(11.0)
+        .color(theme::TEXT_MUTED),
+    );
     ui.add_space(4.0);
     ui.spacing_mut().item_spacing.y = 4.0;
     let ruin = ruin::find(team, details);
@@ -770,18 +770,83 @@ mod tests {
         }
     }
 
-    /// Надписи окна и где они на экране.
-    fn texts(output: &egui::FullOutput) -> Vec<(String, Rect)> {
-        fn collect(shape: &egui::Shape, found: &mut Vec<(String, Rect)>) {
+    /// Надпись окна: где она на экране и не обрезана ли многоточием.
+    struct Shown {
+        text: String,
+        rect: Rect,
+        cut: bool,
+    }
+
+    /// Показывает окно 1100×720 полторы секунды и возвращает надписи последнего кадра.
+    /// `events` — что случилось в начале; `time` идёт дальше от вызова к вызову.
+    fn watch(ctx: &egui::Context, dialog: &MatchDialog, time: &mut f64, mut events: Vec<egui::Event>) -> Vec<Shown> {
+        fn collect(shape: &egui::Shape, shown: &mut Vec<Shown>) {
             match shape {
-                egui::Shape::Text(text) => found.push((text.galley.text().to_string(), text.visual_bounding_rect())),
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, found)),
+                egui::Shape::Text(text) => shown.push(Shown {
+                    text: text.galley.text().to_string(),
+                    rect: text.visual_bounding_rect(),
+                    cut: text.galley.elided,
+                }),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, shown)),
                 _ => {}
             }
         }
-        let mut found = Vec::new();
-        output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut found));
-        found
+        let (images, known) = (ImageStore::default(), HashMap::new());
+        let mut shown = Vec::new();
+        for _ in 0..5 {
+            *time += 0.3;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 720.0))),
+                time: Some(*time),
+                events: std::mem::take(&mut events),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                dialog.show(ui.ctx(), &images, Ranks { known: &known, loading: false });
+            });
+            shown.clear();
+            output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut shown));
+            output.drop_without_applying_deltas();
+        }
+        shown
+    }
+
+    /// Надписи не обрезаны и не налезают друг на друга — даже при поражении (слово длиннее
+    /// «победы») и самых длинных числах.
+    #[test]
+    fn texts_are_whole_and_do_not_touch() {
+        let mut details = details();
+        for team in &mut details.teams {
+            team.win = !team.win; // своя команда проиграла
+            (team.towers, team.dragons, team.barons) = (11, 5, 3);
+            for player in &mut team.players {
+                (player.stats.kills, player.stats.deaths, player.stats.assists) = (21, 10, 25);
+            }
+        }
+        let me = &mut details.teams[0].players[0].stats;
+        (me.kills, me.deaths, me.assists, me.damage) = (25, 1, 30, 104_200);
+        let mut dialog = dialog();
+        dialog.summary.win = false;
+        dialog.details = Some(Ok(details));
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let shown = watch(&ctx, &dialog, &mut 0.0, Vec::new());
+        for text in [
+            "ваша команда · поражение",
+            "109 уб. · башни 11 · драконы 5 · бароны 3",
+            "KDA 55.00 — лучший в игре",
+            "55 из 109 убийств команды",
+            "104 200 урона чемпионам",
+        ] {
+            assert!(shown.iter().any(|s| s.text == text), "нет надписи «{text}»");
+        }
+        for (i, a) in shown.iter().enumerate() {
+            assert!(!a.cut, "«{}» не помещается", a.text);
+            for b in &shown[i + 1..] {
+                assert!(!a.rect.intersects(b.rect), "«{}» налезает на «{}»", a.text, b.text);
+            }
+        }
     }
 
     /// «руина?» стоит сразу за ником и не задевает K/D/A, даже если ник не помещается,
@@ -801,43 +866,20 @@ mod tests {
 
         let ctx = egui::Context::default();
         theme::apply(&ctx);
-        let images = ImageStore::default();
         let mut time = 0.0;
-        // Кадры идут раз в 0.3 с: подсказка появляется, когда мышь постоит на месте.
-        let mut frame = |events: Vec<egui::Event>| {
-            time += 0.3;
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 720.0))),
-                time: Some(time),
-                events,
-                ..Default::default()
-            };
-            let output = ctx.run_ui(input, |ui| {
-                let known = HashMap::new();
-                dialog.show(ui.ctx(), &images, Ranks { known: &known, loading: false });
-            });
-            let shown = texts(&output);
-            output.drop_without_applying_deltas();
-            shown
-        };
-        let mut shown = Vec::new();
-        for _ in 0..4 {
-            shown = frame(Vec::new());
-        }
-        let place = |shown: &[(String, Rect)], text: &str| {
-            let found: Vec<Rect> = shown.iter().filter(|(t, _)| t == text).map(|(_, rect)| *rect).collect();
+        let place = |shown: &[Shown], text: &str| {
+            let found: Vec<Rect> = shown.iter().filter(|s| s.text == text).map(|s| s.rect).collect();
             assert_eq!(found.len(), 1, "«{text}» — ровно один раз");
             found[0]
         };
+        let shown = watch(&ctx, &dialog, &mut time, Vec::new());
         let (name, mark, kda) = (place(&shown, &long_name), place(&shown, "руина?"), place(&shown, "1/12/2"));
         assert!(name.right() <= mark.left() && mark.right() <= kda.left(), "ник {name:?}, метка {mark:?}, K/D/A {kda:?}");
         assert!(mark.y_range().contains(name.center().y), "метка на строке ника: {name:?}, {mark:?}");
-        assert!(!shown.iter().any(|(text, _)| text == TITLE), "без наведения причин не видно");
+        assert!(!shown.iter().any(|s| s.text == TITLE), "без наведения причин не видно");
 
-        frame(vec![egui::Event::PointerMoved(mark.center())]);
-        for _ in 0..4 {
-            shown = frame(Vec::new());
-        }
+        // Мышь встала на метку — через полсекунды появится подсказка.
+        let shown = watch(&ctx, &dialog, &mut time, vec![egui::Event::PointerMoved(mark.center())]);
         place(&shown, TITLE);
         place(&shown, REASON);
     }
