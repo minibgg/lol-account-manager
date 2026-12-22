@@ -97,6 +97,7 @@ fn add_copy_autoclear_delete() {
         image_cache_dir: dir.join("images"),
         update_dir: dir.join("updates"),
         auto_update_check: false,
+        find_league: false,
     };
     let mut backend = Backend::start_with(egui::Context::default(), config);
 
@@ -105,8 +106,8 @@ fn add_copy_autoclear_delete() {
     // Новая база без аккаунтов — новая установка, а не обновление: «что нового» не показываем.
     assert!(matches!(ready, Event::Ready { has_api_key: false, whats_new: false, .. }));
 
-    // 2. Добавление. Регион EUW: клиент League (если запущен) на другом сервере,
-    //    ключа нет — аккаунт сохраняется без данных, с понятной причиной.
+    // 2. Добавление. Клиент League не ищем, ключа нет — аккаунт сохраняется без данных,
+    //    с понятной причиной.
     backend.send(Command::AddAccount {
         input: AccountInput {
             riot_id: RiotId::parse("E2eTest#E2E").unwrap(),
@@ -131,10 +132,7 @@ fn add_copy_autoclear_delete() {
     assert!(account.has_login && account.has_password);
     assert!(account.cache.is_none());
     assert!(
-        matches!(
-            fetch_error,
-            Some(AppError::NoDataSource | AppError::WrongClientRegion { .. })
-        ),
+        matches!(fetch_error, Some(AppError::NoDataSource)),
         "причина без данных: {fetch_error:?}"
     );
     let id = account.id;

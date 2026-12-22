@@ -337,6 +337,7 @@ fn self_test() -> CliResult {
         &input,
         SecretChange::Keep,
         SecretChange::Set(new_password.clone()),
+        false,
     )?;
     let creds = storage.credentials(account.id)?;
     check(
@@ -346,7 +347,7 @@ fn self_test() -> CliResult {
     )?;
 
     let updated =
-        storage.update_account(account.id, &input, SecretChange::Clear, SecretChange::Keep)?;
+        storage.update_account(account.id, &input, SecretChange::Clear, SecretChange::Keep, false)?;
     check(
         !updated.has_login && updated.has_password,
         "удаление только логина",

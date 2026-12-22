@@ -367,7 +367,9 @@ impl Db {
         self.get_account(id)
     }
 
-    pub fn update_account(&mut self, id: AccountId, input: &AccountInput) -> AppResult<Account> {
+    /// `same_player` — проверено, что новый Riot ID или регион у того же игрока (сменил ник):
+    /// тогда PUUID, история и архив остаются. Иначе при смене Riot ID они стираются.
+    pub fn update_account(&mut self, id: AccountId, input: &AccountInput, same_player: bool) -> AppResult<Account> {
         let old = self.get_account(id)?;
         self.ensure_unique(&input.riot_id, input.region, Some(id))?;
 
@@ -390,7 +392,7 @@ impl Db {
                 id,
             ],
         )?;
-        if identity_changed {
+        if identity_changed && !same_player {
             tx.execute("UPDATE accounts SET puuid = NULL, lcu_puuid = NULL WHERE id = ?1", [id])?;
             tx.execute("DELETE FROM account_cache WHERE account_id = ?1", [id])?;
             tx.execute("DELETE FROM rank_history WHERE account_id = ?1", [id])?;
@@ -910,7 +912,7 @@ fn point_from_row(row: &Row<'_>) -> AppResult<Option<RankPoint>> {
 }
 
 /// Riot ID сравниваем без учёта регистра (to_lowercase понимает и кириллицу).
-fn same_riot_id(a: &RiotId, b: &RiotId) -> bool {
+pub(crate) fn same_riot_id(a: &RiotId, b: &RiotId) -> bool {
     a.game_name.to_lowercase() == b.game_name.to_lowercase()
         && a.tag_line.to_lowercase() == b.tag_line.to_lowercase()
 }
@@ -1109,9 +1111,18 @@ mod tests {
         insert_point(&db.conn, a.id, Queue::Solo, &old, now - 200 * DAY).unwrap();
         assert_eq!(points(&db), [(now - 200 * DAY, 10), (now - 100, 45), (now - 50, 64)]);
 
+        // Тот же игрок сменил ник: история остаётся.
+        let renamed = db.update_account(a.id, &input("Renamed#EUW", Region::Euw), true).unwrap();
+        assert_eq!(renamed.riot_id.to_string(), "Renamed#EUW");
+        assert_eq!(renamed.puuid.as_deref(), Some("p"));
+        assert_eq!(renamed.history.len(), 3);
+        assert!(renamed.archived_games > 0 && renamed.cache.is_some());
+
         // Другой Riot ID — другой аккаунт: история стирается.
-        db.update_account(a.id, &input("Other#EUW", Region::Euw)).unwrap();
-        assert!(db.get_account(a.id).unwrap().history.is_empty());
+        db.update_account(a.id, &input("Other#EUW", Region::Euw), false).unwrap();
+        let other = db.get_account(a.id).unwrap();
+        assert!(other.history.is_empty() && other.puuid.is_none());
+        assert_eq!(other.archived_games, 0);
     }
 
     /// Подробности игры для архива (одна команда, один игрок — для проверки хватит).
@@ -1208,7 +1219,7 @@ mod tests {
         let mut db = Db::open_in_memory().unwrap();
         let own = db.insert_account(&input("Own#EUW", Region::Euw)).unwrap();
         assert!(!own.friend);
-        let moved = db.update_account(own.id, &AccountInput { friend: true, ..input("Own#EUW", Region::Euw) }).unwrap();
+        let moved = db.update_account(own.id, &AccountInput { friend: true, ..input("Own#EUW", Region::Euw) }, false).unwrap();
         assert!(moved.friend);
         assert!(db.list_accounts().unwrap()[0].friend);
     }
@@ -1391,7 +1402,7 @@ mod tests {
         assert!(db.archived_details(a.id, "EUW1_9").unwrap().is_some());
 
         // Другой Riot ID — другой аккаунт: архив стирается.
-        db.update_account(a.id, &input("Other#EUW", Region::Euw)).unwrap();
+        db.update_account(a.id, &input("Other#EUW", Region::Euw), false).unwrap();
         assert!(db.archived_matches(a.id, None).unwrap().is_empty());
     }
 
@@ -1489,7 +1500,7 @@ mod tests {
         assert_eq!(db.save_snapshot(b.id, &lcu, 3).unwrap_err(), AppError::DuplicateAccount);
 
         // Смена региона сбрасывает оба PUUID.
-        let a = db.update_account(a.id, &input("Name#RU1", Region::Euw)).unwrap();
+        let a = db.update_account(a.id, &input("Name#RU1", Region::Euw), false).unwrap();
         assert!(a.puuid.is_none() && a.lcu_puuid.is_none());
     }
 
@@ -1500,11 +1511,11 @@ mod tests {
         db.save_snapshot(a.id, &snapshot("p", "Name#EUW"), 1).unwrap();
 
         // Только регистр — тот же аккаунт, кэш остаётся.
-        let a = db.update_account(a.id, &input("NAME#euw", Region::Euw)).unwrap();
+        let a = db.update_account(a.id, &input("NAME#euw", Region::Euw), false).unwrap();
         assert!(a.cache.is_some() && a.puuid.is_some());
 
         // Другой регион — кэш и PUUID сбрасываются.
-        let a = db.update_account(a.id, &input("NAME#euw", Region::Eune)).unwrap();
+        let a = db.update_account(a.id, &input("NAME#euw", Region::Eune), false).unwrap();
         assert!(a.cache.is_none() && a.puuid.is_none());
     }
 

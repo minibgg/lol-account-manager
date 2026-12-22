@@ -4,9 +4,8 @@
 //! `RiotClientServices.exe --launch-product=league_of_legends --launch-patchline=live`.
 //! Если Riot Client уже запущен, он просто выходит на передний план.
 //!
-//! **Только запуск.** Этот модуль ничего в клиент не вводит: при обычном «Войти» (Enter)
-//! логин и пароль пользователь вставляет сам (Ctrl+V). Ввод за пользователя делает
-//! отдельное действие — Shift+Enter, см. autologin.rs.
+//! **Только запуск.** Этот модуль ничего в клиент не вводит: логин и пароль
+//! пользователь вставляет сам (Ctrl+V).
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -44,23 +43,6 @@ pub fn launch_riot_client() -> AppResult<bool> {
         .map_err(|e| AppError::RiotClientLaunch(e.to_string()))?;
     info!(exe = %exe.display(), "Riot Client запущен");
     Ok(true)
-}
-
-/// Открыть ссылку в браузере по умолчанию (страница капчи при входе). Блокирующая.
-pub fn open_url(url: &str) -> AppResult<()> {
-    if !cfg!(windows) {
-        return Ok(());
-    }
-    // cmd /C start "" <url> — так Windows открывает ссылку в браузере по умолчанию.
-    // Первый кавычный аргумент start воспринимает как заголовок окна, поэтому он пустой.
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| AppError::Io(format!("не удалось открыть браузер: {e}")))?;
-    Ok(())
 }
 
 fn find_exe() -> Option<PathBuf> {

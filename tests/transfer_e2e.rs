@@ -43,6 +43,7 @@ fn start(dir: &std::path::Path, db: &str, secrets: &Secrets) -> Backend {
         image_cache_dir: dir.join("images"),
         update_dir: dir.join("updates"),
         auto_update_check: false,
+        find_league: false,
     };
     Backend::start_with(egui::Context::default(), config)
 }

@@ -26,7 +26,6 @@ use crate::riot::{
     AccountSnapshot, DataSource, Inventory, MatchSummary, OwnedChampion, OwnedSkin, RankedQueues, Region, Restriction,
     RestrictionKind, RiotId,
 };
-use crate::riot_login::{self, AuthStep};
 
 /// Сколько последних игр смотреть в истории клиента, чтобы найти игры Clash
 /// (см. [`LcuClient::clash_matches`]).
@@ -88,82 +87,6 @@ impl LcuClient {
 
     fn current_dirs(&self) -> Arc<[PathBuf]> {
         Arc::clone(&self.dirs.read().unwrap_or_else(PoisonError::into_inner))
-    }
-
-    /// Порт и пароль локального API Riot Client — из его собственного lockfile
-    /// (`%LOCALAPPDATA%\Riot Games\Riot Client\Config\lockfile`). `None` — он не запущен.
-    async fn riot_lockfile(&self) -> AppResult<Option<Lockfile>> {
-        let Some(dir) = dirs::data_local_dir() else {
-            return Ok(None);
-        };
-        Lockfile::find(&[dir.join("Riot Games").join("Riot Client").join("Config")]).await
-    }
-
-    /// Выполнен ли вход в Riot Client. `None` — он не запущен или ещё не отвечает.
-    pub async fn riot_session(&self) -> Option<RiotSession> {
-        let lock = self.riot_lockfile().await.ok()??;
-        let url = format!("https://127.0.0.1:{}/rso-auth/v1/session", lock.port);
-        let response = self.get(&url, lock.password()).await.ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let session: RiotSessionDto = response.json().await.ok()?;
-        Some(RiotSession::from_type(&session.r#type))
-    }
-
-    /// Выйти из аккаунта в Riot Client (то же, что «Выйти» в его окне).
-    pub async fn riot_sign_out(&self) -> AppResult<()> {
-        let lock = self.riot_lockfile().await?.ok_or(AppError::LcuNotRunning)?;
-        let url = format!("https://127.0.0.1:{}/rso-auth/v1/session", lock.port);
-        self.http
-            .delete(&url)
-            .basic_auth("riot", Some(lock.password()))
-            .send()
-            .await
-            .map_err(lcu_error)?;
-        Ok(())
-    }
-
-    /// POST к локальному API Riot Client с телом JSON; возвращает тело ответа.
-    async fn riot_post(&self, path: &str, body: &serde_json::Value) -> AppResult<Vec<u8>> {
-        let lock = self.riot_lockfile().await?.ok_or(AppError::LcuNotRunning)?;
-        let url = format!("https://127.0.0.1:{}{path}", lock.port);
-        let response = self
-            .http
-            .post(&url)
-            .basic_auth("riot", Some(lock.password()))
-            .json(body)
-            .send()
-            .await
-            .map_err(lcu_error)?;
-        Ok(response.bytes().await.map_err(lcu_error)?.to_vec())
-    }
-
-    /// Начать вход: ответ скажет, нужна ли капча (см. [`crate::riot_login`]).
-    pub async fn riot_auth_start(&self, product_id: &str, intended: &str, language: &str) -> AppResult<AuthStep> {
-        let body = json!({"productId": product_id, "intendedProductId": intended, "language": language});
-        let bytes = self.riot_post("/rso-authenticator/v1/authentication/riot-identity/start", &body).await?;
-        Ok(riot_login::parse(&bytes))
-    }
-
-    /// Отправить логин, пароль и токен капчи. `captcha` пустой — если капча не нужна.
-    pub async fn riot_auth_complete(&self, username: &str, password: &str, captcha: &str, language: &str) -> AppResult<AuthStep> {
-        let body = json!({
-            "username": username,
-            "password": password,
-            "captcha": captcha,
-            "remember": true,
-            "language": language,
-        });
-        let bytes = self.riot_post("/rso-authenticator/v1/authentication/riot-identity/complete", &body).await?;
-        Ok(riot_login::parse(&bytes))
-    }
-
-    /// Отправить код подтверждения (двухфакторная защита).
-    pub async fn riot_auth_multifactor(&self, otp: &str) -> AppResult<AuthStep> {
-        let body = json!({"multifactor": {"otp": otp, "rememberDevice": true}});
-        let bytes = self.riot_post("/rso-authenticator/v1/authentication/multifactor", &body).await?;
-        Ok(riot_login::parse(&bytes))
     }
 
     /// Состояние клиента для индикатора в окне. Ошибки сводятся к трём состояниям.
@@ -679,38 +602,6 @@ impl ReadyCheck {
     }
 }
 
-/// Ответ `/rso-auth/v1/session` Riot Client.
-#[derive(serde::Deserialize)]
-struct RiotSessionDto {
-    #[serde(default)]
-    r#type: String,
-}
-
-/// Что с входом в Riot Client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RiotSession {
-    /// Вход выполнен.
-    Authenticated,
-    /// Клиент ждёт код подтверждения (из почты или приложения).
-    Multifactor,
-    /// Вход не выполнен — показано окно входа.
-    NeedsLogin,
-}
-
-impl RiotSession {
-    /// Из поля `type`: «authenticated», «needs_multifactor_verification», иначе — входа нет
-    /// («needs_authentication», «needs_credentials», «error»…).
-    pub fn from_type(kind: &str) -> Self {
-        if kind == "authenticated" {
-            Self::Authenticated
-        } else if kind.contains("multifactor") {
-            Self::Multifactor
-        } else {
-            Self::NeedsLogin
-        }
-    }
-}
-
 /// Ошибки соединения с LCU переводим в понятные состояния клиента.
 fn lcu_error(e: reqwest::Error) -> AppError {
     if e.is_connect() {
@@ -719,21 +610,6 @@ fn lcu_error(e: reqwest::Error) -> AppError {
         AppError::LcuNotReady
     } else {
         AppError::from(e)
-    }
-}
-
-#[cfg(test)]
-mod riot_session_tests {
-    use super::RiotSession;
-
-    #[test]
-    fn session_type_maps_to_three_states() {
-        assert_eq!(RiotSession::from_type("authenticated"), RiotSession::Authenticated);
-        assert_eq!(RiotSession::from_type("needs_multifactor_verification"), RiotSession::Multifactor);
-        assert_eq!(RiotSession::from_type("needs_authentication"), RiotSession::NeedsLogin);
-        // Незнакомое и пустое — «входа нет»: печатать пароль мы всё равно будем только
-        // в окно Riot Client.
-        assert_eq!(RiotSession::from_type(""), RiotSession::NeedsLogin);
     }
 }
 

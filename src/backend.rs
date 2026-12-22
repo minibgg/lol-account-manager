@@ -18,14 +18,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
-use crate::captcha;
 use crate::clash::{self, ClashHistory, ClashPhase, ClashPlayer, ClashState, ClashTeam, HistoryRequest};
-use crate::clipboard::{self, SecretClipboard};
+use crate::clipboard::{self, Clearing, SecretClipboard};
 use crate::error::{AppError, AppResult};
 use crate::hello;
 use crate::history::Queue;
@@ -33,8 +33,7 @@ use crate::images::{self, ImageCache};
 use crate::launcher;
 use crate::lcu::models::ChatParticipant;
 use crate::lcu::riot_client::{self, RiotClientAuth};
-use crate::lcu::{LcuClient, LcuStatus, RiotSession, lockfile};
-use crate::riot_login::AuthStep;
+use crate::lcu::{LcuClient, LcuStatus, lockfile};
 use crate::lobby::{
     self, Encounters, EnemyPlayer, LiveGame, LobbyPhase, LobbyPlayer, LobbyState, Meeting, PlayerProfile, RecentForm,
 };
@@ -44,7 +43,9 @@ use crate::riot::{
     RiotId,
 };
 use crate::riot::client::HISTORY_PAGE;
-use crate::storage::{Account, AccountId, AccountInput, Credentials, SecretChange, Storage, unix_now};
+use crate::storage::{
+    Account, AccountId, AccountInput, Credentials, SecretChange, Storage, same_riot_id, unix_now,
+};
 use crate::transfer;
 use crate::update::{self, UpdateInfo, Updater, Version};
 use crate::vault;
@@ -96,12 +97,6 @@ pub const WHATS_NEW_SETTING: &str = "whats_new_seen";
 /// Ключ настройки «принимать найденную игру автоматически» («1» — да).
 pub const AUTO_ACCEPT_SETTING: &str = "auto_accept";
 
-/// Автовход: сколько ждём, пока Riot Client запустится и начнёт отвечать.
-const AUTOLOGIN_CLIENT_WAIT: Duration = Duration::from_secs(45);
-/// Сколько ждём, пока пользователь введёт код подтверждения.
-const AUTOLOGIN_CODE_WAIT: Duration = Duration::from_secs(180);
-const AUTOLOGIN_POLL: Duration = Duration::from_millis(500);
-
 /// Ключ настройки «спрашивать Windows Hello перед копированием пароля» («1» — да).
 pub const HELLO_LOCK_SETTING: &str = "hello_lock";
 /// После успешной проверки Windows Hello столько времени не спрашиваем снова:
@@ -114,6 +109,15 @@ const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(8);
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Как часто сообщать окну о ходе скачивания.
 const UPDATE_PROGRESS_STEP: Duration = Duration::from_millis(100);
+
+/// Буфер обмена занят другой программой: сколько раз и как часто пробуем его очистить.
+const CLIPBOARD_CLEAR_ATTEMPTS: u32 = 30;
+const CLIPBOARD_RETRY: Duration = Duration::from_secs(1);
+
+/// Сколько ошибок клиента подряд терпим, прежде чем считать, что лобби закончилось.
+const LOBBY_MAX_FAILURES: u32 = 5;
+/// Сколько ждём Riot API ради рангов одного игрока Clash.
+const CLASH_RANKS_WAIT: Duration = Duration::from_secs(5);
 
 /// Сколько окно ждёт фоновый поток при выходе.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
@@ -133,6 +137,9 @@ pub struct BackendConfig {
     /// Самим проверять обновления (при запуске и раз в 30 минут). В тестах выключено:
     /// им незачем ходить в сеть.
     pub auto_update_check: bool,
+    /// Искать клиент League. В тестах выключено: иначе открытый на этом компьютере
+    /// клиент отвечал бы им, и результат зависел бы от того, запущен ли он.
+    pub find_league: bool,
 }
 
 impl Default for BackendConfig {
@@ -143,6 +150,7 @@ impl Default for BackendConfig {
             image_cache_dir: images::default_cache_dir(),
             update_dir: update::default_dir(),
             auto_update_check: true,
+            find_league: true,
         }
     }
 }
@@ -271,8 +279,17 @@ fn run_thread(commands: UnboundedReceiver<Command>, events: EventSink, config: B
     // и хранилищем паролей, которые уже выполняются, даём до 2 секунд.
     runtime.shutdown_timeout(Duration::from_secs(2));
     // Таймеры очистки буфера прерваны вместе с задачами — чистим сами.
-    if clipboard.clear_if_ours(None) {
-        info!("буфер обмена очищен при выходе");
+    // Буфер бывает на миг занят другой программой — тогда пробуем ещё несколько раз.
+    for _ in 0..5 {
+        match clipboard.clear_if_ours(None) {
+            Clearing::Cleared => info!("буфер обмена очищен при выходе"),
+            Clearing::NotOurs => {}
+            Clearing::Busy => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        }
+        break;
     }
     info!("фоновый поток остановлен");
 }
@@ -339,13 +356,9 @@ struct Worker {
     /// Позиции в недавних играх аккаунта из клиента (номер игры → «middle»): клиент
     /// знает их во время игры, а в истории игр потом часто отдаёт пустыми.
     positions: Arc<Mutex<HashMap<i64, String>>>,
-    /// Автовход уже идёт.
-    autologin_running: Arc<AtomicBool>,
-    /// Куда отправить код подтверждения, когда пользователь введёт его в окне.
-    login_code: Arc<Mutex<Option<oneshot::Sender<String>>>>,
     /// Включена ли проверка Windows Hello перед копированием пароля.
     hello_lock: Arc<AtomicBool>,
-    /// Принимать ли найденную игру автоматически (см. `poll_lobby`).
+    /// Принимать ли найденную игру автоматически (см. `watch_ready_check`).
     auto_accept: Arc<AtomicBool>,
     /// До какого момента действует последняя успешная проверка Windows Hello.
     hello_ok_until: Arc<Mutex<Option<Instant>>>,
@@ -369,6 +382,7 @@ impl Worker {
             image_cache_dir,
             update_dir,
             auto_update_check,
+            find_league,
         } = config;
         // Открыть базу и найти папку клиента League (папка из настроек + стандартные
         // места) — всё это блокирующие операции с диском, поэтому в `blocking`.
@@ -379,7 +393,12 @@ impl Worker {
             let update_check = update_check_enabled(storage.setting(UPDATE_CHECK_SETTING)?);
             let hello_lock = storage.setting(HELLO_LOCK_SETTING)?.as_deref() == Some("1");
             let auto_accept = storage.setting(AUTO_ACCEPT_SETTING)?.as_deref() == Some("1");
-            Ok((storage, league_dirs(custom), update_check, hello_lock, auto_accept, whats_new))
+            let league = if find_league {
+                league_dirs(custom)
+            } else {
+                (LeagueDirInfo { custom, found: None }, Vec::new())
+            };
+            Ok((storage, league, update_check, hello_lock, auto_accept, whats_new))
         })
         .await?;
         debug!(?dirs, "где искать клиент League");
@@ -408,8 +427,6 @@ impl Worker {
             hello_lock: Arc::new(AtomicBool::new(hello_lock)),
             auto_accept: Arc::new(AtomicBool::new(auto_accept)),
             hello_ok_until: Arc::default(),
-            autologin_running: Arc::default(),
-            login_code: Arc::default(),
             updater: Updater::new(update_dir)?,
             update_running: Arc::default(),
         };
@@ -442,6 +459,7 @@ impl Worker {
         // Отдельные задачи следят за клиентом League и за лобби всё время работы программы.
         tokio::spawn(worker.clone().watch_lcu());
         tokio::spawn(worker.clone().watch_lobby());
+        tokio::spawn(worker.clone().watch_ready_check());
         tokio::spawn(worker.clone().watch_live_games());
         tokio::spawn(worker.clone().watch_clash());
         if auto_update_check {
@@ -648,6 +666,24 @@ impl Worker {
         }
     }
 
+    /// Автопринятие игры. Отдельно от `watch_lobby`: на «Принять» дают секунд десять, и
+    /// загрузка профилей лобби не должна это задерживать.
+    async fn watch_ready_check(self) {
+        let mut ticker = tokio::time::interval(LOBBY_POLL_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if !self.auto_accept.load(Ordering::SeqCst) {
+                continue;
+            }
+            match self.lcu.accept_ready_check().await {
+                Ok(true) => info!("игра найдена — принял автоматически"),
+                Ok(false) | Err(AppError::LcuNotRunning) => {}
+                Err(error) => debug!(%error, "не удалось проверить или принять игру"),
+            }
+        }
+    }
+
     /// Раз в несколько минут спрашивает Riot API, не идёт ли игра у аккаунтов списка
     /// (кроме того, что в клиенте: про него всё знает сам клиент). Нужен API-ключ.
     async fn watch_live_games(self) {
@@ -720,20 +756,26 @@ impl Worker {
 
     async fn poll_lobby(&self, cache: &mut LobbyCache) -> LobbyState {
         let raw_phase = match self.lcu.gameflow_phase().await {
-            Ok(phase) => Some(phase),
+            Ok(phase) => {
+                cache.failures = 0;
+                Some(phase)
+            }
             Err(AppError::LcuNotRunning) => {
                 *cache = LobbyCache::default(); // клиент закрыли — всё забываем
                 return LobbyState::default();
             }
-            Err(_) => None, // клиент ещё загружается
-        };
-        if raw_phase.as_deref() == Some("ReadyCheck") && self.auto_accept.load(Ordering::SeqCst) {
-            match self.lcu.accept_ready_check().await {
-                Ok(true) => info!("игра найдена — принял автоматически"),
-                Ok(false) => {}
-                Err(error) => warn!(%error, "не удалось принять игру"),
+            // Клиент ещё загружается или разово не ответил. Одна ошибка — не конец лобби:
+            // несколько опросов подряд показываем прежнее состояние.
+            Err(_) => {
+                cache.failures += 1;
+                if cache.failures <= LOBBY_MAX_FAILURES
+                    && let Some(state) = &cache.last_state
+                {
+                    return state.clone();
+                }
+                None
             }
-        }
+        };
         if let Some(raw) = &raw_phase {
             let running = LobbyPhase::game_running(raw);
             // Шла игра, а теперь нет — она закончилась (см. watch_lobby).
@@ -782,6 +824,8 @@ impl Worker {
                 // Лобби закончилось: в следующий раз загрузим свежие ранги и встречи
                 // (в архиве могла появиться только что сыгранная игра).
                 cache.profiles.clear();
+                cache.ranks_requested.clear();
+                cache.full_ranks = Arc::default();
                 cache.last_team.clear();
                 cache.meetings.clear();
                 Vec::new()
@@ -830,13 +874,17 @@ impl Worker {
         if phase == LobbyPhase::ChampSelect {
             cache.last_team = players.clone();
         }
-        LobbyState {
+        let state = LobbyState {
             phase,
             players,
             problem,
             game: cache.live.clone(),
             enemies: cache.enemies.clone(),
+        };
+        if raw_phase.is_some() {
+            cache.last_state = Some(state.clone());
         }
+        state
     }
 
     /// Ранги, Riot ID и последние игры противников (то, что ещё не загружено).
@@ -844,8 +892,8 @@ impl Worker {
         // mem::take — забираем список из кэша, чтобы менять его, пока кэш тоже нужен.
         let mut enemies = std::mem::take(&mut cache.enemies);
         for enemy in &mut enemies {
-            if enemy.profile.is_none()
-                && let Some((riot_id, profile)) = self.cached_profile(&enemy.puuid, cache).await
+            // Из кэша — на каждом опросе: ранги с поражениями приходят позже профиля.
+            if let Some((riot_id, profile)) = self.cached_profile(&enemy.puuid, cache).await
             {
                 enemy.riot_id = riot_id;
                 enemy.profile = Some(profile);
@@ -952,23 +1000,44 @@ impl Worker {
                 Err(e) => debug!(error = %e, "профиль игрока лобби не загрузился"),
             }
         }
-        cache.profiles.get(puuid).cloned().flatten()
+        let (riot_id, mut profile) = cache.profiles.get(puuid).cloned().flatten()?;
+        // Поражения чужих аккаунтов клиент скрывает — без них нет ни винрейта, ни пометки
+        // «смурф?». С API-ключом берём их из Riot API: в фоне, чтобы ожидание лимита
+        // запросов не задерживало лобби. Придут — подставятся на следующем опросе.
+        if profile.ranked.has_hidden_losses() {
+            let full = cache.full_ranks.lock().unwrap_or_else(PoisonError::into_inner).get(puuid).cloned();
+            if let Some(full) = full {
+                profile.ranked = full;
+            } else if let Some(id) = &riot_id
+                && self.riot.has_api_key()
+                && cache.ranks_requested.insert(puuid.to_string())
+            {
+                let (worker, id, puuid) = (self.clone(), id.clone(), puuid.to_string());
+                let full_ranks = Arc::clone(&cache.full_ranks);
+                tokio::spawn(async move {
+                    match worker.api_ranks_of(&id).await {
+                        Ok(ranked) => {
+                            full_ranks.lock().unwrap_or_else(PoisonError::into_inner).insert(puuid, ranked);
+                        }
+                        Err(e) => warn!(error = %e, "поражения игрока лобби из Riot API не загрузились"),
+                    }
+                });
+            }
+        }
+        Some((riot_id, profile))
+    }
+
+    /// Ранги игрока с сервера клиента — через Riot API (2 запроса). Ищем по Riot ID:
+    /// PUUID клиента League для Riot API не годится, там он другой.
+    async fn api_ranks_of(&self, id: &RiotId) -> AppResult<RankedQueues> {
+        let region = self.lcu.region().await?;
+        let account = self.riot.account_by_riot_id(id, region).await?;
+        self.riot.ranked_by_puuid(&account.puuid, region).await
     }
 
     async fn player_profile(&self, puuid: &str) -> AppResult<(Option<RiotId>, PlayerProfile)> {
         let summoner = self.lcu.summoner_by_puuid(puuid).await?;
-        let mut ranked = self.lcu.ranked_by_puuid(puuid).await?;
-        // Поражения чужих аккаунтов клиент скрывает — без них нет ни винрейта, ни пометки
-        // «смурф?». С API-ключом берём их из Riot API (1 запрос на игрока за лобби).
-        if ranked.has_hidden_losses()
-            && self.riot.has_api_key()
-            && let Ok(region) = self.lcu.region().await
-        {
-            match self.riot.ranked_by_puuid(puuid, region).await {
-                Ok(full) => ranked = full,
-                Err(e) => debug!(error = %e, "поражения игрока лобби из Riot API не загрузились"),
-            }
-        }
+        let ranked = self.lcu.ranked_by_puuid(puuid).await?;
         Ok((
             lobby::riot_id(&summoner.game_name, &summoner.tag_line),
             PlayerProfile {
@@ -1259,10 +1328,22 @@ impl Worker {
 
     async fn clash_player(&self, summoner_id: u64) -> AppResult<ClashPlayer> {
         let summoner = self.lcu.summoner_by_id(summoner_id).await?;
-        let ranked = self.lcu.ranked_by_puuid(&summoner.puuid).await?;
+        let mut ranked = self.lcu.ranked_by_puuid(&summoner.puuid).await?;
+        let riot_id = lobby::riot_id(&summoner.game_name, &summoner.tag_line);
+        // Поражения клиент скрывает — с ключом берём их из Riot API, но долго не ждём.
+        if ranked.has_hidden_losses()
+            && self.riot.has_api_key()
+            && let Some(id) = &riot_id
+        {
+            match tokio::time::timeout(CLASH_RANKS_WAIT, self.api_ranks_of(id)).await {
+                Ok(Ok(full)) => ranked = full,
+                Ok(Err(e)) => warn!(error = %e, "поражения игрока Clash из Riot API не загрузились"),
+                Err(_) => debug!("Riot API не ответил вовремя — игрок Clash без поражений"),
+            }
+        }
         Ok(ClashPlayer {
             summoner_id,
-            riot_id: lobby::riot_id(&summoner.game_name, &summoner.tag_line),
+            riot_id,
             profile: Some(PlayerProfile {
                 profile_icon_id: summoner.profile_icon_id,
                 summoner_level: summoner.summoner_level,
@@ -1411,22 +1492,6 @@ impl Worker {
                 Command::RefreshAll => worker.refresh_all().await,
                 Command::CopyCredential { id, kind } => worker.copy_credential(id, kind).await,
                 Command::StartLogin(id) => worker.start_login(id).await,
-                Command::AutoLogin(id) => {
-                    // Два входа сразу мешали бы друг другу (общий сеанс Riot Client).
-                    if worker.autologin_running.swap(true, Ordering::SeqCst) {
-                        return;
-                    }
-                    let result = worker.auto_login(id).await;
-                    worker.autologin_running.store(false, Ordering::SeqCst);
-                    worker.events.send(Event::AutoLoginDone(result));
-                }
-                Command::SubmitLoginCode(code) => {
-                    // Передаём код в идущий вход (см. finish_login). take() — чтобы второй
-                    // раз уже ничего не отправить.
-                    if let Some(tx) = worker.login_code.lock().unwrap_or_else(PoisonError::into_inner).take() {
-                        let _ = tx.send(code);
-                    }
-                }
                 Command::LoadImage(key) => match worker.images.load(key).await {
                     Ok(bytes) => worker.events.send(Event::ImageLoaded { key, bytes }),
                     Err(error) => {
@@ -1537,7 +1602,7 @@ impl Worker {
     async fn export_accounts(&self, path: PathBuf) -> AppResult<usize> {
         let accounts = self.with_storage(|s| s.list_accounts()).await?;
         let json = transfer::export_json(&accounts, unix_now());
-        tokio::fs::write(&path, json).await?;
+        write_replacing(&path, json.as_ref()).await?;
         info!(count = accounts.len(), "список аккаунтов экспортирован");
         Ok(accounts.len())
     }
@@ -1559,7 +1624,7 @@ impl Worker {
             })
             .await?;
         let (text, count) = text;
-        tokio::fs::write(&path, text).await?;
+        write_replacing(&path, text.as_ref()).await?;
         info!(count, "зашифрованная копия сохранена");
         Ok(count)
     }
@@ -1729,13 +1794,25 @@ impl Worker {
         login: SecretChange,
         password: SecretChange,
     ) {
-        let result = self
-            .with_storage(move |s| s.update_account(id, &input, login, password))
-            .await;
+        let result: AppResult<(Account, bool)> = async {
+            let before = self.with_storage(move |s| s.get_account(id)).await?;
+            let renamed = !same_riot_id(&before.riot_id, &input.riot_id) || before.region != input.region;
+            // Есть что терять — сначала убеждаемся, что это тот же игрок с новым ником.
+            let has_history = !before.history.is_empty() || before.archived_games > 0;
+            let same_player = renamed && has_history;
+            if same_player {
+                self.check_same_player(&before, &input).await?;
+            }
+            let account = self
+                .with_storage(move |s| s.update_account(id, &input, login, password, same_player))
+                .await?;
+            Ok((account, renamed))
+        }
+        .await;
         match result {
-            Ok(account) => {
-                // Сменили Riot ID или регион — старые данные стёрты, загружаем новые.
-                let needs_refresh = account.cache.is_none();
+            Ok((account, renamed)) => {
+                // Сменили Riot ID или регион — загружаем свежие данные.
+                let needs_refresh = renamed || account.cache.is_none();
                 self.events.send(Event::AccountEdited(account));
                 if needs_refresh {
                     self.refresh(vec![id]).await;
@@ -1743,6 +1820,33 @@ impl Worker {
             }
             Err(error) => self.events.send(Event::EditFailed { id, error }),
         }
+    }
+
+    /// Новый Riot ID из формы — у того же игрока? По PUUID записи узнаём его нынешний ник
+    /// (у клиента League или Riot API) и сравниваем с введённым. Ошибка — это другой игрок
+    /// или проверить нечем.
+    async fn check_same_player(&self, account: &Account, input: &AccountInput) -> AppResult<()> {
+        let mut known = Vec::new();
+        if let Some(puuid) = &account.lcu_puuid
+            && self.lcu.region().await.is_ok_and(|region| region == input.region)
+            && let Ok(summoner) = self.lcu.summoner_by_puuid(puuid).await
+            && let Some(current) = lobby::riot_id(&summoner.game_name, &summoner.tag_line)
+        {
+            known.push(current);
+            if rename_verdict(&input.riot_id, &known).is_ok() {
+                return Ok(());
+            }
+        }
+        // Клиент мог запомнить старый ник, поэтому спрашиваем и Riot API (если есть ключ).
+        // PUUID от прежнего ключа не подойдёт — тогда проверить нечем.
+        if let Some(puuid) = &account.puuid
+            && self.riot.has_api_key()
+            && let Ok(found) = self.riot.account_by_puuid(puuid, input.region).await
+            && let (Some(game_name), Some(tag_line)) = (found.game_name, found.tag_line)
+        {
+            known.push(RiotId { game_name, tag_line });
+        }
+        rename_verdict(&input.riot_id, &known)
     }
 
     async fn delete_account(&self, id: AccountId) {
@@ -2239,143 +2343,6 @@ impl Worker {
         self.clear_clipboard_later(generation).await;
     }
 
-    // ----- Автовход (Shift+Enter) -------------------------------------------
-
-    /// Ждёт, пока `check` не вернёт значение, но не дольше `limit`.
-    async fn wait_until<T, F, Fut>(limit: Duration, mut check: F) -> Option<T>
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Option<T>>,
-    {
-        let deadline = Instant::now() + limit;
-        loop {
-            if let Some(value) = check().await {
-                return Some(value);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            tokio::time::sleep(AUTOLOGIN_POLL).await;
-        }
-    }
-
-    /// Вход одним нажатием: запускает Riot Client, дожидается окна входа и вводит в него
-    /// логин и пароль (см. autologin.rs). Пароль печатается, только пока окно Riot Client
-    /// на переднем плане.
-    async fn auto_login(&self, id: AccountId) -> AppResult<&'static str> {
-        let fail = |text: &str| AppError::AutoLogin(text.to_string());
-        self.confirm_user("LoL Account Manager: войти в аккаунт").await?;
-        let account = self.with_storage(move |s| s.get_account(id)).await?;
-        let mut credentials = self.with_storage(move |s| s.credentials(id)).await?;
-        // Zeroizing — логин и пароль затрутся в памяти, когда функция закончится.
-        let login = zeroize::Zeroizing::new(credentials.login.take().ok_or(AppError::CredentialMissing("Логин"))?);
-        let password = zeroize::Zeroizing::new(credentials.password.take().ok_or(AppError::CredentialMissing("Пароль"))?);
-
-        // 1. Riot Client должен быть запущен и отвечать на своём локальном API.
-        if self.lcu.riot_session().await.is_none() {
-            self.events.send(Event::AutoLoginProgress("Открываю Riot Client…".into()));
-            if !blocking(launcher::launch_riot_client).await? {
-                return Err(fail("работает только в Windows"));
-            }
-            let up = Self::wait_until(AUTOLOGIN_CLIENT_WAIT, || async { self.lcu.riot_session().await.map(|_| ()) }).await;
-            if up.is_none() {
-                return Err(fail("Riot Client не запустился или не отвечает"));
-            }
-        }
-
-        // 2. В Riot Client уже кто-то вошёл?
-        if self.lcu.riot_session().await == Some(RiotSession::Authenticated) {
-            match self.lcu.status().await {
-                LcuStatus::Connected { region, riot_id, puuid } if is_same_account(&account, region, &riot_id, &puuid) => {
-                    return Ok("Вы уже вошли в этот аккаунт");
-                }
-                // Клиент League открыт под другим аккаунтом: выход закрыл бы его (и, возможно,
-                // идущую игру) — это решение оставляем человеку.
-                LcuStatus::Connected { .. } | LcuStatus::Loading => {
-                    return Err(fail("клиент League открыт под другим аккаунтом — закройте его и попробуйте снова"));
-                }
-                LcuStatus::NotRunning => {
-                    self.events.send(Event::AutoLoginProgress("Выхожу из прежнего аккаунта в Riot Client…".into()));
-                    self.lcu.riot_sign_out().await?;
-                    let out = Self::wait_until(Duration::from_secs(15), || async {
-                        (self.lcu.riot_session().await != Some(RiotSession::Authenticated)).then_some(())
-                    })
-                    .await;
-                    if out.is_none() {
-                        return Err(fail("не удалось выйти из прежнего аккаунта — выйдите в окне Riot Client вручную"));
-                    }
-                }
-            }
-        }
-
-        // 3. Начинаем вход и узнаём, нужна ли капча.
-        self.events.send(Event::AutoLoginProgress("Готовлю вход…".into()));
-        let start = self.lcu.riot_auth_start("riot-client", "league_of_legends", "ru_RU").await?;
-        let captcha_token = match start {
-            AuthStep::Captcha(challenge) => {
-                // Капчу показываем в браузере; сюда вернётся токен решённой капчи.
-                let events = self.events.clone();
-                captcha::solve(&challenge, move |url| {
-                    let _ = launcher::open_url(&url);
-                    events.send(Event::AutoLoginProgress(format!(
-                        "Пройдите проверку в браузере. Если вкладка не открылась — откройте: {url}"
-                    )));
-                })
-                .await?
-            }
-            AuthStep::Ready => String::new(),
-            AuthStep::Success => return Ok("Вы уже вошли в этот аккаунт"),
-            AuthStep::Multifactor { email, code_length } => {
-                return self.finish_login(id, AuthStep::Multifactor { email, code_length }).await;
-            }
-            AuthStep::Failed(text) => return Err(AppError::AutoLogin(text)),
-        };
-
-        // 4. Отправляем логин, пароль и токен капчи.
-        self.events.send(Event::AutoLoginProgress("Проверяю логин и пароль…".into()));
-        let step = self.lcu.riot_auth_complete(&login, &password, &captcha_token, "ru_RU").await?;
-        self.finish_login(id, step).await
-    }
-
-    /// Разбирает ответ на ввод логина и пароля: успех, запрос кода подтверждения или ошибка.
-    async fn finish_login(&self, id: AccountId, step: AuthStep) -> AppResult<&'static str> {
-        let launch_league = || async {
-            // Клиент уже вошёл в аккаунт — осталось запустить League.
-            let _ = blocking(launcher::launch_riot_client).await;
-            info!(id, "вход через API Riot Client выполнен");
-        };
-        match step {
-            AuthStep::Success => {
-                launch_league().await;
-                Ok("Вход выполнен — League of Legends запускается")
-            }
-            AuthStep::Multifactor { email, code_length } => {
-                // Просим у окна код подтверждения и ждём его (oneshot — ответ один раз).
-                let (tx, rx) = oneshot::channel();
-                *self.login_code.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
-                self.events.send(Event::AutoLoginNeedCode { email, code_length });
-                let code = match tokio::time::timeout(AUTOLOGIN_CODE_WAIT, rx).await {
-                    Ok(Ok(code)) if !code.trim().is_empty() => code,
-                    _ => {
-                        *self.login_code.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                        return Err(AppError::AutoLogin("вход отменён — код подтверждения не введён".into()));
-                    }
-                };
-                match self.lcu.riot_auth_multifactor(code.trim()).await? {
-                    AuthStep::Success => {
-                        launch_league().await;
-                        Ok("Вход выполнен — League of Legends запускается")
-                    }
-                    AuthStep::Failed(text) => Err(AppError::AutoLogin(text)),
-                    _ => Err(AppError::AutoLogin("неверный код подтверждения".into())),
-                }
-            }
-            AuthStep::Failed(text) => Err(AppError::AutoLogin(text)),
-            AuthStep::Captcha(_) => Err(AppError::AutoLogin("капча не пройдена — попробуйте ещё раз".into())),
-            AuthStep::Ready => Err(AppError::AutoLogin("Riot Client не подтвердил вход".into())),
-        }
-    }
-
     /// Копирует и сообщает окну. `None` — не получилось (окно уже получило `CopyFailed`).
     async fn copy_and_notify(&self, id: AccountId, kind: CredentialKind) -> Option<u64> {
         match self.try_copy(id, kind).await {
@@ -2397,10 +2364,17 @@ impl Worker {
     async fn clear_clipboard_later(&self, generation: u64) {
         // sleep в tokio не занимает поток: задача просто «спит».
         tokio::time::sleep(self.clipboard_clear_after).await;
-        let clipboard = self.clipboard.clone();
-        let cleared = blocking(move || Ok(clipboard.clear_if_ours(Some(generation)))).await;
-        if matches!(cleared, Ok(true)) {
-            self.events.send(Event::ClipboardCleared);
+        for _ in 0..CLIPBOARD_CLEAR_ATTEMPTS {
+            let clipboard = self.clipboard.clone();
+            match blocking(move || Ok(clipboard.clear_if_ours(Some(generation)))).await {
+                Ok(Clearing::Cleared) => {
+                    self.events.send(Event::ClipboardCleared);
+                    return;
+                }
+                // Буфер занят другой программой — секрет ещё там, пробуем снова.
+                Ok(Clearing::Busy) => tokio::time::sleep(CLIPBOARD_RETRY).await,
+                Ok(Clearing::NotOurs) | Err(_) => return,
+            }
         }
     }
 
@@ -2484,6 +2458,38 @@ impl Worker {
     }
 }
 
+/// Можно ли считать `new` новым ником того же игрока. `known` — его нынешний ник по данным
+/// клиента League и Riot API (что удалось узнать): хватает одного совпадения.
+fn rename_verdict(new: &RiotId, known: &[RiotId]) -> AppResult<()> {
+    if known.is_empty() {
+        Err(AppError::RenameUnverified)
+    } else if known.iter().any(|id| same_riot_id(id, new)) {
+        Ok(())
+    } else {
+        Err(AppError::OtherPlayer)
+    }
+}
+
+/// Записать файл целиком или не трогать прежний: пишем рядом во временный файл и
+/// переименовываем его поверх. Сбой посреди записи не испортит старую копию.
+async fn write_replacing(path: &Path, data: &[u8]) -> AppResult<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let tmp = path.with_file_name(name);
+    let written = async {
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        file.write_all(data).await?;
+        file.sync_all().await?; // дождаться, пока данные окажутся на диске
+        drop(file);
+        tokio::fs::rename(&tmp, path).await
+    }
+    .await;
+    if written.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    Ok(written?)
+}
+
 /// Что наблюдатель за лобби помнит между опросами.
 #[derive(Default)]
 struct LobbyCache {
@@ -2506,6 +2512,13 @@ struct LobbyCache {
     meetings: HashMap<String, Option<Encounters>>,
     /// Игра только что закончилась — пора обновить аккаунт (забирает `watch_lobby`).
     game_ended: bool,
+    /// Ранги с поражениями из Riot API (по PUUID клиента): их приносят фоновые задачи.
+    full_ranks: Arc<Mutex<HashMap<String, RankedQueues>>>,
+    /// Для кого такие ранги уже запросили.
+    ranks_requested: HashSet<String>,
+    /// Состояние с последнего удачного опроса и сколько ошибок подряд было после него.
+    last_state: Option<LobbyState>,
+    failures: u32,
 }
 
 /// Что `watch_clash` помнит между опросами (сбрасывается при смене турнира).
@@ -2638,6 +2651,34 @@ mod tests {
     use super::*;
     use crate::riot::{Division, RankedStats, Tier};
     use crate::storage::CachedProfile;
+
+    #[test]
+    fn rename_needs_proof_that_it_is_the_same_player() {
+        let id = |s: &str| RiotId::parse(s).unwrap();
+        let new = id("Новый#RU1");
+        assert_eq!(rename_verdict(&new, &[]), Err(AppError::RenameUnverified));
+        assert_eq!(rename_verdict(&new, &[id("Старый#RU1")]), Err(AppError::OtherPlayer));
+        assert_eq!(rename_verdict(&new, &[id("новый#ru1")]), Ok(()), "регистр не важен");
+        // Клиент помнит старый ник, Riot API уже знает новый.
+        assert_eq!(rename_verdict(&new, &[id("Старый#RU1"), id("Новый#RU1")]), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn export_replaces_the_file_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("lolam-write-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("копия.json");
+        write_replacing(&path, b"old, longer").await.unwrap();
+        write_replacing(&path, b"new").await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // Записать нельзя (вместо файла папка) — ошибка, и временного файла не остаётся.
+        let busy = dir.join("папка");
+        std::fs::create_dir(&busy).unwrap();
+        assert!(write_replacing(&busy, b"x").await.is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Аккаунт с рангом Solo/Duo (LP) и последней игрой (id, очередь).
     fn account_after(lp: i32, game: (&str, i32)) -> Account {

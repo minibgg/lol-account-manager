@@ -19,6 +19,17 @@ use crate::error::{AppError, AppResult};
 /// Через сколько стирать скопированный логин или пароль.
 pub const CLEAR_AFTER: Duration = Duration::from_secs(30);
 
+/// Чем закончилась попытка очистить буфер.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clearing {
+    /// Секрет стёрт.
+    Cleared,
+    /// Стирать нечего: в буфере уже не наш секрет.
+    NotOurs,
+    /// Буфер занят другой программой — секрет мог остаться, нужно попробовать ещё раз.
+    Busy,
+}
+
 /// Разделяемый буфер обмена.
 ///
 /// `Arc<Mutex<...>>` — типичная пара для общих изменяемых данных между потоками:
@@ -73,31 +84,42 @@ impl SecretClipboard {
     /// Очищает буфер, если в нём всё ещё наш секрет.
     /// `generation`: `Some(n)` — только если после копирования №n ничего не копировали;
     /// `None` — в любом случае (при выходе из программы).
-    /// Возвращает `true`, если буфер очищен.
-    pub fn clear_if_ours(&self, generation: Option<u64>) -> bool {
+    /// Отпечаток забываем, только когда секрета в буфере точно нет: после [`Clearing::Busy`]
+    /// можно вызвать ещё раз.
+    pub fn clear_if_ours(&self, generation: Option<u64>) -> Clearing {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let inner = &mut *guard;
         if generation.is_some_and(|g| g != inner.generation) {
-            return false; // было новое копирование — его таймер разберётся сам
+            return Clearing::NotOurs; // было новое копирование — его таймер разберётся сам
         }
-        // take(): забираем значение, оставляя None. Повторный вызов уже ничего не сделает.
-        let Some(fingerprint) = inner.fingerprint.take() else {
-            return false;
+        let (Some(fingerprint), Some(clipboard)) = (inner.fingerprint, inner.clipboard.as_mut()) else {
+            return Clearing::NotOurs;
         };
-        let Some(clipboard) = inner.clipboard.as_mut() else {
-            return false;
+        let still_ours = match clipboard.get_text() {
+            Ok(text) => {
+                // Прочитали, возможно, сам секрет — копию затираем.
+                let text = zeroize::Zeroizing::new(text);
+                inner.hasher.hash_one(&*text) == fingerprint
+            }
+            // В буфере не текст (например, картинка) — значит, уже не наше.
+            Err(arboard::Error::ContentNotAvailable) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "буфер обмена занят — очистить не удалось");
+                return Clearing::Busy;
+            }
         };
-        let still_ours = clipboard
-            .get_text()
-            .is_ok_and(|text| inner.hasher.hash_one(&text) == fingerprint);
         if !still_ours {
-            return false; // пользователь скопировал что-то своё — не трогаем
+            inner.fingerprint = None; // пользователь скопировал что-то своё — не трогаем
+            return Clearing::NotOurs;
         }
         match clipboard.clear() {
-            Ok(()) => true,
+            Ok(()) => {
+                inner.fingerprint = None;
+                Clearing::Cleared
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "не удалось очистить буфер обмена");
-                false
+                Clearing::Busy
             }
         }
     }

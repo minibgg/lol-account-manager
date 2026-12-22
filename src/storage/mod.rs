@@ -10,6 +10,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub use db::{Account, AccountId, AccountInput, ArchivedPlayer, CachedProfile, Db, normalize_tags, unix_now};
+pub(crate) use db::same_riot_id;
 pub use secrets::{Credentials, Secrets};
 
 use crate::error::{AppError, AppResult};
@@ -129,25 +130,43 @@ impl Storage {
     }
 
     /// Редактирование: обычные поля + отдельные решения для логина и пароля.
+    /// `same_player` — см. [`Db::update_account`].
+    ///
+    /// Сначала секреты: если хранилище паролей недоступно, не меняется ничего. Не
+    /// сохранилась база — возвращаем прежние логин и пароль.
     pub fn update_account(
         &mut self,
         id: AccountId,
         input: &AccountInput,
         login: SecretChange,
         password: SecretChange,
+        same_player: bool,
     ) -> AppResult<Account> {
-        let account = self.db.update_account(id, input)?;
-
+        let secret_ref = self.db.get_account(id)?.secret_ref;
+        let mut previous = None;
+        let mut flags = None;
         if !matches!((&login, &password), (SecretChange::Keep, SecretChange::Keep)) {
-            let mut creds = self.secrets.credentials(&account.secret_ref)?;
+            let mut creds = self.secrets.credentials(&secret_ref)?;
+            previous = Some(creds.clone());
             login.apply(&mut creds.login);
             password.apply(&mut creds.password);
             // take() — забрать значение из поля (у Credentials есть Drop, просто
             // «вынуть» поле из него компилятор не даст).
             let creds = Credentials::new(creds.login.take(), creds.password.take());
-            self.secrets.set_credentials(&account.secret_ref, &creds)?;
-            self.db
-                .set_credential_flags(id, creds.login.is_some(), creds.password.is_some())?;
+            self.secrets.set_credentials(&secret_ref, &creds)?;
+            flags = Some((creds.login.is_some(), creds.password.is_some()));
+        }
+
+        let mut saved = self.db.update_account(id, input, same_player).map(drop);
+        if let (Ok(()), Some((has_login, has_password))) = (&saved, flags) {
+            saved = self.db.set_credential_flags(id, has_login, has_password);
+        }
+        if let Err(e) = saved {
+            if let Some(previous) = previous {
+                // Ошибку отката игнорируем — главное вернуть исходную.
+                let _ = self.secrets.set_credentials(&secret_ref, &previous);
+            }
+            return Err(e);
         }
         self.db.get_account(id)
     }
@@ -230,5 +249,46 @@ impl Storage {
 
     pub fn delete_api_key(&self) -> AppResult<()> {
         self.secrets.delete_api_key()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::riot::Region;
+
+    /// Правка сохраняется целиком или никак. Работает с НАСТОЯЩИМ хранилищем паролей ОС
+    /// (отдельное имя сервиса, за собой убирает). Запуск: `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "использует системное хранилище паролей"]
+    fn failed_edit_changes_neither_fields_nor_credentials() {
+        let secrets = Secrets::with_service(&format!("lol-account-manager-test-{}", uuid::Uuid::new_v4()));
+        let mut storage = Storage { db: Db::open_in_memory().unwrap(), secrets };
+        let input = |id: &str, note: &str| AccountInput {
+            riot_id: RiotId::parse(id).unwrap(),
+            region: Region::Euw,
+            note: note.into(),
+            tags: vec![],
+            friend: false,
+        };
+        let creds = Credentials::new(Some("login".into()), Some("old".into()));
+        let id = storage.add_account(&input("One#EUW", "было"), creds.clone()).unwrap().id;
+        storage.add_account(&input("Two#EUW", ""), Credentials::default()).unwrap();
+
+        // База отказала (ник занят) — пароль вернулся прежний.
+        let taken = storage.update_account(id, &input("Two#EUW", "стало"), SecretChange::Keep, SecretChange::Set("new".into()), false);
+        let after_taken = (storage.credentials(id).unwrap(), storage.get_account(id).unwrap());
+        // Хранилище отказало (пароль слишком длинный) — поля прежние.
+        let long = storage.update_account(id, &input("Three#EUW", "стало"), SecretChange::Keep, SecretChange::Set("x".repeat(10_000)), false);
+        let after_long = (storage.credentials(id).unwrap(), storage.get_account(id).unwrap());
+        // Сначала убираем за собой, потом проверяем: упавший assert не оставит запись в системе.
+        storage.delete_account(id).unwrap();
+
+        assert_eq!(taken.unwrap_err(), AppError::DuplicateAccount);
+        assert_eq!(long.unwrap_err(), AppError::SecretTooLong);
+        for (left, account) in [after_taken, after_long] {
+            assert_eq!(left, creds);
+            assert_eq!((account.riot_id.to_string().as_str(), account.note.as_str()), ("One#EUW", "было"));
+        }
     }
 }

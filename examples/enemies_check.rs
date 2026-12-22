@@ -24,6 +24,7 @@ fn main() {
         image_cache_dir: dir.join("images"),
         update_dir: dir.join("updates"),
         auto_update_check: false,
+        find_league: true,
     };
     let mut backend = Backend::start_with(egui::Context::default(), config);
 

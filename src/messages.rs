@@ -112,11 +112,6 @@ pub enum Command {
     /// Кнопка «Войти»: скопировать логин и запустить Riot Client (как ярлык на рабочем
     /// столе). В клиент ничего не вводится — логин и пароль пользователь вставляет сам.
     StartLogin(AccountId),
-    /// Shift+Enter: войти сразу — через локальный API Riot Client (см. riot_login.rs).
-    AutoLogin(AccountId),
-    /// Код подтверждения (двухфакторная защита), который ввёл пользователь. Пустой —
-    /// окно ввода кода закрыли, вход отменён.
-    SubmitLoginCode(String),
     /// Иконка профиля или эмблема ранга (из кэша на диске или из сети).
     LoadImage(ImageKey),
     /// Папка игры из настроек (`None` — искать автоматически).
@@ -264,12 +259,6 @@ pub enum Event {
     ClipboardCleared,
     /// «Войти»: Riot Client запущен (или выведен на передний план).
     RiotClientLaunched,
-    /// Автовход: что происходит сейчас — для строки внизу окна.
-    AutoLoginProgress(String),
-    /// Автовход: нужен код подтверждения (куда он отправлен и сколько в нём цифр).
-    AutoLoginNeedCode { email: String, code_length: u8 },
-    /// Автовход закончился: текст для строки внизу окна или ошибка.
-    AutoLoginDone(Result<&'static str, AppError>),
 
     ImageLoaded { key: ImageKey, bytes: ImageBytes },
     ImageFailed(ImageKey),
