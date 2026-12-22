@@ -26,6 +26,7 @@ secrets*.json
 # Редакторы и ОС
 .idea/
 .vscode/
+.claude/
 *.swp
 .DS_Store
 Thumbs.db
