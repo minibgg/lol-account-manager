@@ -32,11 +32,10 @@ use crate::history::Queue;
 use crate::images::{self, ImageCache};
 use crate::launcher;
 use crate::lcu::models::ChatParticipant;
-use crate::lcu::riot_client::{self, RiotClientAuth};
+use crate::lcu::riot_client;
 use crate::lcu::{LcuClient, LcuStatus, lockfile};
-use crate::lobby::{
-    self, Encounters, EnemyPlayer, LiveGame, LobbyPhase, LobbyPlayer, LobbyState, Meeting, PlayerProfile, RecentForm,
-};
+use crate::lobby::{self, LiveGame, LobbyPhase, LobbyPlayer, LobbyState, PlayerProfile};
+use crate::lobby_cache::{Job, LobbyCache, PlayerStore};
 use crate::messages::{Command, CredentialKind, Event, HistoryProgress, ImportReport, LeagueDirInfo, Secret};
 use crate::riot::{
     AccountSnapshot, ApiKey, DataSource, Inventory, MatchDetails, MatchSummary, PlayerStats, RankedQueues, Region, RiotClient,
@@ -116,6 +115,9 @@ const CLIPBOARD_RETRY: Duration = Duration::from_secs(1);
 
 /// Сколько ошибок клиента подряд терпим, прежде чем считать, что лобби закончилось.
 const LOBBY_MAX_FAILURES: u32 = 5;
+/// Скольких игроков лобби загружаем из клиента одновременно. По одному было бы долго, а
+/// всех десятерых разом — лишняя нагрузка, пока грузится сама игра.
+const PARALLEL_LOBBY_REQUESTS: usize = 5;
 /// Сколько ждём Riot API ради рангов одного игрока Clash.
 const CLASH_RANKS_WAIT: Duration = Duration::from_secs(5);
 
@@ -356,6 +358,10 @@ struct Worker {
     /// Позиции в недавних играх аккаунта из клиента (номер игры → «middle»): клиент
     /// знает их во время игры, а в истории игр потом часто отдаёт пустыми.
     positions: Arc<Mutex<HashMap<i64, String>>>,
+    /// Данные игроков лобби: их приносят фоновые задачи, показывает `watch_lobby`.
+    lobby: PlayerStore,
+    /// Пропуска для этих задач: не больше [`PARALLEL_LOBBY_REQUESTS`] запросов сразу.
+    lobby_slots: Arc<Semaphore>,
     /// Включена ли проверка Windows Hello перед копированием пароля.
     hello_lock: Arc<AtomicBool>,
     /// Принимать ли найденную игру автоматически (см. `watch_ready_check`).
@@ -424,6 +430,8 @@ impl Worker {
             loading_history: Arc::default(),
             refresh_slots: Arc::new(Semaphore::new(PARALLEL_REFRESHES)),
             positions: Arc::default(),
+            lobby: PlayerStore::default(),
+            lobby_slots: Arc::new(Semaphore::new(PARALLEL_LOBBY_REQUESTS)),
             hello_lock: Arc::new(AtomicBool::new(hello_lock)),
             auto_accept: Arc::new(AtomicBool::new(auto_accept)),
             hello_ok_until: Arc::default(),
@@ -643,21 +651,34 @@ impl Worker {
         Ok(enabled)
     }
 
-    /// Раз в 2 секунды смотрит, что с лобби, и сообщает окну, если что-то изменилось.
+    /// Следит за лобби и сообщает окну, если что-то изменилось. Кто в лобби — спрашивает у
+    /// клиента раз в 2 секунды, а данные игроков показывает сразу, как только они пришли.
     async fn watch_lobby(self) {
-        let mut cache = LobbyCache::default();
+        let mut cache = LobbyCache::new(self.lobby.clone());
         let mut last: Option<LobbyState> = None;
         let mut ticker = tokio::time::interval(LOBBY_POLL_INTERVAL);
         // Если опрос затянулся, не «догоняем» пропущенные тики пачкой.
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            ticker.tick().await;
-            let state = self.poll_lobby(&mut cache).await;
+            // select! ждёт, что случится раньше: пора спросить клиент или пришёл чей-то ответ.
+            tokio::select! {
+                _ = ticker.tick() => self.poll_lobby(&mut cache).await,
+                () = self.lobby.changed() => {}
+            }
             // mem::take — забрать значение и оставить на его месте false.
             if std::mem::take(&mut cache.game_ended) {
                 info!("игра закончилась — обновляю аккаунт из клиента");
-                tokio::spawn(self.clone().refresh_after_game());
+                let worker = self.clone();
+                tokio::spawn(async move {
+                    worker.refresh_after_game().await;
+                    // Теперь клиент знает новые LP — пора обновить и тех, кто остался в лобби.
+                    worker.lobby.expire();
+                });
             }
+            for job in cache.jobs(self.riot.has_api_key(), Instant::now()) {
+                tokio::spawn(self.clone().run_lobby_job(job));
+            }
+            let state = cache.state();
             if last.as_ref() != Some(&state) {
                 debug!(phase = ?state.phase, players = state.players.len(), "лобби");
                 self.events.send(Event::Lobby(state.clone()));
@@ -667,7 +688,7 @@ impl Worker {
     }
 
     /// Автопринятие игры. Отдельно от `watch_lobby`: на «Принять» дают секунд десять, и
-    /// загрузка профилей лобби не должна это задерживать.
+    /// опрос лобби не должен это задерживать.
     async fn watch_ready_check(self) {
         let mut ticker = tokio::time::interval(LOBBY_POLL_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -754,202 +775,132 @@ impl Worker {
         live
     }
 
-    async fn poll_lobby(&self, cache: &mut LobbyCache) -> LobbyState {
+    /// Спрашивает у клиента этап и состав лобби. Данные самих игроков загружают отдельные
+    /// задачи (см. [`Self::run_lobby_job`]).
+    async fn poll_lobby(&self, cache: &mut LobbyCache) {
         let raw_phase = match self.lcu.gameflow_phase().await {
             Ok(phase) => {
                 cache.failures = 0;
                 Some(phase)
             }
-            Err(AppError::LcuNotRunning) => {
-                *cache = LobbyCache::default(); // клиент закрыли — всё забываем
-                return LobbyState::default();
-            }
-            // Клиент ещё загружается или разово не ответил. Одна ошибка — не конец лобби:
-            // несколько опросов подряд показываем прежнее состояние.
-            Err(_) => {
+            Err(AppError::LcuNotRunning) => return cache.forget_client(),
+            // Клиент разово не ответил. Одна ошибка — не конец лобби: несколько опросов
+            // подряд показываем прежнее состояние.
+            Err(_) if cache.phase != LobbyPhase::NoClient && cache.failures < LOBBY_MAX_FAILURES => {
                 cache.failures += 1;
-                if cache.failures <= LOBBY_MAX_FAILURES
-                    && let Some(state) = &cache.last_state
-                {
-                    return state.clone();
-                }
-                None
+                return;
             }
+            // Не отвечает долго или только запускается — «ничего не происходит».
+            Err(_) => None,
         };
-        if let Some(raw) = &raw_phase {
-            let running = LobbyPhase::game_running(raw);
-            // Шла игра, а теперь нет — она закончилась (см. watch_lobby).
-            cache.game_ended |= cache.game_running && !running;
-            cache.game_running = running;
+        cache.enter(raw_phase.as_deref());
+        cache.problem = None;
+        if !cache.phase.is_active() {
+            return;
         }
-        // map_or(по умолчанию, функция): пока клиент загружается — «ничего не происходит».
-        let phase = raw_phase.as_deref().map_or(LobbyPhase::Idle, LobbyPhase::from_gameflow);
-        if !cache.game_running {
-            cache.live = None;
-            cache.enemies.clear();
-        }
-        if cache.my_puuid.is_none() && phase != LobbyPhase::Idle {
+        if cache.my_puuid.is_none() {
             cache.my_puuid = self.lcu.current_summoner().await.ok().map(|s| s.puuid);
         }
-
-        let mut problem = None;
-        let mut players = match phase {
-            LobbyPhase::Party | LobbyPhase::Queue => self
-                .lcu
-                .lobby_member_puuids()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(LobbyPlayer::new)
-                .collect(),
-            LobbyPhase::ChampSelect => {
-                let session = self.lcu.champ_select_session().await.ok().flatten();
-                let chat = match self.chat_participants(cache).await {
-                    Ok(chat) => chat,
-                    Err(e) => {
-                        problem = Some(e);
-                        Vec::new()
-                    }
-                };
-                if cache.champions.is_empty()
-                    && let Ok(names) = self.lcu.champion_names().await
-                {
-                    cache.champions = names;
-                }
-                lobby::champ_select_players(&chat, session.as_ref(), &cache.champions, cache.my_puuid.as_deref())
-            }
-            // В игре показываем команду из выбора чемпионов (если он был при нас).
-            LobbyPhase::InGame => cache.last_team.clone(),
-            LobbyPhase::Idle | LobbyPhase::NoClient => {
-                // Лобби закончилось: в следующий раз загрузим свежие ранги и встречи
-                // (в архиве могла появиться только что сыгранная игра).
-                cache.profiles.clear();
-                cache.ranks_requested.clear();
-                cache.full_ranks = Arc::default();
-                cache.last_team.clear();
-                cache.meetings.clear();
-                Vec::new()
-            }
-        };
-
-        for player in &mut players {
-            player.is_self |= cache.my_puuid.as_deref() == Some(player.puuid.as_str());
-        }
-        self.fill_profiles(&mut players, cache).await;
-        // Идёт игра — один раз узнаём у клиента, какая: чемпион, очередь, позиция.
-        if cache.game_running
-            && cache.live.is_none()
-            && let Some(my_puuid) = cache.my_puuid.clone()
-            && let Ok(Some(session)) = self.lcu.gameflow_session().await
+        if cache.champions.is_empty()
+            && let Ok(names) = self.lcu.champion_names().await
         {
-            if cache.champions.is_empty()
-                && let Ok(names) = self.lcu.champion_names().await
-            {
-                cache.champions = names;
+            cache.champions = names;
+        }
+        match cache.phase {
+            LobbyPhase::Party | LobbyPhase::Queue => {
+                // Не ответил — остаётся прежний состав.
+                if let Ok(Some(lobby)) = self.lcu.lobby().await {
+                    cache.queue_id = lobby.game_config.and_then(|config| config.queue_id).unwrap_or(0);
+                    cache.players = lobby
+                        .members
+                        .into_iter()
+                        .filter(|m| !m.puuid.is_empty())
+                        .map(|m| LobbyPlayer::new(m.puuid))
+                        .collect();
+                }
             }
+            LobbyPhase::ChampSelect => self.poll_champ_select(cache).await,
+            LobbyPhase::InGame if cache.game_running => self.poll_game(cache).await,
+            // На экране итогов состав уже не меняется.
+            LobbyPhase::InGame | LobbyPhase::Idle | LobbyPhase::NoClient => {}
+        }
+    }
+
+    /// Выбор чемпионов: своя команда — из сессии и из чата (в соло/дуо имена есть только там).
+    async fn poll_champ_select(&self, cache: &mut LobbyCache) {
+        match self.chat_participants(cache).await {
+            Ok(chat) => cache.chat = chat,
+            // Чьи имена уже знаем, те остаются.
+            Err(error) => cache.problem = Some(error),
+        }
+        let session = self.lcu.champ_select_session().await.ok().flatten();
+        if let Some(queue_id) = session.as_ref().and_then(|s| s.queue_id).filter(|id| *id > 0) {
+            cache.queue_id = queue_id;
+        }
+        // Сессия разово не ответила — не теряем уже известные линии и чемпионов.
+        if session.is_some() || cache.players.is_empty() {
+            cache.players = lobby::champ_select_players(&cache.chat, session.as_ref(), cache.my_puuid.as_deref());
+        }
+    }
+
+    /// Идёт игра: какая она и кто в обеих командах. Спрашиваем, пока не узнаем всех.
+    async fn poll_game(&self, cache: &mut LobbyCache) {
+        let Some(my_puuid) = cache.my_puuid.clone() else { return };
+        if !cache.wants_session() {
+            return;
+        }
+        let Ok(Some(session)) = self.lcu.gameflow_session().await else { return };
+        if cache.live.is_none() {
             cache.live = LiveGame::from_session(&session, &my_puuid, &cache.champions, unix_now());
             if let Some(game) = cache.live.as_ref().filter(|g| !g.position.is_empty()) {
                 let mut positions = self.positions.lock().unwrap_or_else(PoisonError::into_inner);
                 positions.insert(game.game_id, game.position.clone());
             }
         }
-        // С экрана загрузки и до конца игры — команда противника: состав берём из сессии
-        // игры один раз, профили и историю дозагружаем на следующих опросах.
-        if cache.game_running
-            && let Some(my_puuid) = cache.my_puuid.clone()
-        {
-            if cache.enemies.is_empty()
-                && let Ok(Some(session)) = self.lcu.gameflow_session().await
-            {
-                if cache.champions.is_empty()
-                    && let Ok(names) = self.lcu.champion_names().await
-                {
-                    cache.champions = names;
-                }
-                cache.enemies = lobby::enemy_team(&session.game_data, &my_puuid, &cache.champions);
-            }
-            self.fill_enemies(cache).await;
+        if session.game_data.queue.id > 0 {
+            cache.queue_id = session.game_data.queue.id;
         }
-        self.fill_meetings(&mut players, cache).await;
-        if phase == LobbyPhase::ChampSelect {
-            cache.last_team = players.clone();
+        if let Some((mine, enemies)) = lobby::game_teams(&session.game_data, &my_puuid) {
+            cache.set_teams(mine, enemies);
         }
-        let state = LobbyState {
-            phase,
-            players,
-            problem,
-            game: cache.live.clone(),
-            enemies: cache.enemies.clone(),
-        };
-        if raw_phase.is_some() {
-            cache.last_state = Some(state.clone());
-        }
-        state
     }
 
-    /// Ранги, Riot ID и последние игры противников (то, что ещё не загружено).
-    async fn fill_enemies(&self, cache: &mut LobbyCache) {
-        // mem::take — забираем список из кэша, чтобы менять его, пока кэш тоже нужен.
-        let mut enemies = std::mem::take(&mut cache.enemies);
-        for enemy in &mut enemies {
-            // Из кэша — на каждом опросе: ранги с поражениями приходят позже профиля.
-            if let Some((riot_id, profile)) = self.cached_profile(&enemy.puuid, cache).await
-            {
-                enemy.riot_id = riot_id;
-                enemy.profile = Some(profile);
+    /// Загружает одну часть данных об игроке и кладёт её в `self.lobby` — это сразу будит
+    /// `watch_lobby`, и окно показывает новое, не дожидаясь остальных игроков.
+    async fn run_lobby_job(self, job: Job) {
+        match job {
+            Job::Profile { puuid, is_self } => {
+                let _slot = self.lobby_slots.acquire().await;
+                let result = self.player_profile(&puuid, is_self).await;
+                let result = result.inspect_err(|e| debug!(error = %e, "профиль игрока лобби не загрузился"));
+                self.lobby.finish(&puuid, |data| data.profile.finish(result, Instant::now()));
             }
-            if enemy.form.is_none() {
-                match self.lcu.recent_matches(&enemy.puuid).await {
-                    Ok(matches) => {
-                        enemy.form = Some(RecentForm::from_matches(&matches, enemy.champion_id));
-                        enemy.recent_games =
-                            matches.iter().filter(|m| !m.remake).map(|m| (m.id.clone(), m.win)).collect();
+            Job::History { puuid } => {
+                let _slot = self.lobby_slots.acquire().await;
+                let result = self.lcu.recent_matches(&puuid).await;
+                let result = result.inspect_err(|e| debug!(error = %e, "игры игрока лобби не загрузились"));
+                self.lobby.finish(&puuid, |data| data.matches.finish(result, Instant::now()));
+            }
+            // Пропуск не берём: из-за лимита запросов Riot API ответа можно ждать долго.
+            Job::FullRanks { puuid, riot_id } => {
+                let result = self.api_ranks_of(&riot_id).await;
+                self.lobby.finish(&puuid, |data| {
+                    // О повторных сбоях молчим: без сети или с истёкшим ключом их будет много.
+                    if let Err(error) = &result
+                        && !data.full_ranks.failing()
+                    {
+                        warn!(%error, "поражения игрока лобби из Riot API не загрузились");
                     }
-                    Err(e) => debug!(error = %e, "история противника не загрузилась"),
-                }
+                    data.full_ranks.finish(result, Instant::now());
+                });
+            }
+            Job::Meetings(asked) => {
+                let ids: Vec<RiotId> = asked.iter().map(|(_, id)| id.clone()).collect();
+                let found = self.with_storage(move |s| s.meetings(&ids)).await;
+                let found = found.inspect_err(|e| debug!(error = %e, "прошлые встречи не загрузились"));
+                self.lobby.finish_meetings(&asked, &found, Instant::now());
             }
         }
-        lobby::mark_premades(&mut enemies);
-        cache.enemies = enemies;
-    }
-
-    /// «Уже встречались»: прошлые игры с игроками лобби и с противниками — по архиву игр
-    /// всех аккаунтов. Для новых имён — один запрос к базе, дальше — из кэша лобби.
-    async fn fill_meetings(&self, players: &mut [LobbyPlayer], cache: &mut LobbyCache) {
-        let key = |id: &RiotId| id.to_string().to_lowercase();
-        let mut missing: Vec<RiotId> = players
-            .iter()
-            .filter(|p| !p.is_self)
-            .filter_map(|p| p.riot_id.clone())
-            .chain(cache.enemies.iter().filter_map(|e| e.riot_id.clone()))
-            .filter(|id| !cache.meetings.contains_key(&key(id)))
-            .collect();
-        missing.dedup();
-        if !missing.is_empty() {
-            let query = missing.clone();
-            match self.with_storage(move |s| s.meetings(&query)).await {
-                Ok(rows) => {
-                    for id in &missing {
-                        let mine: Vec<Meeting> = rows
-                            .iter()
-                            .filter(|(who, _)| key(who) == key(id))
-                            .map(|(_, m)| m.clone())
-                            .collect();
-                        cache.meetings.insert(key(id), Encounters::from_meetings(&mine));
-                    }
-                }
-                Err(e) => debug!(error = %e, "прошлые встречи не загрузились"),
-            }
-        }
-        let found = |id: &Option<RiotId>| id.as_ref().and_then(|id| cache.meetings.get(&key(id)).cloned().flatten());
-        for player in players.iter_mut().filter(|p| !p.is_self) {
-            player.met = found(&player.riot_id);
-        }
-        let mut enemies = std::mem::take(&mut cache.enemies);
-        for enemy in &mut enemies {
-            enemy.met = found(&enemy.riot_id);
-        }
-        cache.enemies = enemies;
     }
 
     /// Участники чатов Riot Client. Порт и токен читаем из аргументов LeagueClientUx.exe
@@ -969,64 +920,6 @@ impl Worker {
         result
     }
 
-    /// Уровень, иконка и ранги игроков (и Riot ID тех, у кого его ещё нет).
-    /// Загружаются один раз за лобби — дальше из `cache.profiles`.
-    async fn fill_profiles(&self, players: &mut [LobbyPlayer], cache: &mut LobbyCache) {
-        for player in players.iter_mut().filter(|p| !p.puuid.is_empty()) {
-            if let Some((riot_id, profile)) = self.cached_profile(&player.puuid, cache).await {
-                player.profile = Some(profile);
-                if player.riot_id.is_none() {
-                    player.riot_id = riot_id;
-                }
-            }
-        }
-    }
-
-    /// Профиль игрока из кэша лобби; если его там нет — загружает один раз.
-    async fn cached_profile(&self, puuid: &str, cache: &mut LobbyCache) -> Option<(Option<RiotId>, PlayerProfile)> {
-        if puuid.is_empty() {
-            return None;
-        }
-        if !cache.profiles.contains_key(puuid) {
-            match self.player_profile(puuid).await {
-                Ok(found) => {
-                    cache.profiles.insert(puuid.to_string(), Some(found));
-                }
-                // Такого игрока нет — больше не спрашиваем.
-                Err(AppError::AccountNotFound) => {
-                    cache.profiles.insert(puuid.to_string(), None);
-                }
-                // Временная ошибка — попробуем на следующем опросе.
-                Err(e) => debug!(error = %e, "профиль игрока лобби не загрузился"),
-            }
-        }
-        let (riot_id, mut profile) = cache.profiles.get(puuid).cloned().flatten()?;
-        // Поражения чужих аккаунтов клиент скрывает — без них нет ни винрейта, ни пометки
-        // «смурф?». С API-ключом берём их из Riot API: в фоне, чтобы ожидание лимита
-        // запросов не задерживало лобби. Придут — подставятся на следующем опросе.
-        if profile.ranked.has_hidden_losses() {
-            let full = cache.full_ranks.lock().unwrap_or_else(PoisonError::into_inner).get(puuid).cloned();
-            if let Some(full) = full {
-                profile.ranked = full;
-            } else if let Some(id) = &riot_id
-                && self.riot.has_api_key()
-                && cache.ranks_requested.insert(puuid.to_string())
-            {
-                let (worker, id, puuid) = (self.clone(), id.clone(), puuid.to_string());
-                let full_ranks = Arc::clone(&cache.full_ranks);
-                tokio::spawn(async move {
-                    match worker.api_ranks_of(&id).await {
-                        Ok(ranked) => {
-                            full_ranks.lock().unwrap_or_else(PoisonError::into_inner).insert(puuid, ranked);
-                        }
-                        Err(e) => warn!(error = %e, "поражения игрока лобби из Riot API не загрузились"),
-                    }
-                });
-            }
-        }
-        Some((riot_id, profile))
-    }
-
     /// Ранги игрока с сервера клиента — через Riot API (2 запроса). Ищем по Riot ID:
     /// PUUID клиента League для Riot API не годится, там он другой.
     async fn api_ranks_of(&self, id: &RiotId) -> AppResult<RankedQueues> {
@@ -1035,9 +928,12 @@ impl Worker {
         self.riot.ranked_by_puuid(&account.puuid, region).await
     }
 
-    async fn player_profile(&self, puuid: &str) -> AppResult<(Option<RiotId>, PlayerProfile)> {
-        let summoner = self.lcu.summoner_by_puuid(puuid).await?;
-        let ranked = self.lcu.ranked_by_puuid(puuid).await?;
+    /// Riot ID, уровень, иконка и ранги игрока — из клиента League. `is_self` — это аккаунт,
+    /// в который выполнен вход.
+    async fn player_profile(&self, puuid: &str, is_self: bool) -> AppResult<(Option<RiotId>, PlayerProfile)> {
+        // try_join! отправляет оба запроса сразу и возвращает первую же ошибку.
+        let (summoner, ranked) =
+            tokio::try_join!(self.lcu.summoner_by_puuid(puuid), self.lcu.ranked_of(puuid, is_self))?;
         Ok((
             lobby::riot_id(&summoner.game_name, &summoner.tag_line),
             PlayerProfile {
@@ -1419,7 +1315,7 @@ impl Worker {
     /// После игры обновляет аккаунт, в который выполнен вход: окно покажет новые LP и игру.
     /// Клиенту нужно несколько секунд, чтобы получить LP и записать игру в историю, поэтому
     /// пробуем несколько раз, пока что-нибудь не изменится.
-    async fn refresh_after_game(self) {
+    async fn refresh_after_game(&self) {
         let LcuStatus::Connected { region, riot_id, puuid } = self.lcu.status().await else {
             return;
         };
@@ -1999,6 +1895,8 @@ impl Worker {
         }
         if saved > 0 {
             debug!(id, saved, "подробности игр сохранены в архив");
+            // В них — игроки обеих команд: кто-то из лобби теперь «уже встречался».
+            self.lobby.expire_meetings();
         }
     }
 
@@ -2446,6 +2344,8 @@ impl Worker {
             .await?;
         self.with_storage(move |s| s.set_api_key(raw.expose())).await?;
         self.riot.set_api_key(Some(key));
+        // С прежним ключом поражения игроков лобби могли не загрузиться — пробуем снова.
+        self.lobby.expire();
         info!("API-ключ сохранён");
         Ok(())
     }
@@ -2488,37 +2388,6 @@ async fn write_replacing(path: &Path, data: &[u8]) -> AppResult<()> {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
     Ok(written?)
-}
-
-/// Что наблюдатель за лобби помнит между опросами.
-#[derive(Default)]
-struct LobbyCache {
-    /// Порт и токен Riot Client (из аргументов LeagueClientUx.exe).
-    riot_client: Option<RiotClientAuth>,
-    my_puuid: Option<String>,
-    /// id чемпиона → название (на языке клиента).
-    champions: HashMap<i32, String>,
-    /// PUUID → (Riot ID, профиль); `None` — игрок не найден.
-    profiles: HashMap<String, Option<(Option<RiotId>, PlayerProfile)>>,
-    /// Команда из последнего выбора чемпионов — показываем её и во время игры.
-    last_team: Vec<LobbyPlayer>,
-    /// На прошлом опросе шла игра.
-    game_running: bool,
-    /// Игра, которая сейчас идёт (узнаём один раз за игру).
-    live: Option<LiveGame>,
-    /// Команда противника в идущей игре.
-    enemies: Vec<EnemyPlayer>,
-    /// Riot ID (в нижнем регистре) → прошлые игры с ним; `None` — не встречались.
-    meetings: HashMap<String, Option<Encounters>>,
-    /// Игра только что закончилась — пора обновить аккаунт (забирает `watch_lobby`).
-    game_ended: bool,
-    /// Ранги с поражениями из Riot API (по PUUID клиента): их приносят фоновые задачи.
-    full_ranks: Arc<Mutex<HashMap<String, RankedQueues>>>,
-    /// Для кого такие ранги уже запросили.
-    ranks_requested: HashSet<String>,
-    /// Состояние с последнего удачного опроса и сколько ошибок подряд было после него.
-    last_state: Option<LobbyState>,
-    failures: u32,
 }
 
 /// Что `watch_clash` помнит между опросами (сбрасывается при смене турнира).

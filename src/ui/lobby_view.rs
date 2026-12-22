@@ -1,29 +1,48 @@
-//! Вкладка «Лобби» в стиле терминала: ваша группа, команда в выборе чемпионов и в игре —
-//! таблицей с рангами. Щелчок по строке — профиль игрока на op.gg; клавиши `c` —
-//! скопировать ники, `o` — мультипоиск op.gg (они же — подсказки в нижней строке окна).
+//! Вкладка «Лобби» в стиле терминала: ваша группа, команда в выборе чемпионов, а в игре —
+//! обе команды. Щелчок по строке — профиль игрока на op.gg; клавиши `c` — скопировать
+//! ники, `o` — мультипоиск op.gg (они же — подсказки в нижней строке окна).
+//!
+//! Таблица у обеих команд одна и та же: ранг очереди, в которую играют, игры на выбранном
+//! чемпионе, последние 20 игр и где игрок обычно играет. Второй ранг, уровень и пояснения —
+//! в подсказке при наведении на строку.
 //!
 //! Пометки после ника: «↺3» — вы уже играли с ним (или против него) 3 раза, по архиву игр
-//! всех ваших аккаунтов; «смурф?» — низкий уровень и много побед в solo/duo. Подробности —
-//! в подсказке при наведении на строку. Противники, которые, похоже, играют вместе (общие
-//! игры за одну команду в истории), подкрашены цветом своей пати; порядок строк не меняется.
-//! Пока лобби нет — расписание турниров Clash.
+//! всех ваших аккаунтов; «смурф?» — низкий уровень и много побед в solo/duo. Игроки одной
+//! команды, которые, похоже, пришли вместе (общие игры в истории), подкрашены цветом своей
+//! пати; порядок строк — по линиям. Пока лобби нет — расписание турниров Clash.
 
-use eframe::egui::{self, Align, Color32, CursorIcon, Layout, Rect, RichText, Sense, Stroke, pos2, vec2};
+use std::sync::Arc;
+
+use eframe::egui::text::TextWrapping;
+use eframe::egui::{self, Align, Color32, CursorIcon, Galley, Layout, Rect, RichText, Sense, Stroke, pos2, vec2};
 
 use crate::clash::ClashDay;
-use crate::lobby::{self, Encounters, EnemyPlayer, LobbyPhase, LobbyPlayer, LobbyState, MetGame, RecentForm};
+use crate::history::{self, Queue};
+use crate::lobby::{
+    self, Encounters, Habits, Loaded, LobbyPhase, LobbyPlayer, LobbyState, MetGame, PlayHistory, Position, RecentForm,
+    TeamSummary,
+};
 use crate::riot::{RankedStats, Region, RiotId};
 use crate::storage::unix_now;
 use crate::ui::format;
 use crate::ui::terminal::{self, FONT, ROW_HEIGHT, job};
 use crate::ui::theme::{self, white};
 
-/// Ширины колонок: позиция, игрок, чемпион, solo/duo, flex; дальше — уровень.
-const COLUMNS: [f32; 5] = [96.0, 240.0, 110.0, 230.0, 230.0];
-const HEADERS: [&str; 6] = ["поз", "игрок", "чемпион", "solo/duo 5×5", "flex 5×5", "ур."];
-/// Противники: позиция, игрок, чемпион, solo/duo, игры на этом чемпионе; дальше — форма.
-const ENEMY_COLUMNS: [f32; 5] = [96.0, 220.0, 110.0, 230.0, 150.0];
-const ENEMY_HEADERS: [&str; 6] = ["поз", "игрок", "чемпион", "solo/duo 5×5", "на чемпионе", "последние игры"];
+/// Ширины колонок в просторном и в узком окне: позиция, игрок, чемпион, ранг, «на
+/// чемпионе», «последние игры». Остаток — «обычно играет» (см. [`columns`]).
+const ROOMY: [f32; 6] = [84.0, 262.0, 114.0, 246.0, 112.0, 206.0];
+const TIGHT: [f32; 6] = [80.0, 190.0, 104.0, 226.0, 104.0, 190.0];
+/// Меньше этого для «обычно играет» не хватит: колонка уходит в подсказку.
+const USUAL_WIDTH: f32 = 300.0;
+/// Отступ строк слева: под ним полоска пати или «это вы».
+const INSET: f32 = 10.0;
+/// Промежуток между колонками.
+const CELL_GAP: f32 = 8.0;
+/// Номер колонки с ником: она рисуется особо (см. [`name_cell`]).
+const NAME_COLUMN: usize = 1;
+
+/// Кусочек строки: текст и его цвет.
+type Part = (String, Color32);
 
 /// Riot ID для `c` / `o`: противники, если идёт игра и они известны, иначе игроки лобби.
 pub fn riot_ids(state: &LobbyState) -> Vec<RiotId> {
@@ -57,6 +76,17 @@ pub fn open_multisearch(ctx: &egui::Context, state: &LobbyState, region: Option<
     }
 }
 
+/// Что одинаково для всех строк таблицы.
+#[derive(Clone, Copy)]
+struct View {
+    /// Чей ранг в колонке: очереди, в которую играют.
+    queue: Queue,
+    /// Идёт выбор чемпионов: пустой чемпион — «не выбран».
+    picking: bool,
+    /// Сервер клиента League — для ссылок на op.gg.
+    region: Option<Region>,
+}
+
 /// Рисует вкладку. `region` — сервер клиента League (для ссылок на op.gg), `schedule` —
 /// ближайшие дни Clash (показываются, пока лобби нет), `auto_accept` — галочка
 /// «автопринятие» в шапке (окно само сохраняет её, если она изменилась).
@@ -83,22 +113,26 @@ pub fn show(
         }
         return LobbyAction::None;
     }
+    let view = View {
+        queue: state.rank_queue(),
+        picking: state.phase == LobbyPhase::ChampSelect,
+        region,
+    };
     let mut action = LobbyAction::None;
     egui::ScrollArea::vertical()
         .id_salt("lobby_page")
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            let both = !state.players.is_empty() && !state.enemies.is_empty();
             if !state.enemies.is_empty() {
-                section_title(ui, "противники", theme::RED_TEXT);
-                enemy_table(ui, &state.enemies, region, &mut action);
+                team_table(ui, "противники", theme::RED_TEXT, &state.enemies, view, &mut action);
                 ui.add_space(14.0);
             }
             if !state.players.is_empty() {
-                if both {
-                    section_title(ui, "ваша команда", theme::ACCENT_TEXT);
-                }
-                table(ui, state, region, &mut action);
+                let title = match state.phase {
+                    LobbyPhase::Party | LobbyPhase::Queue => "ваша группа",
+                    _ => "ваша команда",
+                };
+                team_table(ui, title, theme::ACCENT_TEXT, &state.players, view, &mut action);
             }
         });
     action
@@ -113,61 +147,157 @@ pub enum LobbyAction {
     OpenMatch(Box<MetGame>),
 }
 
-fn section_title(ui: &mut egui::Ui, title: &str, color: Color32) {
-    ui.label(RichText::new(title).font(theme::mono(12.5)).color(color));
+/// Команда: заголовок со средними, шапка таблицы и строки.
+fn team_table(
+    ui: &mut egui::Ui,
+    title: &str,
+    color: Color32,
+    team: &[LobbyPlayer],
+    view: View,
+    action: &mut LobbyAction,
+) {
+    let font = theme::mono(12.5);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        ui.label(RichText::new(title).font(font.clone()).color(color));
+        if let Some(text) = summary_text(TeamSummary::of(team, view.queue)) {
+            ui.label(RichText::new(text).font(font).color(theme::TEXT_MUTED));
+        }
+    });
     ui.add_space(4.0);
+
+    let columns = columns(ui.available_width());
+    table_head(ui, view.queue, &columns);
+    ui.push_id(title, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for player in team {
+            let smurf = (!player.is_self).then(|| lobby::smurf_hint(player.profile.ready())).flatten();
+            let tip = Tip {
+                facts: facts(player, view.queue),
+                notes: notes(player, smurf.as_deref()),
+            };
+            let (rect, hovered) = link_row(ui, player, &tip, view.region, action);
+            row(ui, rect, player, smurf.is_some(), hovered, view, &columns);
+        }
+    });
+}
+
+/// «в среднем изумруд IV · 54% побед в последних играх»; `None` — сказать пока нечего.
+fn summary_text(summary: TeamSummary) -> Option<String> {
+    let rank = summary.rank.map(|value| match history::division_at(value) {
+        // Римские цифры — большими буквами, как и в самой таблице.
+        (tier, Some(division)) => format!("{} {}", tier.label_ru().to_lowercase(), division.roman()),
+        (tier, None) => tier.label_ru().to_lowercase(),
+    });
+    let winrate = summary.winrate.map(|wr| format!("{wr}% побед в последних играх"));
+    let parts: Vec<String> = rank.into_iter().chain(winrate).collect();
+    (!parts.is_empty()).then(|| format!("в среднем {}", parts.join(" · ")))
+}
+
+/// Ширины колонок таблицы шириной `available`. Их семь, если есть место для «обычно
+/// играет», иначе шесть — и остаток достаётся «последним играм».
+fn columns(available: f32) -> Vec<f32> {
+    let room = available - INSET;
+    let (tight, roomy) = (TIGHT.iter().sum::<f32>(), ROOMY.iter().sum::<f32>());
+    // 0 — узкое окно, 1 — просторное, между ними — плавно.
+    let share = ((room - tight) / (roomy - tight)).clamp(0.0, 1.0);
+    let mut widths: Vec<f32> = TIGHT.iter().zip(ROOMY).map(|(narrow, wide)| narrow + (wide - narrow) * share).collect();
+    let rest = room - widths.iter().sum::<f32>();
+    if rest >= USUAL_WIDTH {
+        widths.push(rest);
+    } else if let Some(last) = widths.last_mut() {
+        *last += rest;
+    }
+    widths
 }
 
 /// Шапка таблицы: названия колонок и черта под ними.
-/// `inset` — отступ слева (у противников под ним полоска пати).
-fn table_head(ui: &mut egui::Ui, headers: &[&str], columns: &[f32], inset: f32) {
+fn table_head(ui: &mut egui::Ui, queue: Queue, columns: &[f32]) {
+    let rank = queue.label().to_lowercase();
+    let titles = ["поз", "игрок", "чемпион", rank.as_str(), "на чемпионе", "последние игры", "обычно играет"];
     let font = theme::mono(FONT);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     let painter = ui.painter();
-    let mut x = head.left() + inset;
-    for (index, title) in headers.iter().enumerate() {
-        painter.text(pos2(x, head.center().y), egui::Align2::LEFT_CENTER, *title, font.clone(), theme::TEXT_HINT);
-        x += columns.get(index).copied().unwrap_or(0.0);
+    let mut x = head.left() + INSET;
+    for (title, width) in titles.into_iter().zip(columns) {
+        painter.text(pos2(x, head.center().y), egui::Align2::LEFT_CENTER, title, font.clone(), theme::TEXT_HINT);
+        x += width;
     }
     painter.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, theme::BORDER));
     ui.add_space(4.0);
 }
 
-/// Строка таблицы, по которой можно щёлкнуть. `notes` — пояснения к пометкам (смурф и
-/// т. п.) для подсказки. Если вы уже играли с ним — при наведении таблица общих игр,
-/// по щелчку она же в меню: щелчок по игре открывает «Подробности игры», внизу — op.gg.
-/// Без общих игр щелчок сразу открывает op.gg. Возвращает (место строки, наведена ли).
+/// Подсказка строки.
+struct Tip {
+    /// То, что не поместилось в таблицу: («уровень», «187»).
+    facts: Vec<(String, String)>,
+    /// Пояснения к пометкам.
+    notes: Vec<String>,
+}
+
+impl Tip {
+    fn is_empty(&self) -> bool {
+        self.facts.is_empty() && self.notes.is_empty()
+    }
+
+    fn show_facts(&self, ui: &mut egui::Ui) {
+        let font = theme::mono(11.5);
+        for (name, value) in &self.facts {
+            let name = format!("{name}  ");
+            ui.label(job(&[(&name, theme::TEXT_MUTED), (value, theme::TEXT)], &font));
+        }
+    }
+
+    fn show_notes(&self, ui: &mut egui::Ui) {
+        for note in &self.notes {
+            ui.add_space(6.0);
+            ui.label(RichText::new(note).font(theme::mono(11.5)).color(theme::AMBER_TEXT));
+        }
+    }
+}
+
+/// Последняя строка подсказки: что сделает щелчок.
+fn click_hint(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(text).font(theme::mono(11.0)).color(theme::TEXT_HINT));
+}
+
+/// Строка таблицы, по которой можно щёлкнуть. Если вы уже играли с этим игроком — при
+/// наведении таблица общих игр, по щелчку она же в меню: щелчок по игре открывает
+/// «Подробности игры», внизу — op.gg. Без общих игр щелчок сразу открывает op.gg.
+/// Возвращает (место строки, наведена ли).
 fn link_row(
     ui: &mut egui::Ui,
+    player: &LobbyPlayer,
+    tip: &Tip,
     region: Option<Region>,
-    riot_id: Option<&RiotId>,
-    notes: &[String],
-    met: Option<&Encounters>,
     action: &mut LobbyAction,
 ) -> (Rect, bool) {
-    let link = match (region, riot_id) {
+    let link = match (region, &player.riot_id) {
         (Some(region), Some(id)) => Some(lobby::opgg_profile_url(region, id)),
         _ => None,
     };
-    let met = met.filter(|m| !m.recent.is_empty());
+    let met = player.met.as_ref().filter(|m| !m.recent.is_empty());
     let sense = if link.is_some() || met.is_some() { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), sense);
-    let hint = notes.join("\n\n");
 
     let Some(met) = met else {
-        // Общих игр нет: обычная подсказка, щелчок — профиль на op.gg.
+        // Общих игр нет: щелчок — сразу профиль на op.gg.
+        let mut response = response;
+        if link.is_some() || !tip.is_empty() {
+            response = response.on_hover_ui(|ui| {
+                ui.set_max_width(ui.spacing().tooltip_width);
+                tip.show_facts(ui);
+                tip.show_notes(ui);
+                if link.is_some() {
+                    click_hint(ui, "щелчок — профиль на op.gg");
+                }
+            });
+        }
         let Some(url) = link else {
-            if !hint.is_empty() {
-                response.on_hover_text(hint);
-            }
             return (rect, false);
         };
-        let hint = if hint.is_empty() {
-            "Щелчок — профиль на op.gg".to_string()
-        } else {
-            format!("{hint}\n\nЩелчок — профиль на op.gg")
-        };
-        let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
+        let response = response.on_hover_cursor(CursorIcon::PointingHand);
         if response.clicked() {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             *action = LobbyAction::OpenedProfile;
@@ -182,17 +312,11 @@ fn link_row(
     if !open {
         response = response.on_hover_ui(|ui| {
             ui.set_width(MET_WIDTH);
+            tip.show_facts(ui);
+            ui.add_space(8.0);
             met_panel(ui, met, now, false);
-            for note in notes {
-                ui.add_space(6.0);
-                ui.label(RichText::new(note).font(theme::mono(11.5)).color(theme::AMBER_TEXT));
-            }
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("щелчок — выбрать игру и открыть подробности")
-                    .font(theme::mono(11.0))
-                    .color(theme::TEXT_HINT),
-            );
+            tip.show_notes(ui);
+            click_hint(ui, "щелчок — выбрать игру и открыть подробности");
         });
     }
     let hovered = response.hovered();
@@ -227,7 +351,9 @@ const MET_WIDTH: f32 = 770.0;
 /// Цветная полоска слева и отступ после неё.
 const MET_BAR: f32 = 12.0;
 /// Колонки: когда, исход, сторона, он, вы, аккаунт; дальше — режим.
-const MET_COLUMNS: [f32; 6] = [84.0, 80.0, 62.0, 118.0, 164.0, 140.0];
+const MET_COLUMNS: [f32; 6] = [84.0, 72.0, 56.0, 112.0, 164.0, 140.0];
+/// Просвет между колонками.
+const MET_GAP: f32 = 6.0;
 const MET_HEADERS: [&str; 7] = ["когда", "исход", "", "он на", "вы на", "ваш аккаунт", "режим"];
 const MET_ROW_HEIGHT: f32 = 24.0;
 
@@ -315,7 +441,7 @@ fn met_row(ui: &egui::Ui, rect: Rect, game: &MetGame, now: i64, hovered: bool) {
     for (index, parts) in cells.iter().enumerate() {
         let width = MET_COLUMNS.get(index).copied().unwrap_or(rect.right() - x);
         // Длинный ник или название режима обрезаем по своей колонке.
-        let clip = Rect::from_x_y_ranges(x..=(x + width - 6.0), rect.y_range());
+        let clip = Rect::from_x_y_ranges(x..=(x + width - MET_GAP), rect.y_range());
         let parts: Vec<(&str, Color32)> = parts.iter().map(|(t, c)| (t.as_str(), *c)).collect();
         let cell_painter = painter.with_clip_rect(clip);
         let galley = cell_painter.layout_job(job(&parts, &font));
@@ -324,23 +450,6 @@ fn met_row(ui: &egui::Ui, rect: Rect, game: &MetGame, now: i64, hovered: bool) {
     }
 }
 
-/// Таблица противников.
-fn enemy_table(ui: &mut egui::Ui, enemies: &[EnemyPlayer], region: Option<Region>, action: &mut LobbyAction) {
-    table_head(ui, &ENEMY_HEADERS, &ENEMY_COLUMNS, PREMADE_INSET);
-    ui.push_id("lobby_enemies", |ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for enemy in enemies {
-            let smurf = lobby::smurf_hint(enemy.profile.as_ref());
-            let mut notes = notes(enemy.met.as_ref(), smurf.as_deref());
-            notes.extend(enemy.premade.as_ref().map(premade_note));
-            let (rect, hovered) = link_row(ui, region, enemy.riot_id.as_ref(), &notes, enemy.met.as_ref(), action);
-            enemy_row(ui, rect, enemy, smurf.is_some(), hovered);
-        }
-    });
-}
-
-/// Отступ слева у строк противников: под ним полоска пати.
-const PREMADE_INSET: f32 = 10.0;
 /// Цвета пати в команде (в одной команде больше двух пати не бывает).
 const PREMADE_COLORS: [Color32; 2] = [Color32::from_rgb(0x5C, 0xC8, 0xE0), Color32::from_rgb(0xC0, 0x8B, 0xF0)];
 
@@ -359,23 +468,65 @@ fn premade_note(premade: &lobby::Premade) -> String {
     )
 }
 
-/// Пояснения к пометкам строки — для подсказки при наведении.
-fn notes(met: Option<&Encounters>, smurf: Option<&str>) -> Vec<String> {
+/// То, чего нет в таблице: ранг второй очереди, уровень, линии и любимые чемпионы.
+fn facts(player: &LobbyPlayer, queue: Queue) -> Vec<(String, String)> {
+    let mut facts = Vec::new();
+    if let Some(profile) = player.profile.ready() {
+        let other = queue.other();
+        facts.push((other.label().to_lowercase(), rank_cell(Some(other.stats(&profile.ranked))).0));
+        facts.push(("уровень".to_string(), profile.summoner_level.to_string()));
+    }
+    if let Some(PlayHistory { habits, .. }) = player.history.ready() {
+        let list = |items: Vec<String>| items.join(" · ");
+        if !habits.lanes.is_empty() {
+            let lanes = habits.lanes.iter().map(|(lane, games)| format!("{} {games}", lane_name(*lane)));
+            facts.push(("линии".to_string(), list(lanes.collect())));
+        }
+        if !habits.champions.is_empty() {
+            let champions = habits.champions.iter().map(|(name, games)| format!("{} {games}", name.to_lowercase()));
+            facts.push(("чаще всего".to_string(), list(champions.collect())));
+        }
+    }
+    facts
+}
+
+/// Пояснения к пометкам строки.
+fn notes(player: &LobbyPlayer, smurf: Option<&str>) -> Vec<String> {
     let mut notes = Vec::new();
     // С общими играми встречи показывает таблица (см. `met_panel`), без них — текст.
-    if let Some(met) = met.filter(|m| m.recent.is_empty()) {
+    if let Some(met) = player.met.as_ref().filter(|m| m.recent.is_empty()) {
         notes.push(met.describe(unix_now()));
     }
     if let Some(smurf) = smurf {
         notes.push(format!("{smurf} Это только догадка по цифрам."));
     }
+    notes.extend(player.premade.as_ref().map(premade_note));
+    if let Some(PlayHistory { habits, .. }) = player.history.ready()
+        && let (Some(usual), Some(now)) = (habits.lane(), player.position)
+        && habits.off_lane(Some(now))
+    {
+        notes.push(format!(
+            "Сейчас на линии «{}», хотя обычно играет «{}»: {} из {} последних игр.",
+            lane_name(now),
+            lane_name(usual),
+            habits.games_on(usual),
+            habits.lane_games()
+        ));
+    }
     notes
 }
 
-/// Пометки после ника: « ↺3», « смурф?».
-fn marks(met: Option<&Encounters>, smurf: bool) -> Vec<(String, Color32)> {
+fn lane_name(lane: Position) -> String {
+    lane.label().to_lowercase()
+}
+
+/// Пометки после ника: « (вы)», « ↺3», « смурф?».
+fn marks(player: &LobbyPlayer, smurf: bool) -> Vec<Part> {
     let mut marks = Vec::new();
-    if let Some(met) = met {
+    if player.is_self {
+        marks.push((" (вы)".to_string(), theme::ACCENT_TEXT));
+    }
+    if let Some(met) = &player.met {
         marks.push((format!(" {}", met.mark()), theme::AMBER_TEXT));
     }
     if smurf {
@@ -384,27 +535,86 @@ fn marks(met: Option<&Encounters>, smurf: bool) -> Vec<(String, Color32)> {
     marks
 }
 
-/// «3 игры · 67%»; ни одной игры на нём среди последних — «0 из 20» (возможно, первая).
-pub(crate) fn champion_form(form: Option<&RecentForm>) -> (String, Color32) {
-    match form {
-        None => ("…".into(), theme::TEXT_HINT),
-        Some(f) if f.games == 0 => ("нет игр".into(), theme::TEXT_HINT),
-        Some(f) if f.champion_games == 0 => (format!("0 из {}", f.games), theme::AMBER_TEXT),
-        Some(f) => {
-            let wr = f.champion_wins * 100 / f.champion_games;
-            let color = if f.champion_games * 4 >= f.games { theme::ACCENT_TEXT } else { theme::TEXT };
-            (format!("{} · {wr}%", lobby::games_count(f.champion_games)), color)
+/// Кусочки строки → разметка для рисования.
+fn colored(parts: &[Part]) -> egui::text::LayoutJob {
+    let parts: Vec<(&str, Color32)> = parts.iter().map(|(text, color)| (text.as_str(), *color)).collect();
+    job(&parts, &theme::mono(FONT))
+}
+
+fn hint(text: &str) -> Vec<Part> {
+    vec![(text.to_string(), theme::TEXT_HINT)]
+}
+
+/// Ник и пометки после него. Не помещаются вместе — сокращается ник: пометки важнее.
+fn name_cell(painter: &egui::Painter, player: &LobbyPlayer, smurf: bool, width: f32) -> [Arc<Galley>; 2] {
+    let nick = match &player.riot_id {
+        Some(id) => vec![
+            (id.game_name.clone(), theme::TEXT),
+            (format!("#{}", id.tag_line), theme::TEXT_MUTED),
+        ],
+        None if player.puuid.is_empty() => hint("скрытый игрок"),
+        None if player.profile.is_waiting() => hint("загружаю…"),
+        None => hint("ник неизвестен"),
+    };
+    let marks = painter.layout_job(colored(&marks(player, smurf)));
+    let mut nick = colored(&nick);
+    nick.wrap = TextWrapping::truncate_at_width((width - marks.size().x).max(CELL_GAP));
+    [painter.layout_job(nick), marks]
+}
+
+/// Ранг очереди, в которую играют. Если в ней ранга нет — приглушённо ранг другой:
+/// «solo: платина I 40lp».
+fn queue_rank(player: &LobbyPlayer, queue: Queue) -> Vec<Part> {
+    let profile = match &player.profile {
+        _ if player.puuid.is_empty() => return hint("—"),
+        Loaded::Waiting => return hint("…"),
+        Loaded::Failed => return hint("нет данных"),
+        Loaded::Ready(profile) => profile,
+    };
+    vec![match lobby::shown_rank(&profile.ranked, queue) {
+        Some((shown, stats)) if shown != queue => {
+            (format!("{}: {}", shown.key(), terminal::rank_text(stats)), theme::TEXT_MUTED)
         }
+        found => rank_cell(Some(found.map(|(_, stats)| stats))),
+    }]
+}
+
+/// Игры на чемпионе, которого он взял: «3 игры · 67%».
+fn on_champion(player: &LobbyPlayer) -> Vec<Part> {
+    match &player.history {
+        _ if player.hidden || player.champion_id <= 0 => hint("—"),
+        Loaded::Waiting => hint("…"),
+        Loaded::Failed => hint("нет данных"),
+        Loaded::Ready(history) => vec![champion_form(&history.form)],
+    }
+}
+
+/// «3 игры · 67%»; ни одной игры на нём среди последних — «0 из 20» (возможно, первая).
+fn champion_form(form: &RecentForm) -> Part {
+    if form.games == 0 {
+        return ("нет игр".into(), theme::TEXT_HINT);
+    }
+    let Some(wr) = form.champion_winrate() else {
+        return (format!("0 из {}", form.games), theme::AMBER_TEXT);
+    };
+    let color = if form.champion_games * 4 >= form.games { theme::ACCENT_TEXT } else { theme::TEXT };
+    (format!("{} · {wr}%", lobby::games_count(form.champion_games)), color)
+}
+
+/// Последние игры: «55% из 20 · kda 3.1 · ▲3».
+fn last_games(player: &LobbyPlayer) -> Vec<Part> {
+    match &player.history {
+        _ if player.hidden || player.puuid.is_empty() => hint("—"),
+        Loaded::Waiting => hint("загружаю…"),
+        Loaded::Failed => hint("—"),
+        Loaded::Ready(history) => recent_form(&history.form),
     }
 }
 
 /// «55% из 20 · kda 3.1 · ▲3».
-pub(crate) fn recent_form(form: Option<&RecentForm>) -> Vec<(String, Color32)> {
-    let Some(f) = form else {
-        return vec![("загружаю…".into(), theme::TEXT_HINT)];
-    };
-    let Some(wr) = f.winrate() else {
-        return vec![("—".into(), theme::TEXT_HINT)];
+fn recent_form(form: &RecentForm) -> Vec<Part> {
+    let Some(wr) = form.winrate() else {
+        return hint("—");
     };
     let wr_color = match wr {
         60.. => theme::GREEN_TEXT,
@@ -413,61 +623,92 @@ pub(crate) fn recent_form(form: Option<&RecentForm>) -> Vec<(String, Color32)> {
     };
     let mut parts = vec![
         (format!("{wr}%"), wr_color),
-        (format!(" из {} · kda {:.1}", f.games, f.kda()), theme::TEXT_MUTED),
+        (format!(" из {} · kda {:.1}", form.games, form.kda()), theme::TEXT_MUTED),
     ];
-    match f.streak {
-        3.. => parts.push((format!(" · ▲{}", f.streak), theme::GREEN_TEXT)),
-        ..=-3 => parts.push((format!(" · ▼{}", -f.streak), theme::RED_TEXT)),
+    match form.streak {
+        3.. => parts.push((format!(" · ▲{}", form.streak), theme::GREEN_TEXT)),
+        ..=-3 => parts.push((format!(" · ▼{}", -form.streak), theme::RED_TEXT)),
         _ => {}
     }
     parts
 }
 
-/// Строка противника: «бот  ник#тег  джинкс  алмаз II 64lp · 52% из 230  3 игры · 67%  55% из 20 …».
-fn enemy_row(ui: &egui::Ui, rect: Rect, enemy: &EnemyPlayer, smurf: bool, hovered: bool) {
+/// Где и на ком обычно играет — по последним играм.
+fn usual(player: &LobbyPlayer) -> Vec<Part> {
+    match &player.history {
+        _ if player.hidden || player.puuid.is_empty() => hint("—"),
+        Loaded::Waiting => hint("…"),
+        Loaded::Ready(history) if history.form.games > 0 => habits_text(&history.habits, player.position),
+        Loaded::Ready(_) | Loaded::Failed => hint("—"),
+    }
+}
+
+/// «топ · гарен 8 · дариус 5 · камилла 3». Линия янтарная, если сейчас игрок не на своей.
+fn habits_text(habits: &Habits, now: Option<Position>) -> Vec<Part> {
+    let mut parts = Vec::new();
+    if let Some(lane) = habits.lane() {
+        let color = if habits.off_lane(now) { theme::AMBER_TEXT } else { theme::TEXT_MUTED };
+        parts.push((lane_name(lane), color));
+    }
+    let dot = |parts: &[Part]| if parts.is_empty() { "" } else { " · " };
+    for (name, games) in &habits.champions {
+        parts.push((format!("{}{} ", dot(&parts), name.to_lowercase()), theme::TEXT_MUTED));
+        parts.push((games.to_string(), theme::TEXT_HINT));
+    }
+    if habits.champions.is_empty() {
+        parts.push((format!("{}разные чемпионы", dot(&parts)), theme::TEXT_MUTED));
+    }
+    parts
+}
+
+/// Строка игрока: «бот  ник#тег ↺3  джинкс  алмаз II 64lp · 52% из 230  3 игры · 67%  …».
+fn row(ui: &egui::Ui, rect: Rect, player: &LobbyPlayer, smurf: bool, hovered: bool, view: View, columns: &[f32]) {
     let painter = ui.painter_at(rect);
-    // Пати: строка подкрашена цветом группы, слева — полоска того же цвета.
-    if let Some(premade) = &enemy.premade {
-        let color = PREMADE_COLORS[premade.group % PREMADE_COLORS.len()];
+    // Пати: строка подкрашена цветом группы, слева — полоска того же цвета. У вас, если вы
+    // не в пати, — своя янтарная полоска.
+    let premade = player.premade.as_ref().map(|p| PREMADE_COLORS[p.group % PREMADE_COLORS.len()]);
+    if let Some(color) = premade {
         painter.rect_filled(rect, 0, theme::alpha(color, 20));
+    }
+    if let Some(color) = premade.or(player.is_self.then_some(theme::ACCENT)) {
         painter.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 0, color);
     }
     if hovered {
         painter.rect_filled(rect, 0, white(7));
     }
-    let font = theme::mono(FONT);
-    let ranked = enemy.profile.as_ref().map(|p| &p.ranked);
-    let (solo, solo_color) = rank_cell(ranked.map(|r| r.solo.as_ref()));
-    let position = enemy.position.map(|p| p.label().to_lowercase()).unwrap_or_else(|| "—".into());
-    let champion = enemy.champion.as_deref().map(str::to_lowercase).unwrap_or_else(|| "—".into());
-    let (on_champion, on_champion_color) = champion_form(enemy.form.as_ref());
-    let form = recent_form(enemy.form.as_ref());
-    let form: Vec<(&str, Color32)> = form.iter().map(|(t, c)| (t.as_str(), *c)).collect();
-    let mut name = match &enemy.riot_id {
-        Some(id) => vec![
-            (id.game_name.clone(), theme::TEXT),
-            (format!("#{}", id.tag_line), theme::TEXT_MUTED),
-        ],
-        None => vec![("загружаю…".into(), theme::TEXT_HINT)],
-    };
-    name.extend(marks(enemy.met.as_ref(), smurf));
-    let name: Vec<(&str, Color32)> = name.iter().map(|(t, c)| (t.as_str(), *c)).collect();
 
-    let cells = [
-        job(&[(&position, theme::TEXT_MUTED)], &font),
-        job(&name, &font),
-        job(&[(&champion, theme::TEXT)], &font),
-        job(&[(&solo, solo_color)], &font),
-        job(&[(&on_champion, on_champion_color)], &font),
-        job(&form, &font),
+    let champion = match &player.champion {
+        Some(name) => vec![(name.to_lowercase(), theme::TEXT)],
+        // Кого клиент скрывает, те могли уже и выбрать: мы не знаем, на каком они месте.
+        None if view.picking && player.cell_id.is_some() => hint("не выбран"),
+        None => hint("—"),
+    };
+    let cells: [Vec<Part>; 7] = [
+        vec![(player.position.map_or_else(|| "—".to_string(), lane_name), theme::TEXT_MUTED)],
+        Vec::new(), // ник — см. ниже
+        champion,
+        queue_rank(player, view.queue),
+        on_champion(player),
+        last_games(player),
+        usual(player),
     ];
-    let mut x = rect.left() + PREMADE_INSET;
-    for (index, mut cell) in cells.into_iter().enumerate() {
-        let width = ENEMY_COLUMNS.get(index).copied().unwrap_or(rect.right() - x) - 8.0;
-        cell.wrap = egui::text::TextWrapping::truncate_at_width(width.max(8.0));
-        let galley = painter.layout_job(cell);
-        painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, theme::TEXT);
-        x += ENEMY_COLUMNS.get(index).copied().unwrap_or(0.0);
+    let mut left = rect.left() + INSET;
+    for (index, (cell, width)) in cells.iter().zip(columns).enumerate() {
+        let room = (width - CELL_GAP).max(CELL_GAP);
+        let draw = |x: f32, galley: Arc<Galley>| {
+            let end = x + galley.size().x;
+            painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, theme::TEXT);
+            end
+        };
+        if index == NAME_COLUMN {
+            let [nick, marks] = name_cell(&painter, player, smurf, room);
+            draw(draw(left, nick), marks);
+        } else {
+            let mut cell = colored(cell);
+            cell.wrap = TextWrapping::truncate_at_width(room);
+            draw(left, painter.layout_job(cell));
+        }
+        left += width;
     }
 }
 
@@ -477,23 +718,23 @@ fn header(ui: &mut egui::Ui, state: &LobbyState, found: usize, auto_accept: &mut
         LobbyPhase::NoClient => (None, "клиент League не запущен"),
         LobbyPhase::Idle => (None, "вы не в лобби"),
         LobbyPhase::Party => (Some("группа"), "игроки, которые сейчас с вами в группе"),
-        LobbyPhase::Queue => (Some("поиск игры"), "ваша группа"),
+        LobbyPhase::Queue => (Some("поиск игры"), "клиент подбирает игру вашей группе"),
         LobbyPhase::ChampSelect => (
             Some("выбор чемпионов"),
-            if found >= state.players.len() && found > 0 {
-                "союзники определены"
-            } else {
+            if found < state.players.len() || found == 0 {
                 "ищу имена союзников…"
+            } else if state.players.iter().any(|p| p.hidden) {
+                "союзники определены; их чемпионы, линии и последние игры появятся на экране загрузки"
+            } else {
+                "союзники определены"
             },
         ),
         LobbyPhase::InGame => (
             Some("игра идёт"),
-            if !state.enemies.is_empty() {
-                "противники: ранг, игры на этом чемпионе и форма по последним 20 играм"
-            } else if state.players.is_empty() {
+            if state.players.is_empty() && state.enemies.is_empty() {
                 "клиент League в игре"
             } else {
-                "ваша команда"
+                "ранг, игры на этом чемпионе, форма и привычки — по последним 20 играм"
             },
         ),
     };
@@ -535,8 +776,8 @@ fn empty_state(ui: &mut egui::Ui, phase: LobbyPhase) {
             "●",
             theme::ACCENT_TEXT,
             "идёт игра",
-            "Союзники с рангами показываются во время выбора чемпионов. \
-             После игры здесь появится следующее лобби.",
+            "Клиент ещё не назвал игроков обеих команд. В некоторых режимах он их и не \
+             называет — тогда здесь появится уже следующее лобби.",
         ),
         _ => (
             "·",
@@ -613,107 +854,229 @@ pub(crate) fn rank_cell(stats: Option<Option<&RankedStats>>) -> (String, Color32
     }
 }
 
-/// Таблица игроков.
-fn table(ui: &mut egui::Ui, state: &LobbyState, region: Option<Region>, action: &mut LobbyAction) {
-    table_head(ui, &HEADERS, &COLUMNS, 0.0);
-    ui.push_id("lobby_table", |ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for player in &state.players {
-            let smurf = (!player.is_self).then(|| lobby::smurf_hint(player.profile.as_ref())).flatten();
-            let notes = notes(player.met.as_ref(), smurf.as_deref());
-            let (rect, hovered) = link_row(ui, region, player.riot_id.as_ref(), &notes, player.met.as_ref(), action);
-            row(ui, rect, player, smurf.is_some(), hovered);
-        }
-    });
-}
-
-/// Строка игрока: «мид  quiet otter#00ex (вы)  экко  алмаз II 86lp · 52% из 230  …  469».
-fn row(ui: &egui::Ui, rect: Rect, player: &LobbyPlayer, smurf: bool, hovered: bool) {
-    let painter = ui.painter_at(rect);
-    if hovered {
-        painter.rect_filled(rect, 0, white(7));
-    }
-    let font = theme::mono(FONT);
-    let profile = player.profile.as_ref();
-    let ranked = profile.map(|p| &p.ranked);
-    let (solo, solo_color) = rank_cell(ranked.map(|r| r.solo.as_ref()));
-    let (flex, flex_color) = rank_cell(ranked.map(|r| r.flex.as_ref()));
-    let position = player.position.map(|p| p.label().to_lowercase()).unwrap_or_else(|| "—".into());
-    let champion = player
-        .champion
-        .as_deref()
-        .map(str::to_lowercase)
-        .unwrap_or_else(|| "не выбран".into());
-    let level = profile.map(|p| p.summoner_level.to_string()).unwrap_or_default();
-
-    let name = match &player.riot_id {
-        Some(id) => {
-            let mut parts = vec![
-                (id.game_name.clone(), theme::TEXT),
-                (format!("#{}", id.tag_line), theme::TEXT_MUTED),
-            ];
-            if player.is_self {
-                parts.push((" (вы)".into(), theme::ACCENT_TEXT));
-            }
-            parts.extend(marks(player.met.as_ref(), smurf));
-            parts
-        }
-        None => vec![("скрытый игрок".into(), theme::TEXT_HINT)],
-    };
-    let name: Vec<(&str, Color32)> = name.iter().map(|(t, c)| (t.as_str(), *c)).collect();
-    let champion_color = if player.champion.is_some() { theme::TEXT } else { theme::TEXT_HINT };
-
-    let cells = [
-        job(&[(&position, theme::TEXT_MUTED)], &font),
-        job(&name, &font),
-        job(&[(&champion, champion_color)], &font),
-        job(&[(&solo, solo_color)], &font),
-        job(&[(&flex, flex_color)], &font),
-        job(&[(&level, theme::TEXT_MUTED)], &font),
-    ];
-    let mut x = rect.left();
-    for (index, mut cell) in cells.into_iter().enumerate() {
-        let width = COLUMNS.get(index).copied().unwrap_or(rect.right() - x) - 8.0;
-        cell.wrap = egui::text::TextWrapping::truncate_at_width(width.max(8.0));
-        let galley = painter.layout_job(cell);
-        painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, theme::TEXT);
-        x += COLUMNS.get(index).copied().unwrap_or(0.0);
-    }
-    // «Вы» — тонкая янтарная черта слева, как метка в терминале.
-    if player.is_self {
-        ui.painter()
-            .vline(rect.left() - 6.0, rect.y_range().shrink(5.0), Stroke::new(2.0, theme::ACCENT));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lobby::{PlayerProfile, Premade};
+    use crate::riot::{Division, RankedQueues, Tier};
 
-    #[test]
-    fn marks_and_notes() {
-        let met = Encounters {
-            with: 1,
+    fn text(parts: &[Part]) -> String {
+        parts.iter().map(|(text, _)| text.as_str()).collect()
+    }
+
+    fn rank(tier: Tier, lp: i32) -> RankedStats {
+        RankedStats {
+            tier,
+            division: Division::One,
+            lp,
+            wins: 63,
+            losses: Some(55),
+        }
+    }
+
+    /// Обычный мидер с рангом только в solo/duo; сейчас он на линии `position`.
+    fn player(name: &str, position: Option<Position>) -> LobbyPlayer {
+        LobbyPlayer {
+            puuid: name.into(),
+            riot_id: RiotId::parse(&format!("{name}#RU1")).ok(),
+            position,
+            champion_id: 238,
+            champion: Some("Зед".into()),
+            profile: Loaded::Ready(PlayerProfile {
+                profile_icon_id: 1,
+                summoner_level: 187,
+                ranked: RankedQueues {
+                    solo: Some(rank(Tier::Platinum, 40)),
+                    flex: None,
+                },
+            }),
+            history: Loaded::Ready(PlayHistory {
+                form: RecentForm {
+                    games: 20,
+                    wins: 12,
+                    kills: 100,
+                    deaths: 50,
+                    assists: 70,
+                    champion_games: 8,
+                    champion_wins: 6,
+                    streak: 3,
+                },
+                habits: Habits {
+                    lanes: vec![(Position::Middle, 15), (Position::Top, 3)],
+                    champions: vec![("Зед".into(), 8), ("Акали".into(), 5)],
+                },
+                games: Vec::new(),
+            }),
+            ..LobbyPlayer::default()
+        }
+    }
+
+    fn met(with: u32) -> Encounters {
+        Encounters {
+            with,
             with_wins: 1,
             against: 2,
             last_at: unix_now(),
             last_account: "Main#RU1".into(),
             ..Encounters::default()
-        };
-        let texts: Vec<String> = marks(Some(&met), true).into_iter().map(|(t, _)| t).collect();
-        assert_eq!(texts, [" ↺3", " смурф?"]);
-        assert!(marks(None, false).is_empty());
-        let notes = notes(Some(&met), Some("Похоже на смурфа: уровень 30."));
-        assert_eq!(notes.len(), 2);
-        assert!(notes[0].contains("Main#RU1") && notes[0].contains("сегодня"), "{}", notes[0]);
+        }
     }
 
-    /// Таблицы с пометками и расписание Clash рисуются без паники.
     #[test]
-    fn page_draws_with_marks_and_schedule() {
+    fn marks_and_notes() {
+        let mut pal = player("Pal", Some(Position::Middle));
+        assert!(marks(&pal, false).is_empty() && notes(&pal, None).is_empty());
+        pal.is_self = true;
+        pal.met = Some(met(1));
+        assert_eq!(text(&marks(&pal, true)), " (вы) ↺3 смурф?");
+        let two = notes(&pal, Some("Похоже на смурфа: уровень 30."));
+        assert_eq!(two.len(), 2);
+        assert!(two[0].contains("Main#RU1") && two[0].contains("сегодня"), "{}", two[0]);
+        // Мидера поставили на бот — ещё одно пояснение.
+        pal.position = Some(Position::Bottom);
+        let off_lane = notes(&pal, None).pop().unwrap();
+        assert_eq!(off_lane, "Сейчас на линии «бот», хотя обычно играет «мид»: 15 из 18 последних игр.");
+    }
+
+    /// Ник бывает длинным, а пометок — две: сокращается ник, пометки видны целиком.
+    #[test]
+    fn long_nick_never_hides_marks() {
         let ctx = egui::Context::default();
-        let draw = |state: &LobbyState, schedule: &[ClashDay]| {
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut long = player("Шестнадцать Букв", None);
+            long.met = Some(met(10));
+            for column in [TIGHT[NAME_COLUMN], ROOMY[NAME_COLUMN]] {
+                let width = column - CELL_GAP;
+                let [nick, marks] = name_cell(ui.painter(), &long, true, width);
+                assert!(!marks.elided && marks.text() == " ↺12 смурф?");
+                assert!(nick.size().x + marks.size().x <= width + 0.5, "ширина {width}");
+            }
+            let [nick, _] = name_cell(ui.painter(), &long, true, TIGHT[NAME_COLUMN] - CELL_GAP);
+            assert!(nick.elided, "в узком окне длинный ник сокращается");
+        })
+        .drop_without_applying_deltas();
+    }
+
+    /// В таблице общих игр исход, чемпион и режим видны целиком.
+    #[test]
+    fn shared_games_fit_their_columns() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mode = MET_WIDTH - MET_BAR - MET_COLUMNS.iter().sum::<f32>();
+            for (text, column) in [
+                ("поражение", MET_COLUMNS[1]),
+                ("вместе", MET_COLUMNS[2]),
+                ("нуну и виллумп", MET_COLUMNS[3]),
+                ("ранговая соло/дуо", mode),
+                ("обычная (вслепую)", mode),
+            ] {
+                let width = ui.painter().layout_no_wrap(text.into(), theme::mono(11.5), theme::TEXT).size().x;
+                assert!(width <= column - MET_GAP, "{text}: {width} > {}", column - MET_GAP);
+            }
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn columns_fit_the_window() {
+        // Самое узкое окно, обычное, последнее без «обычно играет», первое с ним, широкое.
+        for (available, count) in [(908.0, 6), (1068.0, 6), (1333.0, 6), (1334.0, 7), (1888.0, 7)] {
+            let widths = columns(available);
+            assert_eq!(widths.len(), count, "{available}");
+            assert!((widths.iter().sum::<f32>() + INSET - available).abs() < 0.1, "{available}: {widths:?}");
+            assert!(widths.iter().zip(TIGHT).all(|(width, least)| *width >= least), "{available}: {widths:?}");
+        }
+        assert_eq!(columns(1888.0)[..6], ROOMY);
+    }
+
+    /// Пока данные грузятся — «загружаю…»; не загрузились — «нет данных», а не вечное ожидание.
+    #[test]
+    fn cells_tell_waiting_from_failed() {
+        let cells = |p: &LobbyPlayer| {
+            let cells = [queue_rank(p, Queue::Solo), on_champion(p), last_games(p), usual(p)];
+            cells.map(|cell| text(&cell)).join(" | ")
+        };
+        let mut one = player("One", Some(Position::Middle));
+        assert_eq!(
+            cells(&one),
+            "платина I 40lp · 53% из 118 | 8 игр · 75% | 60% из 20 · kda 3.4 · ▲3 | мид · зед 8 · акали 5"
+        );
+        one.history = Loaded::Waiting;
+        assert!(cells(&one).ends_with("| … | загружаю… | …"));
+        one.history = Loaded::Failed;
+        assert!(cells(&one).ends_with("| нет данных | — | —"));
+        one.history = Loaded::Ready(PlayHistory::default());
+        assert!(cells(&one).ends_with("| нет игр | — | —"));
+        one.profile = Loaded::Waiting;
+        assert!(cells(&one).starts_with("… |"));
+        one.profile = Loaded::Failed;
+        assert!(cells(&one).starts_with("нет данных |"));
+        // Скрытый союзник в выборе чемпионов: только ранг, ничего не «загружается».
+        let ally = LobbyPlayer {
+            hidden: true,
+            champion_id: 0,
+            history: Loaded::Waiting,
+            ..player("Ally", None)
+        };
+        assert_eq!(cells(&ally), "платина I 40lp · 53% из 118 | — | — | —");
+        assert_eq!(cells(&LobbyPlayer::default()), "— | — | — | —");
+    }
+
+    /// Во флексе — ранг флекса; если его нет — приглушённо solo, а подробно он в подсказке.
+    #[test]
+    fn rank_of_the_other_queue_is_marked() {
+        let solo_only = player("One", None);
+        let cell = queue_rank(&solo_only, Queue::Flex);
+        assert_eq!(cell, [("solo: платина I 40lp".to_string(), theme::TEXT_MUTED)]);
+        let shown = |queue| -> Vec<String> {
+            facts(&solo_only, queue).into_iter().map(|(name, value)| format!("{name}: {value}")).collect()
+        };
+        assert_eq!(
+            shown(Queue::Flex),
+            [
+                "solo/duo 5×5: платина I 40lp · 53% из 118",
+                "уровень: 187",
+                "линии: мид 15 · топ 3",
+                "чаще всего: зед 8 · акали 5",
+            ]
+        );
+        assert_eq!(shown(Queue::Solo)[0], "flex 5×5: без ранга");
+        assert!(facts(&LobbyPlayer::default(), Queue::Solo).is_empty());
+    }
+
+    #[test]
+    fn usual_lane_turns_amber_when_off_lane() {
+        let Loaded::Ready(history) = player("One", None).history else { unreachable!() };
+        let color = |now| habits_text(&history.habits, now)[0].1;
+        assert_eq!(color(Some(Position::Bottom)), theme::AMBER_TEXT);
+        assert_eq!(color(Some(Position::Middle)), theme::TEXT_MUTED);
+        assert_eq!(color(None), theme::TEXT_MUTED);
+        // Ни одного чемпиона дважды, линия неизвестна.
+        assert_eq!(text(&habits_text(&Habits::default(), None)), "разные чемпионы");
+    }
+
+    #[test]
+    fn summary_names_only_what_is_known() {
+        let summary = |rank, winrate| summary_text(TeamSummary { rank, winrate });
+        assert_eq!(
+            summary(Some(2010), Some(54)).as_deref(),
+            Some("в среднем изумруд IV · 54% побед в последних играх")
+        );
+        assert_eq!(summary(Some(2900), None).as_deref(), Some("в среднем мастер"));
+        assert_eq!(summary(None, Some(54)).as_deref(), Some("в среднем 54% побед в последних играх"));
+        assert_eq!(summary(None, None), None);
+    }
+
+    /// Вкладка рисуется без паники на всех этапах и при любой ширине окна.
+    #[test]
+    fn page_draws_at_every_stage() {
+        let ctx = egui::Context::default();
+        let draw = |state: &LobbyState, schedule: &[ClashDay], width: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 700.0))),
+                ..egui::RawInput::default()
+            };
+            ctx.run_ui(input, |ui| {
                 show(ui, state, Some(Region::Ru), schedule, &mut false);
             })
             .drop_without_applying_deltas();
@@ -727,31 +1090,32 @@ mod tests {
             start: now + 86_400,
             ..ClashDay::default()
         };
-        draw(&LobbyState::default(), &[day.clone(), ClashDay { registered: true, ..day }]);
-        let met = Encounters {
-            against: 1,
-            last_at: now,
-            ..Encounters::default()
-        };
-        let state = LobbyState {
-            phase: LobbyPhase::InGame,
-            players: vec![LobbyPlayer {
-                riot_id: RiotId::parse("Pal#RU1").ok(),
-                met: Some(met.clone()),
-                ..LobbyPlayer::default()
-            }],
-            enemies: vec![EnemyPlayer {
-                riot_id: RiotId::parse("Foe#RU1").ok(),
-                met: Some(met),
-                premade: Some(lobby::Premade {
-                    group: 1,
-                    mates: vec![("Mate на Ари".into(), 3)],
-                }),
-                ..EnemyPlayer::default()
-            }],
-            ..LobbyState::default()
-        };
-        draw(&state, &[]);
+        let empty = |phase| LobbyState { phase, ..LobbyState::default() };
+        draw(&empty(LobbyPhase::NoClient), &[day.clone(), ClashDay { registered: true, ..day }], 908.0);
+        draw(&empty(LobbyPhase::InGame), &[], 908.0);
+
+        let premade = |group| Some(Premade { group, mates: vec![("Mate на Ари".into(), 3)] });
+        let team = vec![
+            LobbyPlayer { is_self: true, ..player("Me", Some(Position::Bottom)) },
+            LobbyPlayer { met: Some(met(1)), premade: premade(1), ..player("Pal", Some(Position::Middle)) },
+            LobbyPlayer { history: Loaded::Failed, ..player("Failed", None) },
+            LobbyPlayer { hidden: true, history: Loaded::Waiting, ..player("Hidden", None) },
+            LobbyPlayer::new("waiting".into()),
+            LobbyPlayer::default(),
+        ];
+        for width in [200.0, 908.0, 1068.0, 1888.0] {
+            for phase in [LobbyPhase::Party, LobbyPhase::Queue, LobbyPhase::ChampSelect, LobbyPhase::InGame] {
+                let state = LobbyState {
+                    phase,
+                    queue_id: 440,
+                    players: team.clone(),
+                    enemies: if phase == LobbyPhase::InGame { team.clone() } else { Vec::new() },
+                    problem: Some(crate::error::AppError::LcuNotReady),
+                    ..LobbyState::default()
+                };
+                draw(&state, &[], width);
+            }
+        }
     }
 
     #[test]
@@ -763,27 +1127,20 @@ mod tests {
             champion_wins,
             ..RecentForm::default()
         };
-        assert_eq!(champion_form(None).0, "…");
-        assert_eq!(champion_form(Some(&form(20, 0, 0))), ("0 из 20".into(), theme::AMBER_TEXT));
-        assert_eq!(champion_form(Some(&form(20, 12, 9))), ("12 игр · 75%".into(), theme::ACCENT_TEXT));
-        assert_eq!(champion_form(Some(&form(20, 2, 1))).0, "2 игры · 50%");
+        assert_eq!(champion_form(&form(20, 0, 0)), ("0 из 20".into(), theme::AMBER_TEXT));
+        assert_eq!(champion_form(&form(20, 12, 9)), ("12 игр · 75%".into(), theme::ACCENT_TEXT));
+        assert_eq!(champion_form(&form(20, 2, 1)).0, "2 игры · 50%");
+        assert_eq!(champion_form(&form(20, 11, 7)).0, "11 игр · 64%", "63,6 — это 64");
     }
 
     #[test]
     fn enemies_are_the_target_for_keys() {
-        let id = |name: &str| RiotId::parse(&format!("{name}#RU1")).ok();
         let mut state = LobbyState {
-            players: vec![LobbyPlayer {
-                riot_id: id("Союзник"),
-                ..LobbyPlayer::default()
-            }],
+            players: vec![player("Союзник", None)],
             ..LobbyState::default()
         };
         assert_eq!(riot_ids(&state)[0].game_name, "Союзник");
-        state.enemies = vec![EnemyPlayer {
-            riot_id: id("Враг"),
-            ..EnemyPlayer::default()
-        }];
+        state.enemies = vec![player("Враг", None)];
         assert_eq!(riot_ids(&state)[0].game_name, "Враг");
     }
 }

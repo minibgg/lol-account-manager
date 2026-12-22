@@ -36,6 +36,8 @@ pub struct LcuRegionLocale {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LcuChampSelectSession {
+    /// Очередь: 420 — соло/дуо, 440 — флекс.
+    pub queue_id: Option<i32>,
     pub local_player_cell_id: i64,
     pub my_team: Vec<LcuChampSelectMember>,
 }
@@ -196,9 +198,17 @@ pub struct LcuGameMember {
 
 /// `/lol-lobby/v2/lobby` — группа до начала поиска игры.
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct LcuLobby {
+    pub game_config: Option<LcuLobbyConfig>,
     pub members: Vec<LcuLobbyMember>,
+}
+
+/// Во что собирается играть группа.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LcuLobbyConfig {
+    pub queue_id: Option<i32>,
 }
 
 #[derive(Debug, Default, Deserialize)]

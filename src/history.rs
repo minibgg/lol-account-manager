@@ -63,6 +63,14 @@ impl Queue {
         }
     }
 
+    /// Вторая рейтинговая очередь.
+    pub fn other(self) -> Self {
+        match self {
+            Self::Solo => Self::Flex,
+            Self::Flex => Self::Solo,
+        }
+    }
+
     /// Очередь, в которой сыграна игра (по `queue_id` Riot): 420 — Solo/Duo, 440 — Flex.
     pub fn from_queue_id(queue_id: i32) -> Option<Self> {
         match queue_id {

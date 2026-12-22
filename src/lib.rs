@@ -21,6 +21,7 @@ pub mod images;
 pub mod launcher;
 pub mod lcu;
 pub mod lobby;
+pub mod lobby_cache;
 pub mod messages;
 pub mod notify;
 pub mod overview;

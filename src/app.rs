@@ -355,7 +355,7 @@ pub struct App {
     collection: Option<CollectionView>,
     /// Сохранённые инвентари всех аккаунтов (для «Коллекции»); `None` — ещё не загружены.
     inventories: Option<HashMap<AccountId, Inventory>>,
-    /// Только для отладки (LOLAM_DEBUG_PAGE=lobby-demo): лобби из тестовых аккаунтов,
+    /// Только для отладки (LOLAM_DEBUG_PAGE=lobby-demo): лобби из выдуманных игроков,
     /// клиент League его не перезаписывает.
     debug_lobby: bool,
     /// Меню погоды и снега (правый щелчок по сугробу): где открыто.
@@ -1330,10 +1330,11 @@ impl App {
                     false,
                 );
             }
-            "lobby-demo" => {
+            // «lobby-demo» — игра, «lobby-demo:solo» и «lobby-demo:flex» — выбор чемпионов.
+            p if p.starts_with("lobby-demo") => {
                 self.page = Page::Lobby;
                 self.debug_lobby = true;
-                self.lobby = debug_lobby(&self.accounts);
+                self.lobby = debug_lobby(p.strip_prefix("lobby-demo:").unwrap_or_default());
             }
             "overview" => self.overview = Some(OverviewView::default()),
             // «collection» или «collection:ари» — сразу с поиском.
@@ -3459,83 +3460,159 @@ fn result_line<T: AsRef<str>>(ui: &mut egui::Ui, result: Option<&Result<T, AppEr
     }
 }
 
-/// Только для отладки: «выбор чемпионов» из тестовых аккаунтов (первый — вы) и одного
-/// скрытого игрока — чтобы проверить вкладку «Лобби» по скриншоту без настоящей игры.
-fn debug_lobby(accounts: &[Account]) -> LobbyState {
-    use crate::lobby::{LobbyPlayer, PlayerProfile, Position};
-    let positions = [Position::Top, Position::Jungle, Position::Middle, Position::Bottom];
-    let mut players: Vec<LobbyPlayer> = accounts
-        .iter()
-        .take(4)
-        .enumerate()
-        .map(|(index, account)| LobbyPlayer {
-            puuid: format!("demo-{index}"),
-            riot_id: Some(account.riot_id.clone()),
-            is_self: index == 0,
-            cell_id: Some(index as i64),
-            position: positions.get(index).copied(),
-            champion: account
-                .cache
-                .as_ref()
-                .and_then(|c| c.matches.as_ref()?.first())
-                .map(|g| g.me.champion.clone()),
-            profile: account.cache.as_ref().map(|c| PlayerProfile {
-                profile_icon_id: c.profile_icon_id,
-                summoner_level: c.summoner_level,
-                ranked: c.ranked.clone(),
+/// Только для отладки: выдуманные игроки — чтобы проверить вкладку «Лобби» по скриншоту без
+/// настоящей игры. `stage`: «solo» и «flex» — выбор чемпионов, иначе — игра.
+fn debug_lobby(stage: &str) -> LobbyState {
+    use crate::lobby::Position::{Bottom, Jungle, Middle, Top, Utility};
+    use crate::lobby::{Encounters, Habits, Loaded, LobbyPlayer, PlayHistory, PlayerProfile, Position, Premade, RecentForm};
+    use crate::riot::Division::{Four, One, Three, Two};
+    use crate::riot::Tier::{Emerald, Platinum};
+    use crate::riot::{Division, RankedQueues, RankedStats, Tier};
+
+    let rank = |tier: Tier, division: Division, lp: i32, wins: u32, losses: u32| {
+        Some(RankedStats { tier, division, lp, wins, losses: Some(losses) })
+    };
+    let player = |id: &str, lane: Position, champion: &str, level: i64, ranks: [Option<RankedStats>; 2]| {
+        let [solo, flex] = ranks;
+        LobbyPlayer {
+            puuid: id.to_string(),
+            riot_id: RiotId::parse(id).ok(),
+            position: Some(lane),
+            champion_id: 1,
+            champion: Some(champion.to_string()),
+            profile: Loaded::Ready(PlayerProfile {
+                profile_icon_id: 1,
+                summoner_level: level,
+                ranked: RankedQueues { solo, flex },
             }),
-            met: None,
-        })
-        .collect();
-    players.push(LobbyPlayer {
-        cell_id: Some(4),
-        position: Some(Position::Utility),
-        ..LobbyPlayer::default()
-    });
-    // Противники — те же аккаунты, с выдуманной формой (только для скриншотов).
-    let enemies = players
-        .iter()
-        .enumerate()
-        .map(|(index, p)| crate::lobby::EnemyPlayer {
-            puuid: p.puuid.clone(),
-            riot_id: p.riot_id.clone(),
-            champion: p.champion.clone(),
-            position: p.position,
-            profile: p.profile.clone(),
-            met: (index == 1).then(|| crate::lobby::Encounters {
-                with: 1,
-                with_wins: 1,
-                against: 2,
-                against_wins: 1,
-                last_at: unix_now() - 3 * 86_400,
-                last_account: "Main#RU1".into(),
-                last_champion: "Ари".into(),
-                recent: Vec::new(),
-            }),
-            form: (index < 4).then(|| crate::lobby::RecentForm {
+            history: Loaded::Failed,
+            ..LobbyPlayer::default()
+        }
+    };
+    // Игры и победы на чемпионе; победы, kda и серия за 20 игр; обычная линия и чемпионы.
+    let history = |on: [u32; 2], wins: u32, kda: f32, streak: i32, lane: Position, champions: [(&str, u32); 3]| {
+        Loaded::Ready(PlayHistory {
+            form: RecentForm {
                 games: 20,
-                wins: [13, 8, 11, 6][index],
-                kills: 120,
-                deaths: 80,
-                assists: 140,
-                champion_games: [9, 0, 2, 1][index],
-                champion_wins: [7, 0, 1, 0][index],
-                streak: [4, -3, 1, -1][index],
-            }),
-            // Лес и бот — пати (не соседние строки, как бывает и в игре).
-            premade: (index == 1 || index == 3).then(|| crate::lobby::Premade {
-                group: 0,
-                mates: vec![("напарник".into(), 6)],
-            }),
-            ..crate::lobby::EnemyPlayer::default()
+                wins,
+                kills: (kda * 100.0).round() as u32,
+                deaths: 100,
+                assists: 0,
+                champion_games: on[0],
+                champion_wins: on[1],
+                streak,
+            },
+            habits: Habits {
+                lanes: vec![(lane, 16), (if lane == Top { Jungle } else { Top }, 3)],
+                champions: champions.iter().map(|(name, games)| (name.to_string(), *games)).collect(),
+            },
+            games: Vec::new(),
         })
-        .collect();
+    };
+    let met = |with: u32| {
+        Some(Encounters {
+            with,
+            with_wins: with / 2,
+            last_at: unix_now() - 3 * 86_400,
+            last_account: "Тихий Омут#EZ".into(),
+            last_champion: "Ари".into(),
+            ..Encounters::default()
+        })
+    };
+    let premade = |group: usize, mate: &str| Some(Premade { group, mates: vec![(mate.to_string(), 6)] });
+
+    let mut players = vec![
+        LobbyPlayer {
+            history: history([8, 6], 12, 3.4, 3, Top, [("Гарен", 8), ("Дариус", 5), ("Камилла", 3)]),
+            ..player("Северный Кит#RU1", Top, "Гарен", 212, [rank(Platinum, One, 40, 63, 55), None])
+        },
+        LobbyPlayer {
+            is_self: true,
+            premade: premade(1, "Рыжий Лис на Треш"),
+            history: history([6, 3], 10, 3.0, 1, Jungle, [("Ли Син", 6), ("Вай", 5), ("Экко", 4)]),
+            ..player(
+                "Тихий Омут#EZ",
+                Jungle,
+                "Ли Син",
+                341,
+                [rank(Emerald, Four, 12, 122, 118), rank(Platinum, Two, 8, 22, 18)],
+            )
+        },
+        LobbyPlayer {
+            met: met(2),
+            premade: premade(0, "Пятый Элемент на Джинкс"),
+            history: history([5, 2], 6, 2.1, -5, Middle, [("Ари", 5), ("Вейгар", 4), ("Люкс", 4)]),
+            ..player("Лунная Соль#0707", Middle, "Ари", 187, [rank(Platinum, Two, 71, 47, 49), None])
+        },
+        // Мидера поставили на бот, и на этом чемпионе он ещё не играл.
+        LobbyPlayer {
+            premade: premade(0, "Лунная Соль на Ари"),
+            history: history([0, 0], 11, 2.8, -1, Middle, [("Зед", 7), ("Акали", 5), ("Ясуо", 3)]),
+            ..player(
+                "Пятый Элемент#BOT",
+                Bottom,
+                "Джинкс",
+                96,
+                [rank(Platinum, One, 5, 35, 29), rank(Platinum, Four, 30, 6, 6)],
+            )
+        },
+        LobbyPlayer {
+            met: met(12),
+            premade: premade(1, "Тихий Омут на Ли Син"),
+            history: history([9, 5], 13, 4.1, 2, Utility, [("Треш", 9), ("Леона", 5), ("Лулу", 2)]),
+            ..player(
+                "Рыжий Лис#2024",
+                Utility,
+                "Треш",
+                402,
+                [rank(Emerald, Four, 60, 163, 138), rank(Platinum, One, 15, 35, 26)],
+            )
+        },
+    ];
+    let enemies = vec![
+        LobbyPlayer {
+            premade: premade(0, "Ночной Дозор на Вай"),
+            history: history([11, 7], 11, 2.9, 1, Top, [("Дариус", 11), ("Сетт", 4), ("Гарен", 2)]),
+            ..player("Каменный Гость#TOP", Top, "Дариус", 266, [rank(Emerald, Three, 22, 109, 101), None])
+        },
+        LobbyPlayer {
+            met: met(1),
+            premade: premade(0, "Каменный Гость на Дариус"),
+            history: history([3, 1], 9, 2.5, -2, Jungle, [("Грейвз", 8), ("Вай", 3), ("Экко", 3)]),
+            ..player("Ночной Дозор#1111", Jungle, "Вай", 158, [rank(Platinum, One, 88, 39, 38), None])
+        },
+        // Новый аккаунт с высоким винрейтом — «смурф?».
+        LobbyPlayer {
+            history: history([12, 9], 15, 5.2, 6, Middle, [("Экко", 12), ("Сайлас", 4), ("Зед", 2)]),
+            ..player("Молодой Месяц#NEW", Middle, "Экко", 38, [rank(Emerald, Two, 40, 42, 20), None])
+        },
+        LobbyPlayer {
+            history: history([0, 0], 8, 2.0, -3, Bottom, [("Джинкс", 9), ("Эзреаль", 6), ("Кай'Са", 3)]),
+            ..player("Первый Снег#ADC", Bottom, "Кейтлин", 230, [rank(Emerald, Four, 3, 160, 173), None])
+        },
+        // История не загрузилась (`history: Loaded::Failed`).
+        player("Чай с Лимоном#TEA", Utility, "Нами", 121, [rank(Platinum, Two, 40, 72, 70), None]),
+    ];
+    if stage == "solo" {
+        // Соло/дуо: клиент показывает только вас и напарника, остальные известны по чату.
+        for player in players.iter_mut().filter(|p| !p.is_self && p.champion.as_deref() != Some("Треш")) {
+            *player = LobbyPlayer {
+                puuid: player.puuid.clone(),
+                riot_id: player.riot_id.clone(),
+                profile: player.profile.clone(),
+                hidden: true,
+                ..LobbyPlayer::default()
+            };
+        }
+        players.sort_by_key(|p| p.hidden);
+    }
+    let picking = matches!(stage, "solo" | "flex");
     LobbyState {
-        game: None,
-        phase: LobbyPhase::InGame,
+        phase: if picking { LobbyPhase::ChampSelect } else { LobbyPhase::InGame },
+        queue_id: if stage == "flex" { 440 } else { 420 },
         players,
-        problem: None,
-        enemies,
+        enemies: if picking { Vec::new() } else { enemies },
+        ..LobbyState::default()
     }
 }
 

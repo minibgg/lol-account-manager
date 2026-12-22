@@ -143,10 +143,16 @@ impl LcuClient {
     /// вход, — у остальных там всегда 0. Чтобы не показывать ложные «100% побед», у чужих
     /// аккаунтов помечаем поражения как неизвестные (`losses: None`).
     pub async fn ranked_by_puuid(&self, puuid: &str) -> AppResult<RankedQueues> {
+        let is_current = self.current_summoner().await.is_ok_and(|me| me.puuid == puuid);
+        self.ranked_of(puuid, is_current).await
+    }
+
+    /// То же, когда уже известно, вошли ли в клиент именно в этот аккаунт (`is_current`):
+    /// на один запрос меньше.
+    pub async fn ranked_of(&self, puuid: &str, is_current: bool) -> AppResult<RankedQueues> {
         let path = format!("/lol-ranked/v1/ranked-stats/{}", encode_segment(puuid));
         let stats: Option<LcuRankedStats> = self.get_json(&path).await?;
         let mut ranked = stats.map(|s| s.to_queues()).unwrap_or_default();
-        let is_current = self.current_summoner().await.is_ok_and(|me| me.puuid == puuid);
         if !is_current {
             ranked.hide_losses();
         }
@@ -394,12 +400,9 @@ impl LcuClient {
         self.get_json("/lol-champ-select/v1/session").await
     }
 
-    /// PUUID участников группы (пусто — группы нет).
-    pub async fn lobby_member_puuids(&self) -> AppResult<Vec<String>> {
-        let lobby: Option<LcuLobby> = self.get_json("/lol-lobby/v2/lobby").await?;
-        Ok(lobby
-            .map(|l| l.members.into_iter().map(|m| m.puuid).filter(|p| !p.is_empty()).collect())
-            .unwrap_or_default())
+    /// Группа: её участники и очередь (`None` — группы нет).
+    pub async fn lobby(&self) -> AppResult<Option<LcuLobby>> {
+        self.get_json("/lol-lobby/v2/lobby").await
     }
 
     /// Названия чемпионов по id (на языке клиента).
