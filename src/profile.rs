@@ -9,10 +9,11 @@ use crate::riot::{MatchSummary, RiotId};
 use crate::storage::ArchivedPlayer;
 
 /// Сумма показателей по нескольким играм. Ремейки считаются отдельно и в остальные
-/// числа не входят: это не победа, не поражение и не настоящая игра.
+/// числа не входят: это не победа, не поражение и не настоящая игра. Тренировки и свои
+/// игры не считаются вовсе.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Totals {
-    /// Игры без ремейков.
+    /// Игры, которые идут в счёт (см. [`MatchSummary::counts`]).
     pub games: u32,
     pub wins: u32,
     pub remakes: u32,
@@ -33,6 +34,9 @@ pub struct Totals {
 
 impl Totals {
     pub fn add(&mut self, game: &MatchSummary) {
+        if game.is_custom() {
+            return;
+        }
         if game.remake {
             self.remakes += 1;
             return;
@@ -270,9 +274,9 @@ pub fn positions<'a>(games: impl IntoIterator<Item = &'a MatchSummary>) -> Vec<(
 }
 
 /// Текущая серия: (победы это или поражения, сколько подряд). `games` — новые первыми;
-/// ремейки серию не прерывают. `None` — игр нет.
+/// ремейки и тренировки серию не прерывают. `None` — игр нет.
 pub fn streak<'a>(games: impl IntoIterator<Item = &'a MatchSummary>) -> Option<(bool, usize)> {
-    let mut played = games.into_iter().filter(|g| !g.remake);
+    let mut played = games.into_iter().filter(|g| g.counts());
     let win = played.next()?.win;
     Some((win, 1 + played.take_while(|g| g.win == win).count()))
 }
@@ -326,6 +330,25 @@ mod tests {
         assert_eq!(totals.damage_per_minute(), Some(700.0));
         assert_eq!(Totals::default().winrate(), None);
         assert_eq!(Totals::default().cs_per_minute(), None);
+    }
+
+    /// Тренировка — не в счёт, но и не ремейк; серию она не прерывает, а чемпион, на
+    /// котором только тренировались, в таблицу не попадает.
+    #[test]
+    fn practice_games_are_not_counted() {
+        let practice = |played_at| MatchSummary { queue_id: 3140, ..game(2, false, (30, 0, 0), played_at) };
+        let games = [
+            practice(5),
+            game(1, true, (5, 5, 5), 4),
+            practice(3),
+            game(1, true, (5, 5, 5), 2),
+            game(1, false, (5, 5, 5), 1),
+        ];
+        let totals = Totals::of(&games);
+        assert_eq!((totals.games, totals.wins, totals.remakes, totals.kills), (3, 2, 0, 15));
+        assert_eq!(streak(&games), Some((true, 2)));
+        let champions: Vec<i32> = champions(&games, ChampionSort::Games).iter().map(|c| c.champion_id).collect();
+        assert_eq!(champions, [1]);
     }
 
     #[test]

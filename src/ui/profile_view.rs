@@ -196,13 +196,13 @@ impl ProfileView {
         }
     }
 
-    /// Игры под текущими фильтром и периодом, новые первыми.
+    /// Игры под текущими фильтром и периодом, новые первыми. Тренировок и своих игр здесь нет.
     fn visible(&self, now: i64) -> Vec<&MatchSummary> {
         let since = self.period.since(now);
         match &self.games {
             Some(Ok(games)) => games
                 .iter()
-                .filter(|g| self.filter.accepts(g) && g.played_at >= since)
+                .filter(|g| !g.is_custom() && self.filter.accepts(g) && g.played_at >= since)
                 .take(self.period.limit())
                 .collect(),
             _ => Vec::new(),
@@ -936,6 +936,23 @@ mod tests {
         assert_eq!(visible.len(), 20);
         assert!(visible.iter().all(|g| g.queue_id == 420));
         assert_eq!(visible[0].me.champion_id, 0, "самые новые");
+    }
+
+    /// Тренировки и свои игры в профиль не попадают: «20 игр» — это двадцать настоящих.
+    #[test]
+    fn practice_games_are_left_out() {
+        let mut view = ProfileView::new(1);
+        // Через одну — ARAM и тренировка.
+        let games = (0..60).map(|i| game(i, if i % 2 == 0 { 450 } else { 3140 }, true, i64::from(i))).collect();
+        view.games = Some(Ok(games));
+        let now = unix_now();
+        for filter in [Filter::All, Filter::Other] {
+            view.filter = filter;
+            view.period = Period::Last20;
+            assert_eq!(view.visible(now).len(), 20);
+            view.period = Period::All;
+            assert_eq!(view.visible(now).len(), 30);
+        }
     }
 
     /// Окно рисуется во всех состояниях; клавиши переключают очередь, период, сортировку

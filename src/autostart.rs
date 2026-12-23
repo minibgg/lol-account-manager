@@ -104,10 +104,10 @@ mod tests {
 
     #[test]
     fn command_line_quotes_the_path() {
-        let line = super::imp::command_line(Path::new(r"C:\Users\Иван Середа\AppData\Local\Programs\LoL Account Manager\lol-account-manager.exe"));
+        let line = super::imp::command_line(Path::new(r"C:\Users\Имя Фамилия\AppData\Local\Programs\LoL Account Manager\lol-account-manager.exe"));
         assert_eq!(
             line,
-            r#""C:\Users\Иван Середа\AppData\Local\Programs\LoL Account Manager\lol-account-manager.exe" --autostart"#
+            r#""C:\Users\Имя Фамилия\AppData\Local\Programs\LoL Account Manager\lol-account-manager.exe" --autostart"#
         );
     }
 }

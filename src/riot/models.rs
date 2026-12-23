@@ -5,6 +5,7 @@
 //! - доменные типы (`Tier`, `RankedStats`, ...) — удобные для приложения: с порядком
 //!   для сортировки, русскими названиями, винрейтом.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -381,6 +382,17 @@ impl MatchSummary {
         queue_label(self.queue_id)
     }
 
+    /// Тренировка или своя игра (см. [`is_custom`]).
+    pub fn is_custom(&self) -> bool {
+        is_custom(self.queue_id)
+    }
+
+    /// Идёт ли в счёт: в винрейт, серию и средние показатели. Ремейк — это не победа и не
+    /// поражение, а на тренировке и в своей игре соперники — кто угодно, хоть боты.
+    pub fn counts(&self) -> bool {
+        !self.remake && !self.is_custom()
+    }
+
     /// «15/11/9».
     pub fn kda(&self) -> String {
         self.me.kda()
@@ -447,6 +459,11 @@ impl PlayerLine {
 }
 
 impl MatchDetails {
+    /// См. [`teams_known`].
+    pub fn teams_known(&self) -> bool {
+        teams_known(self.queue_id, self.teams.len())
+    }
+
     /// Своя команда — первой (порядок остальных не меняется).
     pub fn put_my_team_first(&mut self) {
         // sort_by_key устойчивая: `false` (своя) раньше `true`.
@@ -464,17 +481,71 @@ pub fn queue_label(queue_id: i32) -> &'static str {
     match queue_id {
         420 => "Ранговая соло/дуо",
         440 => "Ранговая флекс",
+        710 => "Ранговая 5×5",
         400 => "Обычная (выбор)",
         430 => "Обычная (вслепую)",
         480 | 490 => "Быстрая игра",
         450 => "ARAM",
+        2400..=2499 => "ARAM: Хаос",
         700 | 720 => "Clash",
         900 | 1010 | 1900 => "URF",
-        1700 | 1710 => "Арена",
+        1750 => "Арена 3×6",
+        id if is_arena(id) => "Арена",
+        2300..=2399 => "Битва",
         830 | 840 | 850 | 870 | 880 | 890 => "Против ИИ",
-        0 => "Своя игра",
+        3140 => "Тренировка",
+        id if is_custom(id) => "Своя игра",
         _ => "Другой режим",
     }
+}
+
+/// Арена во всех её видах: вместо двух команд — шесть-восемь маленьких, по двое или по трое.
+pub fn is_arena(queue_id: i32) -> bool {
+    matches!(queue_id, 1700..=1799)
+}
+
+/// Известно ли, кто с кем играл. В Арене маленьких команд больше двух. Если записаны две —
+/// это верхняя и нижняя половина итоговой таблицы, и союзники там перемешаны с соперниками:
+/// так игры Арены сохраняли прежние версии программы.
+pub fn teams_known(queue_id: i32, teams: usize) -> bool {
+    !is_arena(queue_id) || teams > 2
+}
+
+/// Игрок Арены и его маленькая команда.
+pub struct ArenaPlayer {
+    /// Номер команды; 0 — неизвестен.
+    pub team: i32,
+    /// Место команды в игре.
+    pub place: i32,
+    pub win: bool,
+    pub line: PlayerLine,
+}
+
+/// Маленькие команды Арены, лучшие места первыми. Пусто — номеров команд в ответе нет.
+pub fn arena_teams(players: Vec<ArenaPlayer>) -> Vec<TeamDetails> {
+    if players.iter().any(|p| p.team <= 0) {
+        return Vec::new();
+    }
+    // BTreeMap сам держит ключи по порядку: сначала место, потом номер.
+    let mut teams: BTreeMap<(i32, i32), TeamDetails> = BTreeMap::new();
+    for player in players {
+        let team = teams.entry((player.place, player.team)).or_insert_with(|| TeamDetails {
+            win: false,
+            towers: 0,
+            dragons: 0,
+            barons: 0,
+            players: Vec::new(),
+        });
+        team.win |= player.win;
+        team.players.push(player.line);
+    }
+    teams.into_values().collect()
+}
+
+/// Тренировка или своя игра: 0 — в старых записях, 3000–3299 — нынешние номера (у каждой
+/// карты и каждого способа выбора чемпионов свой).
+pub fn is_custom(queue_id: i32) -> bool {
+    matches!(queue_id, 0 | 3000..=3299)
 }
 
 /// match-v5: список id игр — просто массив строк. Сама игра (`/matches/{id}`):
@@ -525,6 +596,9 @@ pub struct MatchParticipantDto {
     /// «TOP», «JUNGLE», «MIDDLE», «BOTTOM», «UTILITY»; пусто — в режиме нет позиций.
     #[serde(default)]
     pub team_position: String,
+    /// Арена: номер маленькой команды и её место. В других режимах — 0.
+    pub player_subteam_id: i32,
+    pub subteam_placement: i32,
     pub item0: i32,
     pub item1: i32,
     pub item2: i32,
@@ -605,22 +679,18 @@ impl MatchDto {
 
     /// Обе команды целиком. `me_puuid` — чью строку выделить.
     pub fn details(&self, me_puuid: Option<&str>) -> MatchDetails {
+        let line = |p: &MatchParticipantDto| PlayerLine {
+            riot_id: crate::lobby::riot_id(&p.riot_id_game_name, &p.riot_id_tagline),
+            is_me: me_puuid == Some(p.puuid.as_str()),
+            stats: p.stats(),
+        };
         // Команды в match-v5: 100 — синяя, 200 — красная.
         let mut teams: Vec<TeamDetails> = [100, 200]
             .into_iter()
             .map(|team_id| {
                 let team = self.info.teams.iter().find(|t| t.team_id == team_id);
-                let players: Vec<PlayerLine> = self
-                    .info
-                    .participants
-                    .iter()
-                    .filter(|p| p.team_id == team_id)
-                    .map(|p| PlayerLine {
-                        riot_id: crate::lobby::riot_id(&p.riot_id_game_name, &p.riot_id_tagline),
-                        is_me: me_puuid == Some(p.puuid.as_str()),
-                        stats: p.stats(),
-                    })
-                    .collect();
+                let players: Vec<PlayerLine> =
+                    self.info.participants.iter().filter(|p| p.team_id == team_id).map(line).collect();
                 TeamDetails {
                     win: team.map_or_else(|| self.info.participants.iter().any(|p| p.team_id == team_id && p.win), |t| t.win),
                     towers: team.map_or(0, |t| t.objectives.tower.kills),
@@ -631,23 +701,32 @@ impl MatchDto {
             })
             .filter(|t| !t.players.is_empty())
             .collect();
-        // Арена и другие режимы с командами не 100/200 — показываем всех одним списком.
+        // В Арене 100 и 200 — не команды, а верхняя и нижняя половина итоговой таблицы.
+        if is_arena(self.info.queue_id) {
+            let small = arena_teams(
+                self.info
+                    .participants
+                    .iter()
+                    .map(|p| ArenaPlayer {
+                        team: p.player_subteam_id,
+                        place: p.subteam_placement,
+                        win: p.win,
+                        line: line(p),
+                    })
+                    .collect(),
+            );
+            if !small.is_empty() {
+                teams = small;
+            }
+        }
+        // Режимы с командами не 100/200 — показываем всех одним списком.
         if teams.is_empty() && !self.info.participants.is_empty() {
             teams.push(TeamDetails {
                 win: false,
                 towers: 0,
                 dragons: 0,
                 barons: 0,
-                players: self
-                    .info
-                    .participants
-                    .iter()
-                    .map(|p| PlayerLine {
-                        riot_id: crate::lobby::riot_id(&p.riot_id_game_name, &p.riot_id_tagline),
-                        is_me: me_puuid == Some(p.puuid.as_str()),
-                        stats: p.stats(),
-                    })
-                    .collect(),
+                players: self.info.participants.iter().map(line).collect(),
             });
         }
         let mut details = MatchDetails {
@@ -838,6 +917,46 @@ mod tests {
     }
 
     #[test]
+    fn modes_have_names() {
+        for (queue_id, name) in [
+            (420, "Ранговая соло/дуо"),
+            (710, "Ранговая 5×5"),
+            (1700, "Арена"),
+            (1740, "Арена"),
+            (1750, "Арена 3×6"),
+            (2400, "ARAM: Хаос"),
+            (2300, "Битва"),
+            (3140, "Тренировка"),
+            (3200, "Своя игра"),
+            (0, "Своя игра"),
+        ] {
+            assert_eq!(queue_label(queue_id), name, "режим {queue_id}");
+        }
+    }
+
+    /// В счёт идут настоящие игры: не ремейки, не тренировки и не свои игры.
+    #[test]
+    fn only_real_games_count() {
+        let played = |queue_id: i32, remake: bool| MatchSummary {
+            id: "RU_1".into(),
+            win: true,
+            remake,
+            queue_id,
+            played_at: 0,
+            duration_secs: 1800,
+            stats_version: MATCH_STATS_VERSION,
+            me: PlayerStats::default(),
+        };
+        for queue_id in [400, 420, 450, 700, 710, 1700, 2400] {
+            assert!(played(queue_id, false).counts(), "режим {queue_id}");
+        }
+        assert!(!played(420, true).counts(), "ремейк");
+        for queue_id in [0, 3100, 3140, 3200, 3270] {
+            assert!(!played(queue_id, false).counts(), "своя игра {queue_id}");
+        }
+    }
+
+    #[test]
     fn match_v5_details_and_old_cache() {
         let json = r#"{"metadata": {"matchId": "RU_5"},
           "info": {"gameCreation": 1000000, "gameDuration": 1800, "gameEndTimestamp": 1, "queueId": 450,
@@ -883,6 +1002,62 @@ mod tests {
         assert!(!old.has_full_stats());
         assert_eq!(MatchSummary::game_id("RU_573082534"), Some(573_082_534));
         assert_eq!(MatchSummary::game_id("EUW1_7"), Some(7));
+    }
+
+    /// Арена: своя маленькая команда первой, остальные — по местам, хотя стороны (100 — верхняя
+    /// половина таблицы, 200 — нижняя) у них общие.
+    #[test]
+    fn arena_players_are_split_into_small_teams() {
+        // (ник, сторона, номер команды, место)
+        let game = |players: &[(&str, i32, i32, i32)]| -> MatchDetails {
+            let players: Vec<String> = players
+                .iter()
+                .map(|(name, side, team, place)| {
+                    format!(
+                        r#"{{"puuid": "{name}", "riotIdGameName": "{name}", "riotIdTagline": "RU1", "teamId": {side},
+                            "playerSubteamId": {team}, "subteamPlacement": {place}, "kills": {place}, "win": {}}}"#,
+                        *side == 100
+                    )
+                })
+                .collect();
+            let json = format!(
+                r#"{{"metadata": {{"matchId": "RU_6"}}, "info": {{"queueId": 1700, "participants": [{}]}}}}"#,
+                players.join(",")
+            );
+            serde_json::from_str::<MatchDto>(&json).unwrap().details(Some("Я"))
+        };
+        let teams = |d: &MatchDetails| -> Vec<(bool, Vec<String>)> {
+            let names = |t: &TeamDetails| t.players.iter().filter_map(|p| Some(p.riot_id.as_ref()?.game_name.clone())).collect();
+            d.teams.iter().map(|t| (t.win, names(t))).collect()
+        };
+        let names = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+        let d = game(&[
+            ("Второй", 100, 4, 2),
+            ("Я", 200, 1, 3),
+            ("Последний", 200, 3, 4),
+            ("Первый", 100, 2, 1),
+            ("Напарник", 200, 1, 3),
+            ("Первый2", 100, 2, 1),
+        ]);
+        assert!(d.teams_known());
+        assert_eq!(
+            teams(&d),
+            [
+                (false, names(&["Я", "Напарник"])),
+                (true, names(&["Первый", "Первый2"])),
+                (true, names(&["Второй"])),
+                (false, names(&["Последний"])),
+            ]
+        );
+        assert_eq!(d.teams[0].kills(), 6, "убийства — своей команды, а не половины таблицы");
+
+        // Номеров нет (или есть не у всех) — остаются две половины: кто с кем, неизвестно.
+        let d = game(&[("Второй", 100, 4, 2), ("Я", 200, 0, 0), ("Последний", 200, 0, 0)]);
+        assert_eq!(teams(&d), [(false, names(&["Я", "Последний"])), (true, names(&["Второй"]))]);
+        assert!(!d.teams_known());
+        // В обычных режимах команд две — и это именно команды.
+        assert!(MatchDetails { queue_id: 420, ..d }.teams_known());
     }
 
     // r#"..."# — «сырая» строка: внутри можно писать кавычки без экранирования.

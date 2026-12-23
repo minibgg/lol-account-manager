@@ -18,7 +18,7 @@ use crate::riot::{MatchDetails, PlayerLine, TeamDetails};
 
 /// Очереди, в которых ищем: 5×5 в Ущелье призывателей. В ARAM, URF и Арене умирают
 /// намного чаще — там эти пороги ничего не значат.
-const QUEUES: [i32; 7] = [400, 420, 430, 440, 480, 490, 700];
+const QUEUES: [i32; 8] = [400, 420, 430, 440, 480, 490, 700, 710];
 /// Игры короче не оцениваем: в них мало что успевает произойти.
 const MIN_DURATION_SECS: u32 = 15 * 60;
 
@@ -352,6 +352,14 @@ mod tests {
         let mid = mid(&mut game);
         (mid.kills, mid.assists) = (0, 0);
         assert_eq!(found(&game, 0), Some(MID), "KDA равны, у мидера на смерть больше");
+    }
+
+    #[test]
+    fn ranked_five_is_rated_like_solo_and_flex() {
+        for queue_id in [420, 440, 710] {
+            let game = MatchDetails { queue_id, ..game() };
+            assert_eq!(found(&game, 0), Some(MID), "режим {queue_id}");
+        }
     }
 
     #[test]

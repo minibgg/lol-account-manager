@@ -19,6 +19,7 @@ use crate::error::AppError;
 use crate::history::{self, Queue};
 use crate::lcu::models::{ChatParticipant, LcuChampSelectSession, LcuGameData, LcuGameMember, LcuGameflowSession};
 use crate::profile::{self, ChampionSort};
+use crate::riot::models::is_arena;
 use crate::riot::{MatchSummary, RankedQueues, RankedStats, Region, RiotId};
 use crate::storage::AccountId;
 
@@ -503,7 +504,7 @@ pub fn smurf_hint(profile: Option<&PlayerProfile>) -> Option<String> {
     Some(format!("Похоже на смурфа: уровень {level}, {winrate:.0}% побед в solo/duo за {}.", games_count(games)))
 }
 
-/// Форма игрока по последним играм (без ремейков).
+/// Форма игрока по последним играм (без ремейков, тренировок и своих игр).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RecentForm {
     pub games: u32,
@@ -523,7 +524,7 @@ impl RecentForm {
     pub fn from_matches(matches: &[MatchSummary], champion_id: i32) -> Self {
         let mut form = Self::default();
         let mut streak_open = true;
-        for game in matches.iter().filter(|m| !m.remake) {
+        for game in matches.iter().filter(|m| m.counts()) {
             form.games += 1;
             form.wins += u32::from(game.win);
             form.kills += game.me.kills;
@@ -629,7 +630,7 @@ impl Habits {
 pub struct PlayHistory {
     pub form: RecentForm,
     pub habits: Habits,
-    /// Игры без ремейков: (номер игры, победа) — чтобы найти, кто играет вместе.
+    /// Игры без ремейков и Арены: (номер игры, победа) — чтобы найти, кто играет вместе.
     pub games: Vec<(String, bool)>,
 }
 
@@ -639,7 +640,12 @@ impl PlayHistory {
         Self {
             form: RecentForm::from_matches(matches, champion_id),
             habits: Habits::from_matches(matches, names),
-            games: matches.iter().filter(|m| !m.remake).map(|m| (m.id.clone(), m.win)).collect(),
+            // В Арене побеждает сразу половина игроков: одинаковый исход — ещё не одна команда.
+            games: matches
+                .iter()
+                .filter(|m| !m.remake && !is_arena(m.queue_id))
+                .map(|m| (m.id.clone(), m.win))
+                .collect(),
         }
     }
 }
@@ -1148,6 +1154,10 @@ mod tests {
 
         let losing = [played(1, false, false), played(1, false, false), played(1, true, false)];
         assert_eq!(RecentForm::from_matches(&losing, 0).streak, -2);
+        // Тренировка перед игрой: ни победы, ни поражения, и серию не рвёт.
+        let practice = MatchSummary { queue_id: 3140, ..played(1, true, false) };
+        let form = RecentForm::from_matches(&[practice, played(1, false, false), played(1, false, false)], 1);
+        assert_eq!((form.games, form.wins, form.champion_games, form.streak), (2, 0, 2, -2));
         assert_eq!(RecentForm::from_matches(&[], 0).winrate(), None);
     }
 
@@ -1325,6 +1335,17 @@ mod tests {
         }
         mark_premades(&mut team);
         assert!(team.iter().all(|p| p.premade.is_none()));
+    }
+
+    /// Играют ли вместе, судим по общим играм с одним исходом. В Арене побеждает сразу
+    /// половина игроков — там это ничего не значит; в форму такие игры входят.
+    #[test]
+    fn arena_games_do_not_make_premades() {
+        let arena = MatchSummary { id: "RU_1".into(), queue_id: 1750, ..played(1, true, false) };
+        let solo = MatchSummary { id: "RU_2".into(), ..played(1, true, false) };
+        let history = PlayHistory::from_matches(&[arena, solo], 0, &HashMap::new());
+        assert_eq!(history.games, [("RU_2".to_string(), true)]);
+        assert_eq!((history.form.games, history.form.wins), (2, 2));
     }
 
     /// Общие игры — новые первыми, каждая один раз, не больше [`MET_GAMES_SHOWN`].

@@ -26,10 +26,10 @@ use crate::images::ImageKey;
 use crate::lcu::LcuStatus;
 use crate::lobby::{self, LiveGame, LobbyPhase, LobbyState};
 use crate::messages::{Command, CredentialKind, Event, LeagueDirInfo, Secret};
-use crate::riot::models::RECENT_MATCHES;
 use crate::riot::{Division, Inventory, MatchDetails, MatchSummary, RankedQueues, Region, RiotId};
 use crate::storage::{Account, AccountId, AccountInput, SecretChange, unix_now};
 use crate::single_instance;
+use crate::switch::Switch;
 use crate::transfer;
 use crate::tray::{self, Tray, TrayAction};
 use crate::update::{self, UpdateInfo, Version};
@@ -121,10 +121,10 @@ pub struct Startup {
 
 /// Трей и автозапуск.
 struct DesktopState {
-    /// Значок в трее. `Some` — «при закрытии сворачивать в трей» включено.
-    tray: Option<Tray>,
-    /// Глобальная клавиша Ctrl+Shift+L. `Some` — включена и зарегистрирована.
-    hotkey: Option<GlobalHotkey>,
+    /// Галочка «при закрытии сворачивать в трей» и сам значок.
+    tray: Switch<Tray>,
+    /// Галочка глобальной клавиши Ctrl+Shift+L и сама клавиша.
+    hotkey: Switch<GlobalHotkey>,
     /// Запуск вместе с Windows (как записано в реестре).
     autostart: bool,
     /// Спрятать окно в первом же кадре (запуск вместе с Windows сразу в трей).
@@ -506,30 +506,23 @@ impl App {
             });
         }
         let wants_tray = cc.storage.and_then(|s| s.get_string(TRAY_KEY)).as_deref() == Some("1");
-        let tray = if wants_tray {
-            Tray::new(cc.egui_ctx.clone())
-                .inspect_err(|error| tracing::warn!(%error, "значок в трее не создан"))
-                .ok()
-        } else {
-            None
-        };
+        let tray = Switch::new(wants_tray, || {
+            Tray::new(cc.egui_ctx.clone()).inspect_err(|error| tracing::warn!(%error, "значок в трее не создан"))
+        });
         // Клавиша включена по умолчанию; не удалось (занята другой программой) — без неё.
         let wants_hotkey = cc.storage.and_then(|s| s.get_string(HOTKEY_KEY)).as_deref() != Some("0");
-        let hotkey = if wants_hotkey && hotkey::is_supported() {
+        let hotkey = Switch::new(wants_hotkey && hotkey::is_supported(), || {
             GlobalHotkey::new(cc.egui_ctx.clone())
                 .inspect_err(|error| tracing::warn!(%error, "глобальная клавиша не зарегистрирована"))
-                .ok()
-        } else {
-            None
-        };
+        });
         let debug_quit_at = std::env::var("LOLAM_DEBUG_QUIT_AFTER")
             .ok()
             .filter(|_| cfg!(debug_assertions))
             .and_then(|secs| secs.parse().ok())
             .map(|secs| Instant::now() + Duration::from_secs(secs));
         DesktopState {
-            // Windows запустила нас при входе в систему, и трей включён — сразу в трей.
-            hide_on_start: startup.by_system && tray.is_some(),
+            // Windows запустила нас при входе в систему, и значок в трее есть — сразу в трей.
+            hide_on_start: startup.by_system && tray.get().is_some(),
             tray,
             hotkey,
             autostart: autostart::is_enabled(),
@@ -562,7 +555,7 @@ impl App {
             self.install_available_update(ctx);
         }
         let mut quit = false;
-        if let Some(tray) = &self.desktop.tray {
+        if let Some(tray) = self.desktop.tray.get() {
             while let Some(action) = tray.poll() {
                 match action {
                     TrayAction::Show => show = true,
@@ -572,7 +565,7 @@ impl App {
         }
         // Ctrl+Shift+L: окно не перед глазами — показать; перед глазами — спрятать.
         let mut hide = false;
-        if self.desktop.hotkey.as_ref().is_some_and(GlobalHotkey::pressed) {
+        if self.desktop.hotkey.get().is_some_and(GlobalHotkey::pressed) {
             if self.desktop.hidden || !self.desktop.focused {
                 show = true;
             } else {
@@ -599,7 +592,7 @@ impl App {
 
     /// Спрятать окно клавишей: с треем — в трей, без него — свернуть на панель задач.
     fn hide_window(&mut self, ctx: &egui::Context) {
-        if self.desktop.tray.is_some() {
+        if self.desktop.tray.get().is_some() {
             self.desktop.hidden = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         } else {
@@ -704,7 +697,7 @@ impl App {
         // mem::take — забрать значение и оставить на его месте false.
         let hide_now = std::mem::take(&mut self.desktop.hide_on_start);
         let closing = ctx.input(|i| i.viewport().close_requested());
-        let to_tray = closing && self.desktop.tray.is_some() && !self.desktop.quitting;
+        let to_tray = closing && self.desktop.tray.get().is_some() && !self.desktop.quitting;
         if to_tray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
@@ -1047,6 +1040,8 @@ impl App {
                     None => self.notify(format!("История {name} загружена: +{} новых игр", progress.saved)),
                 }
                 self.history_loads.insert(account, HistoryLoad { progress, running: false, error });
+                // Старые записи Арены загрузка обновила — открытые раньше больше не показываем.
+                self.match_cache.retain(|_, details| details.teams_known());
                 self.reload_archive(account);
             }
             Event::InventoryLoaded { account, inventory } => {
@@ -1416,7 +1411,7 @@ impl App {
             .accounts
             .iter()
             .filter_map(|a| a.cache.as_ref())
-            .flat_map(|c| c.matches.iter().flatten().take(RECENT_MATCHES))
+            .flat_map(|c| c.recent_games().unwrap_or_default())
             .map(|m| ImageKey::Champion(m.me.champion_id));
         // Открытые подробности игры: её чемпион (заголовок) и все игроки с предметами.
         let header = self.match_dialog.iter().map(|d| ImageKey::Champion(d.summary.me.champion_id));
@@ -2436,12 +2431,12 @@ impl App {
             other => other,
         };
         let game = match action {
+            // Номер — по списку на экране: тренировок в нём нет.
             A::Game(n) => account
                 .cache
                 .as_ref()
-                .and_then(|c| c.matches.as_ref())
-                .and_then(|m| m.get(n))
-                .map(|g| g.id.clone()),
+                .and_then(|c| c.recent_games())
+                .and_then(|games| games.get(n).map(|g| g.id.clone())),
             _ => None,
         };
 
@@ -2952,8 +2947,8 @@ impl App {
         let supported = tray::is_supported() && autostart::is_supported();
         let label = |text: &str| RichText::new(text).size(12.5).color(theme::TEXT);
         let mut autostart_on = self.desktop.autostart;
-        let mut tray_on = self.desktop.tray.is_some();
-        let mut hotkey_on = self.desktop.hotkey.is_some();
+        let mut tray_on = self.desktop.tray.wanted();
+        let mut hotkey_on = self.desktop.hotkey.wanted();
         let (mut autostart_changed, mut tray_changed, mut hotkey_changed) = (false, false, false);
         ui.add_enabled_ui(self.desktop.notifier.is_some(), |ui| {
             ui.checkbox(&mut self.desktop.notifications, label("уведомления Windows: результат игры, сгорание ранга, новая версия"));
@@ -2968,14 +2963,8 @@ impl App {
         });
         if hotkey_changed {
             self.desktop.result = None;
-            if hotkey_on {
-                match GlobalHotkey::new(ui.ctx().clone()) {
-                    Ok(hotkey) => self.desktop.hotkey = Some(hotkey),
-                    Err(error) => self.desktop.result = Some(Err(error)),
-                }
-            } else {
-                self.desktop.hotkey = None; // сочетание освобождается вместе со значением
-            }
+            // Прежнее значение удаляется, и сочетание освобождается вместе с ним.
+            self.desktop.hotkey = Switch::new(hotkey_on, || GlobalHotkey::new(ui.ctx().clone()));
         }
         if autostart_changed {
             // Запись в реестр — мгновенная, фоновый поток для неё не нужен.
@@ -2986,14 +2975,7 @@ impl App {
         }
         if tray_changed {
             self.desktop.result = None;
-            if tray_on {
-                match Tray::new(ui.ctx().clone()) {
-                    Ok(tray) => self.desktop.tray = Some(tray),
-                    Err(error) => self.desktop.result = Some(Err(error)),
-                }
-            } else {
-                self.desktop.tray = None; // значок исчезает вместе со значением
-            }
+            self.desktop.tray = Switch::new(tray_on, || Tray::new(ui.ctx().clone()));
         }
         ui.add_space(4.0);
         let text = if supported {
@@ -3010,6 +2992,10 @@ impl App {
         };
         ui.add(egui::Label::new(RichText::new(text).size(12.0).color(theme::TEXT_MUTED)).wrap());
         result_line(ui, self.desktop.result.as_ref());
+        // Галочка стоит, а работать не получилось — почему.
+        for problem in [self.desktop.tray.problem(), self.desktop.hotkey.problem()].into_iter().flatten() {
+            status_line(ui, Icon::Warning, theme::RED_TEXT, &problem);
+        }
     }
 
     /// Версия приложения и обновление из GitHub Releases (см. update.rs).
@@ -3847,7 +3833,7 @@ impl eframe::App for App {
             self.handle_event(event);
         }
         self.desktop_events(ctx);
-        perf::begin_frame(ctx, frame, &self.perf, self.desktop.focused);
+        perf::begin_frame(ctx, frame, &self.perf, self.desktop.focused, self.desktop.hidden);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -3916,11 +3902,12 @@ impl eframe::App for App {
     /// попадает в window.ron в папке данных. Только несекретное: сейчас — сортировка.
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(SORT_KEY, self.view.sort.key().to_string());
-        let tray = if self.desktop.tray.is_some() { "1" } else { "0" };
+        // Сохраняем сами галочки, а не то, удалось ли их выполнить в этот раз.
+        let tray = if self.desktop.tray.wanted() { "1" } else { "0" };
         storage.set_string(TRAY_KEY, tray.to_string());
         let notifications = if self.desktop.notifications { "1" } else { "0" };
         storage.set_string(NOTIFY_KEY, notifications.to_string());
-        let hotkey = if self.desktop.hotkey.is_some() { "1" } else { "0" };
+        let hotkey = if self.desktop.hotkey.wanted() { "1" } else { "0" };
         storage.set_string(HOTKEY_KEY, hotkey.to_string());
         storage.set_string(WINTER_KEY, if self.snow.enabled { "1" } else { "0" }.to_string());
         storage.set_string(SNOW_HINTS_KEY, if self.snow.hints { "1" } else { "0" }.to_string());

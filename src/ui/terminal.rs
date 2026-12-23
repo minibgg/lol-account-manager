@@ -17,7 +17,7 @@ use crate::error::AppError;
 use crate::history::{self, DAY};
 use crate::lobby::LiveGame;
 use crate::riot::{MatchSummary, RankedStats};
-use crate::storage::{Account, AccountId, unix_now};
+use crate::storage::{Account, AccountId, CachedProfile, unix_now};
 use crate::ui::command::{Invocation, Suggestion};
 use crate::ui::format;
 use crate::ui::keymap::{self, Action};
@@ -94,9 +94,9 @@ fn week_cell(account: &Account) -> (String, Color32) {
     }
 }
 
-/// Буква результата игры: W, L или · (ремейк).
+/// Буква результата игры: W, L или · (игра не в счёт: ремейк, тренировка, своя игра).
 pub fn game_letter(game: &MatchSummary) -> (&'static str, Color32) {
-    if game.remake {
+    if !game.counts() {
         ("·", theme::TEXT_HINT)
     } else if game.win {
         ("W", theme::GREEN_TEXT)
@@ -204,13 +204,14 @@ impl Table<'_> {
             cell
         };
 
-        let games = match cache.map(|c| c.matches.as_deref()) {
+        let recent = cache.map(CachedProfile::recent_games);
+        let games = match recent.as_ref().map(Option::as_deref) {
             None => job(&[("—", ink(theme::TEXT_HINT))], &font),
             Some(None) => job(&[("нет данных", ink(theme::TEXT_HINT))], &font),
             Some(Some([])) => job(&[("нет игр", ink(theme::TEXT_HINT))], &font),
             Some(Some(games)) => {
                 let mut parts = Vec::new();
-                for (index, game) in games.iter().take(5).enumerate() {
+                for (index, game) in games.iter().enumerate() {
                     if index > 0 {
                         parts.push((" ", ink(theme::TEXT_HINT)));
                     }
@@ -340,10 +341,10 @@ impl Details<'_> {
                 }
 
                 // Последние игры: по три в колонке, щелчок — подробности.
-                match cache.and_then(|c| c.matches.as_deref()) {
+                match cache.and_then(CachedProfile::recent_games) {
                     Some(games) if !games.is_empty() => {
                         ui.add_space(2.0);
-                        let games: Vec<_> = games.iter().take(5).enumerate().collect();
+                        let games: Vec<_> = games.into_iter().enumerate().collect();
                         let (left, right) = games.split_at(games.len().min(3));
                         ui.columns(2, |columns| {
                             for (column, list) in columns.iter_mut().zip([left, right]) {
@@ -796,4 +797,32 @@ fn help_section(ui: &mut Ui, section: &keymap::HelpSection) {
 /// Рамка вокруг области, в которой сейчас фокус клавиатуры (поиск), — янтарная.
 pub fn focus_outline(ui: &Ui, rect: Rect) {
     ui.painter().rect_stroke(rect, 2, Stroke::new(1.0, alpha(theme::ACCENT, 160)), StrokeKind::Inside);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::riot::PlayerStats;
+
+    /// W и L — только у игр, которые идут в счёт.
+    #[test]
+    fn uncounted_games_get_a_dot() {
+        let letter = |queue_id: i32, win: bool, remake: bool| {
+            let game = MatchSummary {
+                id: String::new(),
+                win,
+                remake,
+                queue_id,
+                played_at: 0,
+                duration_secs: 0,
+                stats_version: 0,
+                me: PlayerStats::default(),
+            };
+            game_letter(&game).0
+        };
+        assert_eq!((letter(420, true, false), letter(420, false, false)), ("W", "L"));
+        assert_eq!(letter(420, true, true), "·", "ремейк");
+        assert_eq!(letter(3140, true, false), "·", "тренировка");
+        assert_eq!(letter(0, false, false), "·", "своя игра");
+    }
 }

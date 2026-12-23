@@ -101,9 +101,16 @@ pub fn chart(
         );
         return;
     }
-    // (запись, предыдущая запись, высота на «лестнице»)
+    // (запись, предыдущая запись того же сезона, высота на «лестнице»)
     let entries: Vec<(&RankPoint, Option<&RankPoint>, i32)> = (first.saturating_sub(1)..in_queue.len())
-        .map(|i| (in_queue[i], i.checked_sub(1).map(|j| in_queue[j]), history::ladder(&in_queue[i].stats)))
+        .map(|i| {
+            let point = in_queue[i];
+            let previous = i
+                .checked_sub(1)
+                .map(|j| in_queue[j])
+                .filter(|previous| history::same_season(&previous.stats, &point.stats));
+            (point, previous, history::ladder(&point.stats))
+        })
         .collect();
 
     // Диапазон по вертикали — целыми дивизионами (или тирами, если разброс большой).
@@ -188,8 +195,9 @@ pub fn chart(
         painter.line(points.clone(), Stroke::new(2.0, line_color));
     }
 
-    // Точки изменений: рост — зелёная, падение — красная; первая (начало периода) —
-    // цветом линии. Если точки совсем тесные, кружки не рисуем — остаётся линия.
+    // Точки изменений: рост — зелёная, падение — красная; первая (начало периода) и первая
+    // в новом сезоне — цветом линии. Если точки совсем тесные, кружки не рисуем — остаётся
+    // линия.
     if n == 1 || x(1) - x(0) >= 7.0 {
         for (index, (point, previous, pos)) in changes.iter().enumerate() {
             let delta = previous.map_or(0, |prev| history::ladder(&point.stats) - history::ladder(&prev.stats));
@@ -695,11 +703,17 @@ fn changes_list(ui: &mut egui::Ui, history: &[RankPoint], queue: Queue, since: i
     ui.label(theme::caps(&format!("Изменения · {}", steps.len())));
     ui.add_space(4.0);
     if steps.is_empty() {
-        let text = if history.iter().any(|p| p.queue == queue) {
-            "За этот период ранг не менялся."
-        } else {
-            "История пока пуста. Приложение запоминает ранг при каждом обновлении — \
-             после следующих игр здесь появятся изменения и график."
+        let mut newest = history.iter().rev().filter(|p| p.queue == queue);
+        let text = match (newest.next(), newest.next()) {
+            (None, _) => {
+                "История пока пуста. Приложение запоминает ранг при каждом обновлении — \
+                 после следующих игр здесь появятся изменения и график."
+            }
+            // Свежая запись есть, а изменения нет: предыдущая — из прошлого сезона.
+            (Some(last), Some(_)) if last.taken_at >= since => {
+                "Начался новый сезон. Изменения появятся после следующих игр."
+            }
+            _ => "За этот период ранг не менялся.",
         };
         ui.add(egui::Label::new(RichText::new(text).size(12.0).color(theme::TEXT_MUTED)).wrap());
         return;
@@ -765,6 +779,62 @@ fn change_row(ui: &mut egui::Ui, previous: &RankPoint, point: &RankPoint) {
 mod tests {
     use super::*;
     use crate::riot::{Division, Tier};
+
+    /// Надписи одного кадра и цвета кружков на графике — по порядку.
+    fn painted(mut draw: impl FnMut(&mut egui::Ui)) -> (Vec<String>, Vec<Color32>) {
+        fn collect(shape: &egui::Shape, texts: &mut Vec<String>, dots: &mut Vec<Color32>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.text().to_string()),
+                egui::Shape::Circle(circle) if circle.stroke.width > 0.0 => dots.push(circle.stroke.color),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, texts, dots)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| draw(ui));
+        let (mut texts, mut dots) = (Vec::new(), Vec::new());
+        output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut texts, &mut dots));
+        output.drop_without_applying_deltas();
+        (texts, dots)
+    }
+
+    /// Сброс сезона — не проигранная игра: точка на графике не красная, а список говорит о
+    /// новом сезоне, а не «ранг не менялся».
+    #[test]
+    fn season_reset_is_not_shown_as_a_loss() {
+        let now = unix_now();
+        let point = |at: i64, tier, lp, wins, losses| RankPoint {
+            queue: Queue::Solo,
+            taken_at: now - at,
+            stats: RankedStats {
+                tier,
+                division: Division::Four,
+                lp,
+                wins,
+                losses: Some(losses),
+            },
+        };
+        let mut history = vec![
+            point(20 * DAY, Tier::Platinum, 35, 244, 239),
+            point(2 * DAY, Tier::Iron, 40, 1, 0),
+        ];
+        let show = |history: &[RankPoint]| {
+            painted(|ui| {
+                chart(ui, history, Queue::Solo, now - 7 * DAY, now, vec2(DIALOG_WIDTH, 200.0), true);
+                changes_list(ui, history, Queue::Solo, now - 7 * DAY, 100.0);
+            })
+        };
+        let (texts, dots) = show(&history);
+        assert_eq!(dots, [theme::ACCENT_LIGHT, theme::ACCENT_LIGHT]);
+        assert!(texts.iter().any(|text| text.starts_with("Начался новый сезон")), "{texts:?}");
+
+        // Следующее поражение — обычное: красная точка и строка в списке.
+        history.push(point(DAY, Tier::Iron, 20, 1, 1));
+        let (texts, dots) = show(&history);
+        assert_eq!(dots, [theme::ACCENT_LIGHT, theme::ACCENT_LIGHT, theme::RED]);
+        assert!(texts.iter().any(|text| text == "−20 LP"), "{texts:?}");
+    }
 
     /// График «LP за игру» рисуется без паники: пустой, с одной игрой и с повышением.
     #[test]

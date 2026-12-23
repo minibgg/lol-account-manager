@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 
 use crate::lobby;
-use crate::riot::models::{FETCH_MATCHES, LeagueEntryDto, MATCH_STATS_VERSION};
+use crate::riot::models::{ArenaPlayer, FETCH_MATCHES, LeagueEntryDto, MATCH_STATS_VERSION, arena_teams, is_arena};
 use crate::riot::{MatchDetails, MatchSummary, PlayerLine, PlayerStats, RankedQueues, TeamDetails, Tier};
 
 /// `/lol-summoner/v1/current-summoner`, `/lol-summoner/v1/summoners?name=...`,
@@ -334,6 +334,9 @@ pub struct LcuParticipantStats {
     pub item5: i32,
     pub item6: i32,
     pub win: bool,
+    /// Арена: номер маленькой команды и её место. В других режимах — 0.
+    pub player_subteam_id: i32,
+    pub subteam_placement: i32,
     /// Ремейк: игру закончили в первые минуты.
     pub game_ended_in_early_surrender: bool,
 }
@@ -423,7 +426,24 @@ impl LcuGame {
             })
             .filter(|t| !t.players.is_empty())
             .collect();
-        // Режимы, где команды не 100/200 (Арена), — всех одним списком.
+        // В Арене 100 и 200 — не команды, а верхняя и нижняя половина итоговой таблицы.
+        if is_arena(self.queue_id) {
+            let small = arena_teams(
+                self.participants
+                    .iter()
+                    .map(|p| ArenaPlayer {
+                        team: p.stats.player_subteam_id,
+                        place: p.stats.subteam_placement,
+                        win: p.stats.win,
+                        line: player(p),
+                    })
+                    .collect(),
+            );
+            if !small.is_empty() {
+                teams = small;
+            }
+        }
+        // Режимы, где команды не 100/200, — всех одним списком.
         if teams.is_empty() && !self.participants.is_empty() {
             teams.push(TeamDetails {
                 win: false,
@@ -765,6 +785,32 @@ mod tests {
         let enemy = &d.teams[1];
         assert!(enemy.win && !enemy.players[0].is_me);
         assert_eq!((enemy.towers, enemy.dragons, enemy.kills()), (8, 2, 9));
+    }
+
+    /// Арена в ответе клиента: номер маленькой команды и место лежат в показателях игрока.
+    #[test]
+    fn converts_arena_details() {
+        let json = r#"{"gameId": 8, "platformId": "RU", "queueId": 1750,
+            "participants": [
+              {"participantId": 1, "teamId": 100, "stats": {"win": true, "playerSubteamId": 2, "subteamPlacement": 1}},
+              {"participantId": 2, "teamId": 100, "stats": {"win": true, "playerSubteamId": 1, "subteamPlacement": 2}},
+              {"participantId": 3, "teamId": 200, "stats": {"win": false, "playerSubteamId": 3, "subteamPlacement": 3}},
+              {"participantId": 4, "teamId": 100, "stats": {"win": true, "playerSubteamId": 1, "subteamPlacement": 2}}
+            ],
+            "participantIdentities": [
+              {"participantId": 1, "player": {"puuid": "a", "gameName": "Первый", "tagLine": "RU1"}},
+              {"participantId": 2, "player": {"puuid": "me", "gameName": "Я", "tagLine": "RU1"}},
+              {"participantId": 3, "player": {"puuid": "b", "gameName": "Третий", "tagLine": "RU1"}},
+              {"participantId": 4, "player": {"puuid": "c", "gameName": "Напарник", "tagLine": "RU1"}}
+            ]}"#;
+        let game: LcuGame = serde_json::from_str(json).unwrap();
+        let d = game.details(Some("me"));
+        let teams: Vec<(bool, Vec<&str>)> = d
+            .teams
+            .iter()
+            .map(|t| (t.win, t.players.iter().map(|p| p.riot_id.as_ref().unwrap().game_name.as_str()).collect()))
+            .collect();
+        assert_eq!(teams, [(true, vec!["Я", "Напарник"]), (true, vec!["Первый"]), (false, vec!["Третий"])]);
     }
 
     #[test]

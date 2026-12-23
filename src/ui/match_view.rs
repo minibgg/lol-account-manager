@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use crate::error::AppError;
 use crate::images::ImageKey;
+use crate::riot::models::is_arena;
 use crate::riot::{
     MatchDetails, MatchSummary, PlayerLine, PlayerStats, RankedQueues, RankedStats, RiotId, TeamDetails,
 };
@@ -176,6 +177,8 @@ const TEAM_RED: Color32 = Color32::from_rgb(0xE5, 0x73, 0x4B);
 /// что есть в краткой записи игры.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MyGame {
+    /// Старая запись Арены: кто был в команде, неизвестно, — долей команды нет.
+    pub team_unknown: bool,
     /// Участие в убийствах команды, %, и (мои убийства + помощь, убийства команды).
     pub kill_share: Option<(f32, u32, u32)>,
     /// Доля урона и золота команды, %.
@@ -190,6 +193,7 @@ pub struct MyGame {
 impl MyGame {
     pub fn new(me: &PlayerStats, details: Option<&MatchDetails>) -> Self {
         let mut game = Self {
+            team_unknown: false,
             kill_share: None,
             damage_share: None,
             gold_share: None,
@@ -204,20 +208,26 @@ impl MyGame {
         let Some(mine) = details.teams.iter().find(|t| t.is_mine()) else {
             return game;
         };
-        let team_kills = mine.kills();
-        let team_damage: u32 = mine.players.iter().map(|p| p.stats.damage).sum();
-        let team_gold: u32 = mine.players.iter().map(|p| p.stats.gold).sum();
-        let percent = |part: u32, whole: u32| (whole > 0).then(|| part as f32 * 100.0 / whole as f32);
-        game.kill_share = percent(me.kills + me.assists, team_kills).map(|p| (p, me.kills + me.assists, team_kills));
-        game.damage_share = percent(me.damage, team_damage);
-        game.gold_share = percent(me.gold, team_gold);
+        game.team_unknown = !details.teams_known();
+        if !game.team_unknown {
+            let team_kills = mine.kills();
+            let team_damage: u32 = mine.players.iter().map(|p| p.stats.damage).sum();
+            let team_gold: u32 = mine.players.iter().map(|p| p.stats.gold).sum();
+            let percent = |part: u32, whole: u32| (whole > 0).then(|| part as f32 * 100.0 / whole as f32);
+            game.kill_share = percent(me.kills + me.assists, team_kills).map(|p| (p, me.kills + me.assists, team_kills));
+            game.damage_share = percent(me.damage, team_damage);
+            game.gold_share = percent(me.gold, team_gold);
+        }
         game.best_kda = everyone.iter().all(|p| p.is_me || p.stats.kda_ratio() <= me.kda_ratio());
 
         if me.damage > 0 && everyone.iter().all(|p| p.is_me || p.stats.damage < me.damage) {
             game.highlights.push("Больше всех урона в игре".into());
         }
         game.highlights.extend(me.multikill_label().map(str::to_string));
-        if mine.players.len() > 1 && mine.players.iter().all(|p| p.is_me || p.stats.deaths > me.deaths) {
+        if !game.team_unknown
+            && mine.players.len() > 1
+            && mine.players.iter().all(|p| p.is_me || p.stats.deaths > me.deaths)
+        {
             game.highlights.push("Меньше всех смертей в команде".into());
         }
         // Оппонент по линии — соперник на той же позиции.
@@ -393,7 +403,10 @@ impl MatchDialog {
 fn stat_tiles(ui: &mut egui::Ui, me: &PlayerStats, game: &MyGame, duration_secs: u32, width: f32) {
     const GAP: f32 = 10.0;
     let minutes = duration_secs.max(60) as f32 / 60.0;
-    let unknown = || ("—".to_string(), "…".to_string());
+    let unknown = || {
+        let why = if game.team_unknown { "команда неизвестна" } else { "…" };
+        ("—".to_string(), why.to_string())
+    };
     let (kill_value, kill_sub) = game
         .kill_share
         .map_or_else(unknown, |(p, mine, team)| (format!("{p:.0}%"), format!("{mine} из {team} убийств команды")));
@@ -462,33 +475,45 @@ fn highlights(ui: &mut egui::Ui, highlights: &[String]) {
     ui.add_space(12.0);
 }
 
-/// Обе команды рядом: своя слева.
+/// Обе команды рядом: своя слева. В Арене команд больше двух — все чужие в колонке справа.
 fn teams(ui: &mut egui::Ui, details: &MatchDetails, images: &ImageStore, ranks: Ranks<'_>) {
     const GAP: f32 = 18.0;
     let max_damage = details.teams.iter().flat_map(|t| &t.players).map(|p| p.stats.damage).max().unwrap_or(0).max(1);
     let column = (ui.available_width() - GAP) / 2.0;
+    let (left, right) = details.teams.split_at(details.teams.len().min(1));
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
-        for team in &details.teams {
+        for list in [left, right] {
             ui.vertical(|ui| {
                 ui.set_width(column);
-                team_list(ui, team, details, max_damage, images, ranks, column);
+                team_list(ui, list, details, max_damage, images, ranks, column);
             });
         }
     });
 }
 
 /// «ваша команда · победа», под ней счёт («36 уб. · башни 9…») и пять строк игроков.
+/// `teams` — обычно одна команда; в колонке соперников Арены — все остальные.
 fn team_list(
     ui: &mut egui::Ui,
-    team: &TeamDetails,
+    teams: &[TeamDetails],
     details: &MatchDetails,
     max_damage: u32,
     images: &ImageStore,
     ranks: Ranks<'_>,
     width: f32,
 ) {
-    let who = if team.is_mine() { "Ваша команда" } else { "Соперники" };
+    const TEAM_GAP: f32 = 8.0;
+    let Some(team) = teams.first() else {
+        return;
+    };
+    let who = match (details.teams_known(), team.is_mine()) {
+        (true, true) => "Ваша команда",
+        (true, false) => "Соперники",
+        // Старая запись Арены: вместо команд — половины итоговой таблицы.
+        (false, _) if team.win => "Верхняя половина",
+        (false, _) => "Нижняя половина",
+    };
     let (result, color) = if details.remake {
         ("ремейк", theme::TEXT_MUTED)
     } else if team.win {
@@ -496,26 +521,37 @@ fn team_list(
     } else {
         ("поражение", theme::RED_TEXT)
     };
+    // У нескольких команд сразу общего исхода и счёта нет.
+    let several = teams.len() > 1;
+    let (title, color) = if several {
+        (who.to_string(), theme::TEXT_MUTED)
+    } else {
+        (format!("{who} · {result}"), color)
+    };
+    let score = if several {
+        format!("команд: {} · лучшие места сверху", teams.len())
+    } else if !details.teams_known() {
+        format!("{} уб. · кто с кем играл, не записано", team.kills())
+    } else if is_arena(details.queue_id) {
+        format!("{} уб.", team.kills())
+    } else {
+        format!("{} уб. · башни {} · драконы {} · бароны {}", team.kills(), team.towers, team.dragons, team.barons)
+    };
     // Счёт — второй строкой: в одну с «поражение» он не помещался, и надписи слипались.
     ui.spacing_mut().item_spacing.y = 2.0;
-    ui.label(theme::caps(&format!("{who} · {result}")).color(color));
-    ui.label(
-        RichText::new(format!(
-            "{} уб. · башни {} · драконы {} · бароны {}",
-            team.kills(),
-            team.towers,
-            team.dragons,
-            team.barons
-        ))
-        .size(11.0)
-        .color(theme::TEXT_MUTED),
-    );
+    ui.label(theme::caps(&title).color(color));
+    ui.label(RichText::new(score).size(11.0).color(theme::TEXT_MUTED));
     ui.add_space(4.0);
     ui.spacing_mut().item_spacing.y = 4.0;
-    let ruin = ruin::find(team, details);
-    for (index, player) in team.players.iter().enumerate() {
-        let reasons = ruin.as_ref().filter(|r| r.player == index).map(|r| r.reasons.as_slice());
-        player_row(ui, player, team, details, reasons, max_damage, images, ranks, width);
+    for (index, team) in teams.iter().enumerate() {
+        if index > 0 {
+            ui.add_space(TEAM_GAP);
+        }
+        let ruin = ruin::find(team, details);
+        for (index, player) in team.players.iter().enumerate() {
+            let reasons = ruin.as_ref().filter(|r| r.player == index).map(|r| r.reasons.as_slice());
+            player_row(ui, player, team, details, reasons, max_damage, images, ranks, width);
+        }
     }
 }
 
@@ -614,9 +650,10 @@ fn player_row(
     let bar = Rect::from_min_size(pos2(damage_rect.left(), rect.center().y + 6.0), vec2(damage_rect.width(), 4.0));
     painter.rect_filled(bar, 2, white(14));
     let share = stats.damage as f32 / max_damage as f32;
+    let team_known = details.teams_known();
     let color = if player.is_me {
         theme::ACCENT_LIGHT
-    } else if team.is_mine() {
+    } else if team_known && team.is_mine() {
         TEAM_BLUE
     } else {
         TEAM_RED
@@ -634,7 +671,7 @@ fn player_row(
             ui.separator();
         }
         let mut kda = format!("KDA {:.2}", stats.kda_ratio());
-        if let Some(kp) = player.kill_participation(team_kills) {
+        if let Some(kp) = player.kill_participation(team_kills).filter(|_| team_known) {
             kda.push_str(&format!(" · участие {kp:.0}%"));
         }
         ui.label(RichText::new(kda).size(12.0).color(kda_color(stats.kda_ratio())));
@@ -919,6 +956,80 @@ mod tests {
         let loading = MyGame::new(&me, None);
         assert_eq!(loading.kill_share, None);
         assert_eq!(loading.highlights, ["Тройное убийство"]);
+    }
+
+    /// Игра Арены: команды по двое — (победа, номера игроков). Игрок1 — это «я».
+    fn arena(teams: &[(bool, &[i32])]) -> MatchDetails {
+        let team = |(win, players): &(bool, &[i32])| TeamDetails {
+            win: *win,
+            towers: 0,
+            dragons: 0,
+            barons: 0,
+            players: players
+                .iter()
+                .map(|i| PlayerLine {
+                    riot_id: RiotId::parse(&format!("Игрок{i}#RU1")).ok(),
+                    is_me: *i == 1,
+                    stats: stats(*i),
+                })
+                .collect(),
+        };
+        MatchDetails { queue_id: 1700, teams: teams.iter().map(team).collect(), ..details() }
+    }
+
+    /// Тексты окна с этой игрой и место каждого.
+    fn texts(details: MatchDetails) -> Vec<Shown> {
+        let mut dialog = dialog();
+        dialog.summary.queue_id = details.queue_id;
+        dialog.details = Some(Ok(details));
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        watch(&ctx, &dialog, &mut 0.0, Vec::new())
+    }
+
+    /// Арена: слева — только своя маленькая команда, справа — все остальные, с просветом
+    /// между командами.
+    #[test]
+    fn arena_shows_my_small_team_against_the_others() {
+        let shown = texts(arena(&[(true, &[1, 2]), (true, &[3, 4]), (false, &[5, 6])]));
+        let place = |text: &str| -> Rect {
+            let found: Vec<Rect> = shown.iter().filter(|s| s.text == text).map(|s| s.rect).collect();
+            assert_eq!(found.len(), 1, "«{text}» — ровно один раз");
+            found[0]
+        };
+        let (mine, others) = (place("ваша команда · победа"), place("соперники"));
+        assert!(mine.right() < others.left(), "своя команда слева: {mine:?}, {others:?}");
+        place("команд: 2 · лучшие места сверху");
+        assert!(!shown.iter().any(|s| s.text.contains("башни")), "башен в Арене нет");
+        let left = |player: i32| place(&format!("Игрок{player}")).left();
+        assert!(left(2) < others.left(), "напарник — в моей колонке");
+        assert!([3, 4, 5, 6].iter().all(|i| left(*i) > others.left()), "остальные — справа");
+        // Между командами просвет больше, чем между игроками одной команды.
+        let top = |player: i32| place(&format!("Игрок{player}")).top();
+        assert!(top(5) - top(4) > top(4) - top(3), "3–4 и 5–6 — разные команды");
+
+        // Показатели — против своей маленькой команды: у двоих по 5 убийств.
+        let details = arena(&[(true, &[1, 2]), (true, &[3, 4]), (false, &[5, 6])]);
+        let game = MyGame::new(&stats(1), Some(&details));
+        assert_eq!(game.kill_share.map(|(_, mine, team)| (mine, team)), Some((12, 10)));
+        assert_eq!(game.damage_share, Some(50.0));
+    }
+
+    /// Старая запись Арены: половины таблицы — не команды, и долей «в команде» нет.
+    #[test]
+    fn old_arena_record_does_not_guess_the_team() {
+        let halves = || arena(&[(false, &[1, 2, 3, 4]), (true, &[5, 6, 7, 8])]);
+        let shown = texts(halves());
+        let has = |text: &str| shown.iter().any(|s| s.text == text);
+        assert!(has("нижняя половина · поражение") && has("верхняя половина · победа"));
+        assert!(has("команда неизвестна"), "вместо участия в убийствах");
+        assert!(!shown.iter().any(|s| s.text.starts_with("ваша команда") || s.text.starts_with("соперники")));
+
+        let mut me = stats(1);
+        me.deaths = 0;
+        let game = MyGame::new(&me, Some(&halves()));
+        assert_eq!((game.kill_share, game.damage_share, game.gold_share), (None, None, None));
+        assert!(!game.highlights.iter().any(|h| h.contains("в команде")), "{:?}", game.highlights);
     }
 
     #[test]

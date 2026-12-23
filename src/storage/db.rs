@@ -13,6 +13,7 @@ use tracing::{info, warn};
 use crate::error::{AppError, AppResult};
 use crate::history::{self, DAY, HISTORY_DAYS, Queue, RankPoint};
 use crate::lobby::Meeting;
+use crate::riot::models::{RECENT_MATCHES, teams_known};
 use crate::riot::{
     AccountSnapshot, DataSource, Division, MatchDetails, MatchSummary, RankedQueues, RankedStats, Region,
     RiotId, Tier,
@@ -113,7 +114,7 @@ const MIGRATIONS: &[&str] = &[
 ];
 
 /// За сколько дней загружаем время ранговых игр вместе со списком аккаунтов.
-/// С запасом: самый большой запас дней до сгорания ранга — 30.
+/// С запасом: самый большой запас дней до сгорания ранга — 28.
 pub const RANKED_GAMES_DAYS: i64 = 180;
 
 /// С этой версии схемы есть архив игр.
@@ -182,6 +183,15 @@ pub struct CachedProfile {
     pub matches: Option<Vec<MatchSummary>>,
     /// Когда получены (unix-время, секунды).
     pub fetched_at: i64,
+}
+
+impl CachedProfile {
+    /// «Последние игры» на главном экране: без тренировок и своих игр, новые первыми.
+    /// Место в этом списке — это и номер игры для клавиш 1–5. `None` — ещё не загружались.
+    pub fn recent_games(&self) -> Option<Vec<&MatchSummary>> {
+        let games = self.matches.as_ref()?;
+        Some(games.iter().filter(|g| !g.is_custom()).take(RECENT_MATCHES).collect())
+    }
 }
 
 /// Поля формы «Добавить / Изменить аккаунт» (без логина и пароля).
@@ -555,11 +565,21 @@ impl Db {
     }
 
     /// Номера игр архива, у которых уже есть подробности, — их загрузка истории пропускает.
+    /// Старых записей Арены (см. [`teams_known`]) здесь нет: их она возьмёт заново.
     pub fn matches_with_details(&self, id: AccountId) -> AppResult<HashSet<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT match_id FROM matches WHERE account_id = ?1 AND details_json IS NOT NULL")?;
-        let ids = stmt.query_map(params![id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT match_id, details_json FROM matches
+             WHERE account_id = ?1 AND details_json IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut ids = HashSet::new();
+        for row in rows {
+            let (match_id, json) = row?;
+            let outdated = serde_json::from_str::<slim::Details>(&json).is_ok_and(|d| !d.teams_known());
+            if !outdated {
+                ids.insert(match_id);
+            }
+        }
         Ok(ids)
     }
 
@@ -587,7 +607,8 @@ impl Db {
     /// Другие игроки в играх аккаунта (кроме него самого) — для «напарников» в окне
     /// «Профиль» и поиска по нику и чемпиону во «Всех играх»: номер игры → игроки.
     /// Только игры с подробностями. Свою команду узнаём по отметке `is_me`, а не по
-    /// порядку команд: так надёжнее для старых записей архива.
+    /// порядку команд: так надёжнее для старых записей архива. Где команды неизвестны
+    /// (см. [`teams_known`]), союзников нет.
     ///
     /// JSON подробностей разбираем здесь, в Rust, и только нужные поля (см. [`slim`]):
     /// так в разы быстрее, чем `json_each`/`json_extract` в SQL, а база всё это время
@@ -609,8 +630,9 @@ impl Db {
                 }
             };
             let mut list = Vec::new();
+            let teams_known = details.teams_known();
             for team in details.teams {
-                let ally = team.players.iter().any(|p| p.is_me);
+                let ally = teams_known && team.players.iter().any(|p| p.is_me);
                 for player in team.players.into_iter().filter(|p| !p.is_me) {
                     list.push(ArchivedPlayer {
                         riot_id: player.riot_id.and_then(|id| {
@@ -630,7 +652,8 @@ impl Db {
 
     /// Прошлые игры с игроками `players` из архивов всех аккаунтов — для пометки «уже
     /// встречались» на вкладке «Лобби». Ищем по Riot ID: в подробностях игр он есть у всех
-    /// десяти игроков, а PUUID — нет. Регистр не важен. Ремейки не берём.
+    /// десяти игроков, а PUUID — нет. Регистр не важен. Ремейки не берём, старые записи
+    /// Арены (см. [`teams_known`]) — тоже: «вместе» это было или «против», в них не видно.
     pub fn meetings(&self, players: &[RiotId]) -> AppResult<Vec<(RiotId, Meeting)>> {
         // Грубый отбор по тегу — в SQL (lower() в SQLite понимает только латиницу, поэтому
         // и здесь to_ascii_lowercase), точное сравнение имени и тега — уже здесь, в Rust.
@@ -649,7 +672,9 @@ impl Db {
                     json_extract(t.value, '$.win'),
                     json_extract(p.value, '$.riot_id.game_name'),
                     json_extract(p.value, '$.riot_id.tag_line'),
-                    json_extract(p.value, '$.stats.champion')
+                    json_extract(p.value, '$.stats.champion'),
+                    json_extract(m.details_json, '$.queue_id'),
+                    json_array_length(m.details_json, '$.teams')
              FROM matches m
              JOIN accounts a ON a.id = m.account_id,
                   json_each(m.details_json, '$.teams') t,
@@ -675,16 +700,22 @@ impl Db {
                 r.get::<_, Option<String>>(8)?.unwrap_or_default(),
                 r.get::<_, Option<String>>(9)?.unwrap_or_default(),
                 r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                teams_known(r.get::<_, Option<i32>>(11)?.unwrap_or(0), r.get::<_, i64>(12)? as usize),
             ))
         })?;
         let mut found = Vec::new();
         for row in rows {
-            let (match_id, played_at, account, team, account_id, summary_json, team_win, name, tag, champion) = row?;
+            let (match_id, played_at, account, team, account_id, summary_json, team_win, name, tag, champion, teams_known) = row?;
+            if !teams_known {
+                continue;
+            }
             let key = format!("{name}#{tag}").to_lowercase();
             let Some((_, player)) = wanted.iter().find(|(k, _)| *k == key) else {
                 continue;
             };
             let same_team = team == 0;
+            // Разбираем только у нужных игроков — их строк немного.
+            let summary: Option<MatchSummary> = serde_json::from_str(&summary_json).ok();
             found.push((
                 (*player).clone(),
                 Meeting {
@@ -693,10 +724,10 @@ impl Db {
                     account_id,
                     account,
                     same_team,
-                    won: team_win == same_team,
+                    // В Арене побеждает сразу несколько команд — итог берём из записи игры.
+                    won: summary.as_ref().map_or(team_win == same_team, |s| s.win),
                     champion,
-                    // Разбираем только у нужных игроков — их строк немного.
-                    summary: serde_json::from_str(&summary_json).ok(),
+                    summary,
                 },
             ));
         }
@@ -956,7 +987,16 @@ mod slim {
     #[derive(Deserialize)]
     pub struct Details {
         #[serde(default)]
+        pub queue_id: i32,
+        #[serde(default)]
         pub teams: Vec<Team>,
+    }
+
+    impl Details {
+        /// См. [`crate::riot::models::teams_known`].
+        pub fn teams_known(&self) -> bool {
+            crate::riot::models::teams_known(self.queue_id, self.teams.len())
+        }
     }
 
     #[derive(Deserialize)]
@@ -1295,6 +1335,58 @@ mod tests {
         assert!(db.archived_players(12345).unwrap().is_empty());
     }
 
+    /// Игра Арены аккаунта `owner`: маленькие команды (победа, игроки), своя — первой.
+    fn arena(id: &str, teams: &[(bool, &[&str])]) -> MatchDetails {
+        let team = |(win, names): &(bool, &[&str])| crate::riot::TeamDetails {
+            win: *win,
+            towers: 0,
+            dragons: 0,
+            barons: 0,
+            players: names
+                .iter()
+                .map(|name| crate::riot::PlayerLine {
+                    riot_id: RiotId::parse(&format!("{name}#EUW")).ok(),
+                    is_me: *name == "Main",
+                    stats: crate::riot::PlayerStats::default(),
+                })
+                .collect(),
+        };
+        MatchDetails { queue_id: 1700, teams: teams.iter().map(team).collect(), ..details(id) }
+    }
+
+    /// Арена: союзники — только своя маленькая команда. В старых записях вместо команд —
+    /// половины таблицы: кто там союзник, неизвестно, поэтому союзников и «встреч» нет, а
+    /// загрузка истории берёт такую игру заново.
+    #[test]
+    fn arena_allies_come_only_from_the_small_team() {
+        let mut db = Db::open_in_memory().unwrap();
+        let main = db.insert_account(&input("Main#EUW", Region::Euw)).unwrap();
+        let old = arena("EUW1_1", &[(false, &["Main", "Pal", "Foe"]), (true, &["Top"])]);
+        let new = arena("EUW1_2", &[(false, &["Main", "Pal"]), (true, &["Top"]), (false, &["Foe"])]);
+        for details in [&old, &new] {
+            let summary = MatchSummary { queue_id: 1700, ..game(&details.id, false) };
+            db.archive_game(main.id, &summary, details).unwrap();
+        }
+
+        let allies = |id: &str| -> Vec<String> {
+            let players = &db.archived_players(main.id).unwrap()[id];
+            assert_eq!(players.len(), 3, "искать по нику можно всех");
+            players.iter().filter(|p| p.ally).map(|p| p.riot_id.as_ref().unwrap().game_name.clone()).collect()
+        };
+        assert_eq!(allies("EUW1_1"), Vec::<String>::new());
+        assert_eq!(allies("EUW1_2"), ["Pal"]);
+
+        // Проиграли и мы, и «Foe» — но это не наша победа.
+        let seen = |name: &str| -> Vec<(String, bool, bool)> {
+            let player = RiotId::parse(&format!("{name}#EUW")).unwrap();
+            db.meetings(&[player]).unwrap().into_iter().map(|(_, m)| (m.match_id, m.same_team, m.won)).collect()
+        };
+        assert_eq!(seen("Pal"), [("EUW1_2".to_string(), true, false)]);
+        assert_eq!(seen("Foe"), [("EUW1_2".to_string(), false, false)]);
+
+        assert_eq!(db.matches_with_details(main.id).unwrap(), HashSet::from(["EUW1_2".to_string()]));
+    }
+
     /// Старая игра из загрузки истории ложится в архив сразу с подробностями;
     /// игры без подробностей в «уже загруженные» не попадают.
     #[test]
@@ -1370,6 +1462,28 @@ mod tests {
         let expected = vec![(Queue::Solo, now - 5 * DAY), (Queue::Flex, now - 3 * DAY), (Queue::Solo, now - DAY)];
         assert_eq!(db.get_account(a.id).unwrap().ranked_games, expected);
         assert_eq!(db.list_accounts().unwrap()[0].ranked_games, expected);
+    }
+
+    /// «Последние игры» на главном экране: пять новых без тренировок и своих игр.
+    #[test]
+    fn recent_games_skip_practice() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.insert_account(&input("Name#EUW", Region::Euw)).unwrap();
+        let mut recent = |matches: Option<Vec<MatchSummary>>| {
+            let mut snap = snapshot("p", "Name#EUW");
+            snap.matches = matches;
+            db.save_snapshot(a.id, &snap, 1).unwrap();
+            let cache = db.get_account(a.id).unwrap().cache.unwrap();
+            cache.recent_games().map(|games| games.iter().map(|g| g.id.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(recent(None), None, "ещё не загружались");
+        let played = |n: usize, queue_id: i32| MatchSummary { queue_id, ..game(&format!("EUW1_{n}"), true) };
+        assert_eq!(recent(Some(vec![played(9, 3140)])), Some(vec![]), "были только тренировки");
+        // Новые первыми: 9 и 7 — тренировка и своя игра.
+        let queues = [3140, 420, 3200, 450, 1700, 440, 420, 420];
+        let games = queues.iter().enumerate().map(|(i, queue_id)| played(9 - i, *queue_id)).collect();
+        let shown: Vec<String> = [8, 6, 5, 4, 3].iter().map(|n| format!("EUW1_{n}")).collect();
+        assert_eq!(recent(Some(games)), Some(shown));
     }
 
     #[test]

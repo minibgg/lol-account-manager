@@ -30,6 +30,7 @@ pub mod riot;
 pub mod ruin;
 pub mod single_instance;
 pub mod storage;
+pub mod switch;
 pub mod transfer;
 pub mod tray;
 pub mod ui;

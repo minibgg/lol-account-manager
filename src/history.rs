@@ -141,6 +141,28 @@ pub fn has_progress(old: &RankedStats, new: &RankedStats) -> bool {
         || matches!((old.losses, new.losses), (Some(a), Some(b)) if a != b)
 }
 
+/// Обе записи — из одного сезона? В начале сезона Riot сбрасывает ранг, и разница с прошлым
+/// сезоном — это не LP, проигранные в играх. О самом сбросе Riot API не сообщает, поэтому
+/// узнаём его по числам: игр стало меньше или ранг упал ниже, чем мог бы от игр.
+pub fn same_season(from: &RankedStats, to: &RankedStats) -> bool {
+    /// Столько LP одна игра не отнимет: обычно 15–50.
+    const GAME: i32 = 100;
+    let losses = from.losses.zip(to.losses);
+    let fell = ladder(from) - ladder(to);
+
+    // Внутри сезона победы и поражения только растут. Но Riot API может ответить с
+    // опозданием, рангом на игру-две раньше, — тогда и LP отличаются немного.
+    let missing = from.wins.saturating_sub(to.wins) + losses.map_or(0, |(from, to)| from.saturating_sub(to));
+    let restarted = missing > 2 || (missing > 0 && fell.abs() > 2 * GAME);
+
+    // Столько LP эти поражения отнять не могли (плюс две игры — запас на штрафы за выход из
+    // выбора чемпионов). Без игр ранг падает и от сгорания, но не ниже Изумруда.
+    let dropped = to.tier < Tier::Emerald
+        && losses.is_some_and(|(from, to)| fell > GAME * (to.saturating_sub(from) as i32 + 2));
+
+    !restarted && !dropped
+}
+
 /// «+19 LP», «−7 LP», «±0 LP».
 pub fn signed_lp(lp: i32) -> String {
     match lp {
@@ -162,15 +184,25 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// Для двух рангов одного сезона (см. [`same_season`]).
     pub fn between(from: &RankedStats, to: &RankedStats) -> Self {
         Self {
             lp: ladder(to) - ladder(from),
-            // saturating_sub — не уходить ниже нуля (после сброса сезона победы обнуляются).
+            // saturating_sub — не уходить ниже нуля (Riot API ответил рангом на игру раньше).
             wins: to.wins.saturating_sub(from.wins),
             losses: match (from.losses, to.losses) {
                 (Some(from), Some(to)) => Some(to.saturating_sub(from)),
                 _ => None,
             },
+        }
+    }
+
+    /// Сумма двух изменений.
+    fn plus(self, other: Self) -> Self {
+        Self {
+            lp: self.lp + other.lp,
+            wins: self.wins + other.wins,
+            losses: self.losses.zip(other.losses).map(|(a, b)| a + b),
         }
     }
 
@@ -189,30 +221,34 @@ impl Progress {
 }
 
 /// Точки одной очереди по порядку времени.
-fn of_queue(history: &[RankPoint], queue: Queue) -> impl DoubleEndedIterator<Item = &RankPoint> {
-    history.iter().filter(move |p| p.queue == queue)
+fn of_queue(history: &[RankPoint], queue: Queue) -> Vec<&RankPoint> {
+    history.iter().filter(|p| p.queue == queue).collect()
 }
 
 /// Что изменилось в очереди с момента `since`: последняя точка против ранга на момент
 /// `since` (последней точки до него, а если истории тогда ещё не было — первой после).
+/// Если внутри периода сбросили сезон, складываются изменения до сброса и после него.
 /// `None` — за период ничего не менялось или сравнивать не с чем.
 pub fn progress_since(history: &[RankPoint], queue: Queue, since: i64) -> Option<Progress> {
-    let last = of_queue(history, queue).next_back()?;
-    if last.taken_at < since {
-        return None; // за период изменений не было
-    }
-    let base = of_queue(history, queue)
-        .rev()
-        .find(|p| p.taken_at < since)
-        .or_else(|| of_queue(history, queue).next())?;
-    // ptr::eq — это одна и та же точка (единственная): сравнивать не с чем.
-    (!std::ptr::eq(base, last)).then(|| Progress::between(&base.stats, &last.stats))
+    let points = of_queue(history, queue);
+    let base = points.iter().rposition(|p| p.taken_at < since).unwrap_or(0);
+    points[base..]
+        // chunk_by режет список там, где условие для соседей не выполнено, — по сезонам.
+        .chunk_by(|a, b| same_season(&a.stats, &b.stats))
+        .filter(|season| season.len() > 1) // точка одна — сравнивать не с чем
+        .map(|season| Progress::between(&season[0].stats, &season[season.len() - 1].stats))
+        .reduce(Progress::plus)
 }
 
-/// Изменения по очереди — пары (предыдущая точка, точка), новые первыми.
+/// Изменения по очереди — пары (предыдущая точка, точка), новые первыми. Сброса сезона
+/// среди них нет: это не результат игр.
 pub fn steps(history: &[RankPoint], queue: Queue) -> Vec<(&RankPoint, &RankPoint)> {
-    let points: Vec<&RankPoint> = of_queue(history, queue).collect();
-    points.windows(2).rev().map(|pair| (pair[0], pair[1])).collect()
+    of_queue(history, queue)
+        .windows(2)
+        .rev()
+        .map(|pair| (pair[0], pair[1]))
+        .filter(|(before, after)| same_season(&before.stats, &after.stats))
+        .collect()
 }
 
 /// Из каких игр одно изменение ранга: ровно одна победа, ровно одно поражение или
@@ -255,8 +291,9 @@ pub fn lp_averages(steps: &[Progress]) -> (LpAverage, LpAverage) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GameRank {
     pub after: RankedStats,
-    /// На сколько LP ранг изменился с предыдущей записи истории.
-    pub lp: i32,
+    /// На сколько LP ранг изменился с предыдущей записи истории. `None` — та запись из
+    /// прошлого сезона (игра — первая в новом).
+    pub lp: Option<i32>,
     /// Сколько игр сыграно между двумя записями. 1 — изменение именно за эту игру;
     /// больше — приложение было закрыто, и `lp` — сумма за несколько игр.
     pub games: usize,
@@ -271,7 +308,7 @@ pub struct GameRank {
 pub fn game_ranks(history: &[RankPoint], games: &[MatchSummary]) -> HashMap<String, GameRank> {
     let mut out = HashMap::new();
     for queue in Queue::ALL {
-        let points: Vec<&RankPoint> = of_queue(history, queue).collect();
+        let points = of_queue(history, queue);
         // Ранговые игры очереди: (когда закончилась, игра), от старых к новым.
         let mut played: Vec<(i64, &MatchSummary)> = games
             .iter()
@@ -290,7 +327,8 @@ pub fn game_ranks(history: &[RankPoint], games: &[MatchSummary]) -> HashMap<Stri
                     newest.id.clone(),
                     GameRank {
                         after: after.stats.clone(),
-                        lp: ladder(&after.stats) - ladder(&before.stats),
+                        lp: same_season(&before.stats, &after.stats)
+                            .then(|| ladder(&after.stats) - ladder(&before.stats)),
                         games: to - from,
                     },
                 );
@@ -306,7 +344,7 @@ pub fn game_ranks(history: &[RankPoint], games: &[MatchSummary]) -> HashMap<Stri
 #[derive(Debug, Clone, PartialEq)]
 pub struct RankChange {
     pub queue: Queue,
-    /// `None` — до этого ранга не было (закончилась калибровка).
+    /// `None` — до этого ранга не было (закончилась калибровка) или он из прошлого сезона.
     pub before: Option<RankedStats>,
     pub after: RankedStats,
 }
@@ -332,8 +370,8 @@ pub fn rank_changes(before: &RankedQueues, after: &RankedQueues) -> Vec<RankChan
         .into_iter()
         .filter_map(|queue| {
             let new = queue.stats(after)?;
-            let old = queue.stats(before);
-            // is_none_or: ранга не было (калибровка) или он изменился.
+            let old = queue.stats(before).filter(|old| same_season(old, new));
+            // is_none_or: ранга не было (калибровка, новый сезон) или он изменился.
             old.is_none_or(|old| has_progress(old, new)).then(|| RankChange {
                 queue,
                 before: old.cloned(),
@@ -378,22 +416,12 @@ pub fn session(history: &[RankPoint], now: i64) -> Option<Session> {
     while start > 0 && history[start].taken_at - history[start - 1].taken_at <= SESSION_GAP {
         start -= 1;
     }
-    let (before, during) = history.split_at(start);
+    let started_at = history[start].taken_at;
     let queues: Vec<(Queue, Progress)> = Queue::ALL
         .into_iter()
-        .filter_map(|queue| {
-            let end = of_queue(during, queue).next_back()?;
-            // Ранг перед сессией; если истории до неё нет — первая точка сессии.
-            let base = of_queue(before, queue)
-                .next_back()
-                .or_else(|| of_queue(during, queue).next())?;
-            (!std::ptr::eq(base, end)).then(|| (queue, Progress::between(&base.stats, &end.stats)))
-        })
+        .filter_map(|queue| Some((queue, progress_since(history, queue, started_at)?)))
         .collect();
-    (!queues.is_empty()).then(|| Session {
-        started_at: during[0].taken_at,
-        queues,
-    })
+    (!queues.is_empty()).then_some(Session { started_at, queues })
 }
 
 #[cfg(test)]
@@ -416,6 +444,15 @@ mod tests {
 
     fn point(queue: Queue, taken_at: i64, stats: RankedStats) -> RankPoint {
         RankPoint { queue, taken_at, stats }
+    }
+
+    /// Ранг в конце прошлого сезона: Платина II.
+    fn platinum(lp: i32, wins: u32, losses: u32) -> RankedStats {
+        stats(Tier::Platinum, Division::Two, lp, wins, Some(losses))
+    }
+
+    fn iron(division: Division, lp: i32, wins: u32, losses: u32) -> RankedStats {
+        stats(Tier::Iron, division, lp, wins, Some(losses))
     }
 
     /// Ранговая игра: началась в `started`, шла 30 минут.
@@ -454,10 +491,93 @@ mod tests {
         ];
         let ranks = game_ranks(&history, &games);
         assert_eq!(ranks.len(), 2);
-        assert_eq!((ranks["RU_1"].lp, ranks["RU_1"].games, ranks["RU_1"].after.lp), (19, 1, 59));
+        assert_eq!((ranks["RU_1"].lp, ranks["RU_1"].games, ranks["RU_1"].after.lp), (Some(19), 1, 59));
         // Самая новая из двух получает сумму: Золото II 59 → Золото I 5 = +46.
-        assert_eq!((ranks["RU_4"].lp, ranks["RU_4"].games), (46, 2));
+        assert_eq!((ranks["RU_4"].lp, ranks["RU_4"].games), (Some(46), 2));
         assert_eq!(ranks["RU_4"].after.division, Division::One);
+    }
+
+    /// Новый сезон: игр стало меньше или ранг упал сильнее, чем могли отнять поражения.
+    #[test]
+    fn new_season_is_recognised() {
+        let last = platinum(35, 244, 239);
+        let new = |wins, losses| stats(Tier::Iron, Division::Four, 0, wins, losses);
+        assert!(!same_season(&last, &new(1, Some(0))), "после калибровки");
+        assert!(!same_season(&last, &new(0, None)), "поражения скрыты — видно по победам");
+        assert!(!same_season(&last, &platinum(35, 60, 50)), "ранг успели вернуть, но игр меньше");
+        assert!(!same_season(&iron(Division::Four, 40, 30, 45), &new(0, Some(1))), "ранг и был на дне");
+        // В прошлом сезоне сыграли только калибровку: игр почти столько же, а ранг другой.
+        let placed = stats(Tier::Silver, Division::Four, 10, 3, Some(2));
+        assert!(!same_season(&placed, &new(3, Some(0))));
+        // Riot не обнулил победы и поражения — столько LP одна игра всё равно не отнимет.
+        assert!(!same_season(&last, &new(244, Some(240))));
+    }
+
+    /// Обычные изменения, даже большие, за новый сезон не принимаются.
+    #[test]
+    fn usual_changes_stay_in_one_season() {
+        let last = platinum(35, 244, 239);
+        assert!(same_season(&last, &last.clone()));
+        assert!(same_season(&last, &platinum(54, 245, 239)), "победа");
+        assert!(same_season(&last, &platinum(0, 244, 240)), "поражение");
+        // Приложение было закрыто: 4 победы и 24 поражения — с Платины II до Золота II.
+        let unlucky = stats(Tier::Gold, Division::Two, 35, 248, Some(263));
+        assert!(same_season(&last, &unlucky));
+        // Поражения скрыты: сколько их было, неизвестно — такое падение возможно.
+        assert!(same_season(&last, &RankedStats { losses: None, ..unlucky }));
+        // Ранг сгорал неделю без игр: Алмаз II → Изумруд I.
+        let diamond = stats(Tier::Diamond, Division::Two, 40, 120, Some(110));
+        assert!(same_season(&diamond, &stats(Tier::Emerald, Division::One, 75, 120, Some(110))));
+        // Riot API ответил с опозданием — рангом на игру раньше.
+        assert!(same_season(&last, &platinum(56, 244, 238)));
+        assert!(same_season(&last, &platinum(16, 243, 239)));
+    }
+
+    /// Сброс сезона внутри периода: игры до него и после него считаются, а сам скачок — нет.
+    #[test]
+    fn season_reset_is_not_lost_lp() {
+        let now = 100 * DAY;
+        let history = vec![
+            point(Queue::Solo, now - 9 * DAY, platinum(55, 244, 238)),
+            point(Queue::Solo, now - 5 * DAY, platinum(35, 244, 239)),
+            point(Queue::Solo, now - 3 * DAY, iron(Division::Four, 0, 1, 0)), // калибровка
+            point(Queue::Solo, now - 2 * DAY, iron(Division::Three, 10, 2, 0)),
+            point(Queue::Solo, now - DAY, iron(Division::Four, 90, 2, 1)),
+        ];
+        // −20 в прошлом сезоне, +110 и −20 в новом.
+        let week = progress_since(&history, Queue::Solo, now - 7 * DAY).unwrap();
+        assert_eq!((week.lp, week.wins, week.losses), (70, 1, Some(2)));
+        let changes: Vec<i32> = steps(&history, Queue::Solo)
+            .iter()
+            .map(|(before, after)| Progress::between(&before.stats, &after.stats).lp)
+            .collect();
+        assert_eq!(changes, [-20, 110, -20], "в списке — те же изменения, без сброса");
+
+        // Период целиком в новом сезоне.
+        let after_reset = progress_since(&history, Queue::Solo, now - 3 * DAY / 2).unwrap();
+        assert_eq!((after_reset.lp, after_reset.wins, after_reset.losses), (-20, 0, Some(1)));
+        // За период — только калибровка: сравнивать не с чем.
+        assert_eq!(progress_since(&history[..3], Queue::Solo, now - 4 * DAY), None);
+
+        // Поражения одного из сезонов неизвестны — значит, и сумма тоже.
+        let mut hidden = history;
+        hidden[4].stats.losses = None;
+        let week = progress_since(&hidden, Queue::Solo, now - 7 * DAY).unwrap();
+        assert_eq!((week.lp, week.losses), (70, None));
+    }
+
+    /// Первая игра сезона: ранг после неё есть, а сравнить его не с чем.
+    #[test]
+    fn first_game_of_a_season_has_no_lp_change() {
+        let history = [
+            point(Queue::Solo, 1_000, platinum(35, 244, 239)),
+            point(Queue::Solo, 5_000, iron(Division::Four, 0, 1, 0)),
+            point(Queue::Solo, 9_000, iron(Division::Three, 10, 2, 0)),
+        ];
+        let games = [ranked_game("RU_1", 420, 2_000), ranked_game("RU_2", 420, 6_000)];
+        let ranks = game_ranks(&history, &games);
+        assert_eq!((ranks["RU_1"].after.tier, ranks["RU_1"].lp), (Tier::Iron, None));
+        assert_eq!((ranks["RU_2"].after.lp, ranks["RU_2"].lp), (10, Some(110)));
     }
 
     #[test]
@@ -519,6 +639,16 @@ mod tests {
             after: gold(Division::Two, 75, 11, 9),
         };
         assert_eq!(demoted.promotion(), Some(false));
+    }
+
+    /// Первая игра после сброса — как калибровка: без «понижения» и минус полутора тысяч LP.
+    #[test]
+    fn season_reset_looks_like_a_placement() {
+        let queues = |solo| RankedQueues { solo: Some(solo), flex: None };
+        let new = iron(Division::Four, 0, 1, 0);
+        let changes = rank_changes(&queues(platinum(35, 244, 239)), &queues(new.clone()));
+        assert_eq!(changes, [RankChange { queue: Queue::Solo, before: None, after: new }]);
+        assert_eq!((changes[0].progress(), changes[0].promotion()), (None, None));
     }
 
     #[test]
@@ -586,5 +716,21 @@ mod tests {
         // Истории до сессии нет: считаем от первой точки сессии.
         let fresh = &history[1..];
         assert_eq!(session(fresh, now).unwrap().queues[0].1.lp, -18);
+    }
+
+    /// Калибровка нового сезона сессию не портит: считаются игры после неё.
+    #[test]
+    fn session_skips_the_season_reset() {
+        let now = 50 * DAY;
+        let hour = 3600;
+        let history = [
+            point(Queue::Solo, now - DAY, platinum(35, 244, 239)),
+            point(Queue::Solo, now - 2 * hour, iron(Division::Four, 0, 1, 0)),
+            point(Queue::Solo, now - hour, iron(Division::Three, 10, 2, 0)),
+        ];
+        let s = session(&history, now).unwrap();
+        assert_eq!(s.queues, [(Queue::Solo, Progress { lp: 110, wins: 1, losses: Some(0) })]);
+        assert_eq!(s.started_at, now - 2 * hour);
+        assert_eq!(session(&history[..2], now), None, "сыграна только калибровка");
     }
 }

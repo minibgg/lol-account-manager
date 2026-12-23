@@ -42,6 +42,7 @@ use crate::riot::{
     RiotId,
 };
 use crate::riot::client::HISTORY_PAGE;
+use crate::riot::models::CurrentGameDto;
 use crate::storage::{
     Account, AccountId, AccountInput, Credentials, SecretChange, Storage, same_riot_id, unix_now,
 };
@@ -709,9 +710,10 @@ impl Worker {
     /// (кроме того, что в клиенте: про него всё знает сам клиент). Нужен API-ключ.
     async fn watch_live_games(self) {
         let mut last: Vec<(AccountId, LiveGame)> = Vec::new();
+        let mut puuids = ApiPuuids::new();
         tokio::time::sleep(LIVE_FIRST_POLL).await;
         loop {
-            let now = self.live_games().await;
+            let now = self.live_games(&mut puuids).await;
             if now != last {
                 self.events.send(Event::LiveGames(now.clone()));
                 last = now;
@@ -720,7 +722,7 @@ impl Worker {
         }
     }
 
-    async fn live_games(&self) -> Vec<(AccountId, LiveGame)> {
+    async fn live_games(&self, puuids: &mut ApiPuuids) -> Vec<(AccountId, LiveGame)> {
         if !self.riot.has_api_key() {
             return Vec::new();
         }
@@ -731,46 +733,39 @@ impl Worker {
             LcuStatus::Connected { region, riot_id, puuid } => Some((region, riot_id, puuid)),
             _ => None,
         };
+        let in_client = |account: &Account| {
+            client.as_ref().is_some_and(|(region, riot_id, lcu_puuid)| is_same_account(account, *region, riot_id, lcu_puuid))
+        };
+        let games = games_in_progress(
+            accounts.iter().filter(|account| !in_client(account)).collect(),
+            puuids,
+            |account| async move { self.riot.account_by_riot_id(&account.riot_id, account.region).await.map(|a| a.puuid) },
+            |puuid, region| async move { self.riot.active_game(&puuid, region).await },
+        )
+        .await;
         let mut live = Vec::new();
-        for account in &accounts {
-            // Нужен PUUID Riot API: он появляется после первого обновления через API.
-            let Some(puuid) = &account.puuid else {
-                continue;
+        for (account, puuid, game) in games {
+            let champion_id = game
+                .participants
+                .iter()
+                .find(|p| p.puuid.as_deref() == Some(puuid.as_str()))
+                .map_or(0, |p| p.champion_id);
+            let champion = match self.images.champion_names().await {
+                Ok(names) => names.get(&champion_id).cloned().unwrap_or_default(),
+                Err(_) => String::new(),
             };
-            if client.as_ref().is_some_and(|(region, riot_id, lcu_puuid)| is_same_account(account, *region, riot_id, lcu_puuid)) {
-                continue;
-            }
-            match self.riot.active_game(puuid, account.region).await {
-                Ok(Some(game)) => {
-                    let champion_id = game
-                        .participants
-                        .iter()
-                        .find(|p| p.puuid.as_deref() == Some(puuid.as_str()))
-                        .map_or(0, |p| p.champion_id);
-                    let champion = match self.images.champion_names().await {
-                        Ok(names) => names.get(&champion_id).cloned().unwrap_or_default(),
-                        Err(_) => String::new(),
-                    };
-                    live.push((
-                        account.id,
-                        LiveGame {
-                            game_id: game.game_id,
-                            queue_id: game.game_queue_config_id,
-                            champion_id,
-                            champion,
-                            position: String::new(),
-                            // Пока идёт загрузка, времени начала ещё нет.
-                            started_at: if game.game_start_time > 0 { game.game_start_time / 1000 } else { unix_now() },
-                        },
-                    ));
-                }
-                Ok(None) => {}
-                // Ключ истёк, лимит, нет сети — просто не знаем; попробуем в следующий раз.
-                Err(error) => {
-                    debug!(id = account.id, %error, "не удалось узнать, идёт ли игра");
-                    break;
-                }
-            }
+            live.push((
+                account.id,
+                LiveGame {
+                    game_id: game.game_id,
+                    queue_id: game.game_queue_config_id,
+                    champion_id,
+                    champion,
+                    position: String::new(),
+                    // Пока идёт загрузка, времени начала ещё нет.
+                    started_at: if game.game_start_time > 0 { game.game_start_time / 1000 } else { unix_now() },
+                },
+            ));
         }
         live
     }
@@ -2484,6 +2479,58 @@ pub fn is_same_account(account: &Account, region: Region, riot_id: &RiotId, lcu_
     }
 }
 
+/// Номера (PUUID) аккаунтов в Riot API, с которыми получился опрос «в игре».
+type ApiPuuids = HashMap<(RiotId, Region), String>;
+
+/// Кто из аккаунтов сейчас в игре: аккаунт, его номер (PUUID) в Riot API и сама игра.
+/// `find` находит номер по Riot ID, `ask` спрашивает игру по номеру.
+///
+/// Номера в базе может не быть (аккаунт обновлялся только через клиент League), а прежний —
+/// стать «чужим» (сменили ключ). Тогда находим его здесь и запоминаем в `puuids`, пока
+/// программа работает: со следующего опроса — снова один запрос на аккаунт.
+async fn games_in_progress<'a, Found, Answer>(
+    accounts: Vec<&'a Account>,
+    puuids: &mut ApiPuuids,
+    find: impl Fn(&'a Account) -> Found,
+    ask: impl Fn(String, Region) -> Answer,
+) -> Vec<(&'a Account, String, CurrentGameDto)>
+where
+    Found: Future<Output = AppResult<String>>,
+    Answer: Future<Output = AppResult<Option<CurrentGameDto>>>,
+{
+    let mut live = Vec::new();
+    for account in accounts {
+        let key = (account.riot_id.clone(), account.region);
+        let known = puuids.get(&key).or(account.puuid.as_ref()).cloned();
+        let mut answer = match known {
+            Some(puuid) => ask(puuid.clone(), account.region).await.map(|game| (puuid, game)),
+            None => Err(AppError::AccountNotFound),
+        };
+        if matches!(answer, Err(AppError::BadRequest | AppError::AccountNotFound)) {
+            answer = match find(account).await {
+                Ok(puuid) => ask(puuid.clone(), account.region).await.map(|game| (puuid, game)),
+                Err(error) => Err(error),
+            };
+        }
+        match answer {
+            Ok((puuid, game)) => {
+                live.extend(game.map(|game| (account, puuid.clone(), game)));
+                puuids.insert(key, puuid);
+            }
+            // Ник сменился или номер не подошёл — это только про этот аккаунт.
+            Err(error @ (AppError::BadRequest | AppError::AccountNotFound)) => {
+                debug!(id = account.id, %error, "не удалось узнать, идёт ли игра");
+            }
+            // Ключ истёк, лимит, нет сети — просто не знаем; попробуем в следующий раз.
+            Err(error) => {
+                debug!(id = account.id, %error, "не удалось узнать, идёт ли игра");
+                break;
+            }
+        }
+    }
+    live
+}
+
 /// Отметка «аккаунт обновляется».
 ///
 /// Пока guard жив, второй для того же аккаунта не выдаётся. Когда guard уничтожается
@@ -2606,6 +2653,77 @@ mod tests {
         assert!(game_recorded(&before, &account_after(59, ("RU_2", 420))));
         // ARAM: ранг не меняется — хватает самой игры.
         assert!(game_recorded(&before, &account_after(40, ("RU_2", 450))));
+    }
+
+    /// Опрос «в игре» с выдуманным Riot API: номер (PUUID) игрока — «ник/ключ», номер с другим
+    /// ключом — «чужой» (400), ника «Сменил» больше нет, «Дома» не играет, остальные в игре.
+    /// Возвращает, кто в игре и сколько ушло запросов.
+    async fn playing(accounts: &[Account], puuids: &mut ApiPuuids, key: &str) -> (Vec<AccountId>, u32) {
+        let requests = std::cell::Cell::new(0);
+        let games = games_in_progress(
+            accounts.iter().collect(),
+            puuids,
+            |account| {
+                requests.set(requests.get() + 1);
+                std::future::ready(match account.riot_id.game_name.as_str() {
+                    "Сменил" => Err(AppError::AccountNotFound),
+                    name => Ok(format!("{name}/{key}")),
+                })
+            },
+            |puuid, _| {
+                requests.set(requests.get() + 1);
+                std::future::ready(match puuid.split_once('/') {
+                    _ if key == "истёк" => Err(AppError::InvalidApiKey),
+                    Some((_, k)) if k != key => Err(AppError::BadRequest),
+                    Some(("Дома", _)) => Ok(None),
+                    _ => Ok(Some(CurrentGameDto {
+                        game_id: 1,
+                        game_start_time: 0,
+                        game_queue_config_id: 420,
+                        participants: vec![],
+                    })),
+                })
+            },
+        )
+        .await;
+        (games.iter().map(|(account, ..)| account.id).collect(), requests.get())
+    }
+
+    /// Аккаунт для опроса «в игре»; `puuid` — номер, сохранённый в базе.
+    fn polled(id: AccountId, name: &str, puuid: Option<&str>) -> Account {
+        Account {
+            id,
+            riot_id: RiotId::parse(&format!("{name}#RU1")).unwrap(),
+            puuid: puuid.map(str::to_string),
+            ..account_after(0, ("RU_1", 420))
+        }
+    }
+
+    /// Друга обновляли только через клиент League — номера в Riot API у него ещё нет.
+    #[tokio::test]
+    async fn live_poll_finds_accounts_without_a_saved_puuid() {
+        let accounts = [
+            polled(1, "Сменил", None),
+            polled(2, "Друг", None),
+            polled(3, "Дома", None),
+            polled(4, "Свой", Some("Свой/ключ")),
+        ];
+        let mut puuids = ApiPuuids::new();
+        // Ненайденный ник не мешает остальным.
+        assert_eq!(playing(&accounts, &mut puuids, "ключ").await, (vec![2, 4], 6));
+        // Номера запомнили: дальше по запросу на аккаунт.
+        assert_eq!(playing(&accounts, &mut puuids, "ключ").await, (vec![2, 4], 4));
+    }
+
+    #[tokio::test]
+    async fn live_poll_survives_a_new_key_and_stops_on_an_expired_one() {
+        let accounts = [polled(1, "Первый", Some("Первый/старый")), polled(2, "Второй", Some("Второй/старый"))];
+        let mut puuids = ApiPuuids::new();
+        // Сменили ключ: прежние номера «чужие» — ищем заново, но только один раз.
+        assert_eq!(playing(&accounts, &mut puuids, "новый").await, (vec![1, 2], 6));
+        assert_eq!(playing(&accounts, &mut puuids, "новый").await, (vec![1, 2], 2));
+        // Ключ истёк — остальных спрашивать незачем.
+        assert_eq!(playing(&accounts, &mut puuids, "истёк").await, (vec![], 1));
     }
 
     #[test]

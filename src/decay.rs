@@ -1,7 +1,7 @@
 //! Сгорание ранга: когда аккаунт начнёт терять LP из-за того, что на нём не играют.
 //!
 //! Правила Riot (одинаковые для Solo/Duo и Flex, считаются по каждой очереди отдельно):
-//! - Алмаз: каждая ранговая игра добавляет 7 «запасных» дней, запас — не больше 30.
+//! - Алмаз: каждая ранговая игра добавляет 7 «запасных» дней, запас — не больше 28.
 //!   Запас кончился — минус 50 LP в день.
 //! - Мастер, Грандмастер, Претендент: игра добавляет 1 день, запас — не больше 14.
 //!   Запас кончился — минус 75 LP в день.
@@ -39,7 +39,7 @@ pub struct Rules {
 pub fn rules(tier: Tier) -> Option<Rules> {
     match tier {
         Tier::Diamond => Some(Rules {
-            max_days: 30,
+            max_days: 28,
             days_per_game: 7,
             lp_per_day: 50,
         }),
@@ -164,31 +164,31 @@ mod tests {
     }
 
     #[test]
-    fn diamond_bank_is_capped_at_30_days() {
-        // Десять игр подряд — запас всё равно 30 дней, не 70.
+    fn diamond_bank_is_capped_at_28_days() {
+        // Десять игр подряд — запас всё равно 28 дней, не 70.
         let games: Vec<i64> = (0..10).map(|i| NOW - 5 * DAY + i * 3600).collect();
         let decay = estimate(&stats(Tier::Diamond), &games, NOW).unwrap();
-        // Последняя игра была 5 дней без 9 часов назад: осталось 25 дней с хвостиком.
-        assert_eq!(decay.days_left, 25);
+        // Последняя игра была 5 дней без 9 часов назад: осталось 23 дня с хвостиком.
+        assert_eq!(decay.days_left, 23);
         assert!(!decay.is_warning());
     }
 
     #[test]
     fn diamond_runs_out_after_a_long_break() {
-        // Одна игра 26 дней назад: 30 − 26 = 4 дня.
-        let decay = estimate(&stats(Tier::Diamond), &[NOW - 26 * DAY], NOW).unwrap();
+        // Одна игра 24 дня назад: 28 − 24 = 4 дня.
+        let decay = estimate(&stats(Tier::Diamond), &[NOW - 24 * DAY], NOW).unwrap();
         assert_eq!(decay.days_left, 4);
         assert!(decay.is_warning() && !decay.is_urgent() && !decay.is_active());
         assert_eq!(decay.short_label(), "↓4д");
-        // 40 дней назад: запас кончился 10 дней назад.
-        let decay = estimate(&stats(Tier::Diamond), &[NOW - 40 * DAY], NOW).unwrap();
+        // 28 дней назад: запас кончился сегодня.
+        let decay = estimate(&stats(Tier::Diamond), &[NOW - 28 * DAY], NOW).unwrap();
         assert!(decay.is_active() && decay.is_urgent());
         assert_eq!(decay.short_label(), "↓сгорает");
     }
 
     #[test]
     fn bank_drains_between_games() {
-        // Игра 60 дней назад (запас 30 → за 50 дней до нуля), потом игра 10 дней назад:
+        // Игра 60 дней назад (запас 28 → за 50 дней до нуля), потом игра 10 дней назад:
         // запас 0 + 7 = 7 дней, из них прошло 10 → уже сгорает.
         let games = [NOW - 60 * DAY, NOW - 10 * DAY];
         assert!(estimate(&stats(Tier::Diamond), &games, NOW).unwrap().is_active());

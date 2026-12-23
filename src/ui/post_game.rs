@@ -391,4 +391,15 @@ mod tests {
         assert_eq!(message.text, "+19 LP → Золото II · 59 LP");
         assert_eq!(message.detail.as_deref(), Some("Name#RU1"));
     }
+
+    /// Первая игра нового сезона: новый ранг — без «Понижения» и минус полутора тысяч LP.
+    #[test]
+    fn season_reset_is_not_a_demotion() {
+        let old = account(40, 100, &["RU_1"]);
+        let mut new = account(0, 1, &["RU_2", "RU_1"]);
+        let solo = new.cache.as_mut().and_then(|cache| cache.ranked.solo.as_mut()).unwrap();
+        (solo.tier, solo.division, solo.losses) = (Tier::Iron, Division::Four, Some(0));
+        let message = PostGame::detect(&old, &new).unwrap().notification();
+        assert_eq!(message.text, "Железо IV · 0 LP");
+    }
 }

@@ -85,8 +85,9 @@ mod imp {
                 Ok(Err(message)) => {
                     let _ = thread.join();
                     Err(AppError::Internal(format!(
-                        "сочетание {} занято другой программой ({message})",
-                        super::LABEL
+                        "сочетание {} занято другой программой ({})",
+                        super::LABEL,
+                        message.trim_end_matches('.')
                     )))
                 }
                 Err(_) => Err(AppError::Internal("поток горячей клавиши завершился".into())),

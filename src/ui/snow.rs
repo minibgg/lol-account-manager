@@ -677,7 +677,7 @@ impl Snow {
         self.area = area;
         let (minimized, dt) = ctx.input(|i| (i.viewport().minimized.unwrap_or(false), i.unstable_dt));
         let off = self.mode == WeatherMode::Off;
-        // Снег стоит, когда окно свёрнуто (его всё равно не видно), погода «выкл»
+        // Снег стоит, когда окно свёрнуто или в трее (его всё равно не видно), погода «выкл»
         // или в неактивном окне анимации остановлены (см. ui/perf.rs).
         let animate = !minimized && !off && super::perf::pace(ctx) != super::perf::Pace::Stopped;
         let target = match self.color {

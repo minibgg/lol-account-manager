@@ -196,8 +196,12 @@ impl Perf {
         self.rate == Rate::Monitor
     }
 
-    /// Темп анимаций: в активном окне — по частоте кадров, в неактивном — по `away`.
-    pub fn pace(&self, focused: bool) -> Pace {
+    /// Темп анимаций: в активном окне — по частоте кадров, в неактивном — по `away`,
+    /// а в спрятанном в трей (`hidden`) они стоят всегда: их никто не видит.
+    pub fn pace(&self, focused: bool, hidden: bool) -> Pace {
+        if hidden {
+            return Pace::Stopped;
+        }
         let active = match self.rate {
             Rate::Monitor | Rate::Unlimited => Pace::EveryFrame,
             Rate::Fps(n) => Pace::Every(interval(n)),
@@ -235,9 +239,9 @@ fn pace_id() -> Id {
 
 /// В начале кадра: запомнить темп для [`animate`], включить или выключить
 /// синхронизацию и плавные переходы.
-pub fn begin_frame(ctx: &egui::Context, frame: &mut eframe::Frame, perf: &Perf, focused: bool) {
+pub fn begin_frame(ctx: &egui::Context, frame: &mut eframe::Frame, perf: &Perf, focused: bool, hidden: bool) {
     let current = FramePace {
-        pace: perf.pace(focused),
+        pace: perf.pace(focused, hidden),
         started: Instant::now(),
     };
     ctx.data_mut(|d| d.insert_temp(pace_id(), current));
@@ -261,7 +265,7 @@ pub fn pace(ctx: &egui::Context) -> Pace {
 }
 
 /// Анимация идёт — заказать следующий кадр по выбранной частоте.
-/// Возвращает false, если анимации сейчас стоят (неактивное окно, «остановить»):
+/// Возвращает false, если анимации сейчас стоят (окно в трее или неактивно, «остановить»):
 /// тогда кадр не заказан, и вызывающий решает сам, когда проснуться.
 pub fn animate(ctx: &egui::Context) -> bool {
     let Some(current) = ctx.data(|d| d.get_temp::<FramePace>(pace_id())) else {
@@ -452,19 +456,30 @@ mod tests {
     #[test]
     fn pace_follows_focus() {
         let eco = Preset::Eco.settings().unwrap();
-        assert_eq!(eco.pace(true), Pace::Every(interval(60)));
-        assert_eq!(eco.pace(false), Pace::Stopped);
+        assert_eq!(eco.pace(true, false), Pace::Every(interval(60)));
+        assert_eq!(eco.pace(false, false), Pace::Stopped);
         let monitor = Perf::default();
-        assert_eq!(monitor.pace(true), Pace::EveryFrame);
-        assert_eq!(monitor.pace(false), Pace::Every(interval(30)));
+        assert_eq!(monitor.pace(true, false), Pace::EveryFrame);
+        assert_eq!(monitor.pace(false, false), Pace::Every(interval(30)));
         let slow = Perf {
             rate: Rate::Fps(20),
             away: Away::Fps(30),
             transitions: true,
         };
-        assert_eq!(slow.pace(false), Pace::Every(interval(20)));
+        assert_eq!(slow.pace(false, false), Pace::Every(interval(20)));
         assert!(!Preset::Max.settings().unwrap().vsync());
         assert!(monitor.vsync());
+    }
+
+    /// Окно в трее не видно: анимации стоят при любых настройках — даже «240 всегда».
+    #[test]
+    fn nothing_moves_in_the_tray() {
+        for preset in [Preset::Eco, Preset::Monitor, Preset::Max] {
+            let perf = preset.settings().unwrap();
+            assert_eq!(perf.pace(false, true), Pace::Stopped, "{preset:?}");
+            // Окно только что спрятали, а система ещё считает его активным.
+            assert_eq!(perf.pace(true, true), Pace::Stopped, "{preset:?}");
+        }
     }
 
     #[test]

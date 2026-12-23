@@ -571,27 +571,27 @@ fn consume_text(input: &mut egui::InputState, text: &str) -> bool {
 }
 
 /// Ячейка «ранг после игры»: «платина I 40lp −18». «+46/2» — изменение сразу за две игры
-/// (приложение было закрыто между ними). У неранговых игр ячейка пустая; «—» — ранговая
-/// игра, для которой в истории рангов записи нет.
+/// (приложение было закрыто между ними). У первой игры нового сезона — только ранг. У
+/// неранговых игр ячейка пустая; «—» — ранговая игра, для которой в истории рангов записи нет.
 fn rank_cell(game: &MatchSummary, rank: Option<&GameRank>) -> Vec<(String, egui::Color32)> {
     let Some(rank) = rank else {
         let ranked = Queue::from_queue_id(game.queue_id).is_some() && !game.remake;
         return vec![((if ranked { "—" } else { "" }).into(), theme::TEXT_HINT)];
     };
-    let lp = history::signed_lp(rank.lp);
-    let mut change = format!(" {}", lp.trim_end_matches(" LP"));
-    if rank.games > 1 {
-        change.push_str(&format!("/{}", rank.games));
+    let mut cell = vec![(terminal::rank_text(&rank.after), theme::tier_color(Some(rank.after.tier)))];
+    if let Some(lp) = rank.lp {
+        let mut change = format!(" {}", history::signed_lp(lp).trim_end_matches(" LP"));
+        if rank.games > 1 {
+            change.push_str(&format!("/{}", rank.games));
+        }
+        let color = match lp {
+            0 => theme::TEXT_MUTED,
+            1.. => theme::GREEN_TEXT,
+            _ => theme::RED_TEXT,
+        };
+        cell.push((change, color));
     }
-    let color = match rank.lp {
-        0 => theme::TEXT_MUTED,
-        lp if lp > 0 => theme::GREEN_TEXT,
-        _ => theme::RED_TEXT,
-    };
-    vec![
-        (terminal::rank_text(&rank.after), theme::tier_color(Some(rank.after.tier))),
-        (change, color),
-    ]
+    cell
 }
 
 /// Строка игры: «› 4 дн назад  W  экко  14/5/7  4.2  165  27:25  платина I 40lp −18  ранговая…».
@@ -635,10 +635,11 @@ fn row(ui: &egui::Ui, rect: Rect, game: &MatchSummary, rank: Option<&GameRank>, 
 }
 
 /// Итог по показанным играм: «N игр · xW yL · z%   чаще всего …» — куски текста своего цвета.
+/// Тренировки, свои игры и ремейки в списке есть, но в победы и поражения не входят.
 fn summary(visible: &[&MatchSummary]) -> Vec<(String, egui::Color32)> {
     let k = theme::TEXT_HINT;
-    let counted = visible.iter().filter(|g| !g.remake).count();
-    let wins = visible.iter().filter(|g| !g.remake && g.win).count();
+    let counted = visible.iter().filter(|g| g.counts()).count();
+    let wins = visible.iter().filter(|g| g.counts() && g.win).count();
     let losses = counted - wins;
     let mut summary = vec![
         (format!("{} игр", visible.len()), theme::TEXT),
@@ -659,10 +660,10 @@ fn summary(visible: &[&MatchSummary]) -> Vec<(String, egui::Color32)> {
     summary
 }
 
-/// «экко 12 · сайлас 5 · ривен 4» — самые частые чемпионы.
+/// «экко 12 · сайлас 5 · ривен 4» — самые частые чемпионы (без тренировок).
 fn top_champions(games: &[&MatchSummary], count: usize) -> String {
     let mut by_champion: HashMap<i32, (usize, String)> = HashMap::new();
-    for game in games {
+    for game in games.iter().filter(|g| !g.is_custom()) {
         let entry = by_champion
             .entry(game.me.champion_id)
             .or_insert_with(|| (0, match_view::champion_name(&game.me).to_lowercase()));
@@ -764,6 +765,43 @@ mod tests {
 
         view.filter = Filter::All;
         assert_eq!(top_champions(&view.visible(), 2), "экко 3 · ривен 1");
+    }
+
+    /// Тренировки и свои игры в списке есть, но ни в винрейт, ни в «чаще всего» не входят.
+    #[test]
+    fn practice_games_are_listed_but_not_counted() {
+        let games = [
+            game(245, "Экко", 420, true),
+            game(245, "Экко", 420, false),
+            game(92, "Ривен", 3140, true),
+            game(92, "Ривен", 3140, true),
+            game(92, "Ривен", 3200, true),
+        ];
+        let visible: Vec<&MatchSummary> = games.iter().collect();
+        let text: String = summary(&visible).into_iter().map(|(text, _)| text).collect();
+        assert_eq!(text, "5 игр · 1W 1L · 50%   чаще всего экко 2");
+    }
+
+    /// У первой игры нового сезона — только ранг, без изменения LP.
+    #[test]
+    fn rank_after_the_first_game_of_a_season_has_no_change() {
+        let ekko = game(245, "Экко", 420, true);
+        let text = |lp| -> String {
+            let rank = GameRank {
+                after: crate::riot::RankedStats {
+                    tier: crate::riot::Tier::Iron,
+                    division: crate::riot::Division::Four,
+                    lp: 20,
+                    wins: 1,
+                    losses: Some(0),
+                },
+                lp,
+                games: 1,
+            };
+            rank_cell(&ekko, Some(&rank)).into_iter().map(|(text, _)| text).collect()
+        };
+        assert_eq!(text(None), "железо IV 20lp");
+        assert_eq!(text(Some(-18)), "железо IV 20lp −18");
     }
 
     /// Поиск: по своему чемпиону, нику (часть, без учёта регистра) и чемпиону другого
