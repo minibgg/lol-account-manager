@@ -58,8 +58,8 @@ pub struct LcuChampSelectMember {
     pub tag_line: String,
 }
 
-/// Чемпион из `/lol-champions/v1/owned-champions-minimal` (там же — бесплатные на этой неделе).
-/// `/lol-champions/v1/owned-champions-minimal` — чемпионы аккаунта из клиента.
+/// `/lol-champions/v1/owned-champions-minimal` — чемпионы аккаунта из клиента (там же —
+/// бесплатные на этой неделе).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct LcuOwnedChampion {

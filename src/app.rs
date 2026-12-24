@@ -38,6 +38,7 @@ use crate::ui::account_card::CardAction;
 use crate::ui::account_form::{AccountForm, FormAction};
 use crate::ui::account_list::{self, ListView, SortOrder};
 use crate::ui::collection_view::CollectionView;
+use crate::ui::format;
 use crate::ui::perf::{self, FpsMeter, Perf};
 use crate::ui::image_store::ImageStore;
 use crate::ui::theme::{self, Weight};
@@ -84,7 +85,15 @@ const NOTICE_DURATION: Duration = Duration::from_secs(8);
 
 /// Сколько ждём второе нажатие («Пароль») после «Войти».
 const LOGIN_FLOW_TIMEOUT: Duration = Duration::from_secs(120);
+/// Сколько верим загруженному о других игроках — нынешним рангам и прошлым Clash. В трее
+/// программа живёт неделями, а за полчаса как раз проходит игра.
+const PLAYERS_FRESH_FOR: Duration = Duration::from_secs(30 * 60);
 
+/// Прошлые Clash игрока (или ошибка) и когда они загружены.
+type LoadedClash = (Instant, Result<ClashHistory, AppError>);
+
+/// Размер и место окна: под этим ключом их пишет в window.ron сам eframe.
+const WINDOW_KEY: &str = "window";
 /// Ключ сортировки в window.ron.
 const SORT_KEY: &str = "sort";
 /// «Сворачивать в трей при закрытии» в window.ron: «1» — включено. Хранится там, а не
@@ -141,6 +150,10 @@ struct DesktopState {
     hidden: bool,
     /// Окно сейчас активно (с ним работают) — тогда уведомления Windows не нужны.
     focused: bool,
+    /// Окно свёрнуто на панель задач.
+    minimized: bool,
+    /// Размер и место окна, пока оно не было свёрнуто (как их записал eframe), — см. `save`.
+    window: Option<String>,
     /// Когда показать уведомление о результате игры (см. [`TOAST_DELAY`]).
     toast_at: Option<Instant>,
     /// Когда проверить сгорание рангов (один раз после запуска).
@@ -192,6 +205,9 @@ struct SettingsState {
     busy: bool,
     /// Результат последнего действия: `Ok(текст)` или ошибка.
     result: Option<Result<&'static str, AppError>>,
+    /// Ключ истёк, а сказать об этом ещё не успели: сообщение внизу окна живёт несколько
+    /// секунд, поэтому его показывает `App::ui` — когда окно на экране, а не в трее.
+    key_expired: bool,
 }
 
 /// Настройка «спрашивать Windows Hello перед копированием пароля».
@@ -311,14 +327,16 @@ pub struct App {
     match_dialog: Option<MatchDialog>,
     /// Уже загруженные подробности: повторное открытие той же игры — без запроса.
     match_cache: HashMap<String, MatchDetails>,
-    /// Нынешние ранги игроков из открытых игр (на время работы программы).
+    /// Нынешние ранги игроков из открытых игр. Копятся с `player_ranks_since`, через
+    /// [`PLAYERS_FRESH_FOR`] — всё заново.
     player_ranks: HashMap<RiotId, RankedQueues>,
+    player_ranks_since: Instant,
     /// Игры, для которых ранги игроков сейчас загружаются.
     ranks_loading: HashSet<String>,
     /// Окно «прошлые Clash» (щелчок по нику на вкладке Clash): чьё.
     clash_history: Option<HistoryRequest>,
-    /// Загруженные прошлые Clash (на время работы программы); `None` — ещё загружаются.
-    clash_histories: HashMap<RiotId, Option<Result<ClashHistory, AppError>>>,
+    /// Загруженные прошлые Clash и когда они загружены; `None` — ещё загружаются.
+    clash_histories: HashMap<RiotId, Option<LoadedClash>>,
     /// Окно «История ранга» (щелчок по рангу на строке аккаунта).
     history_dialog: Option<HistoryDialog>,
     /// Карточка «после игры» в правом нижнем углу.
@@ -448,6 +466,7 @@ impl App {
             match_dialog: None,
             match_cache: HashMap::new(),
             player_ranks: HashMap::new(),
+            player_ranks_since: Instant::now(),
             ranks_loading: HashSet::new(),
             clash_history: None,
             clash_histories: HashMap::new(),
@@ -532,6 +551,8 @@ impl App {
             notifications,
             hidden: false,
             focused: false,
+            minimized: false,
+            window: cc.storage.and_then(|s| s.get_string(WINDOW_KEY)),
             toast_at: None,
             decay_check_at: None,
             decay_checked: false,
@@ -543,7 +564,8 @@ impl App {
     /// Нажатия в трее и просьбы второй копии. Вызывается из `logic`, которая работает
     /// и тогда, когда окно спрятано.
     fn desktop_events(&mut self, ctx: &egui::Context) {
-        self.desktop.focused = ctx.input(|i| i.viewport().focused) == Some(true);
+        (self.desktop.focused, self.desktop.minimized) =
+            ctx.input(|i| (i.viewport().focused == Some(true), i.viewport().minimized == Some(true)));
         self.pending_notifications(ctx);
         let mut show = false;
         let mut install = false;
@@ -593,11 +615,22 @@ impl App {
     /// Спрятать окно клавишей: с треем — в трей, без него — свернуть на панель задач.
     fn hide_window(&mut self, ctx: &egui::Context) {
         if self.desktop.tray.get().is_some() {
-            self.desktop.hidden = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hide_to_tray(ctx);
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
+    }
+
+    /// Спрятать окно в трей, каким бы оно ни было.
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.desktop.hidden = true;
+        if self.desktop.minimized {
+            // Если окно свернула другая программа, winit об этом не знает: пряча окно, он снимет
+            // признак «свёрнуто», но размер не вернёт, и «Открыть» покажет полоску 160×28.
+            // Команда только сообщает ему об этом — само окно уже свёрнуто и не меняется.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     /// Показать уведомление Windows — если они включены и окно сейчас не перед глазами
@@ -692,7 +725,8 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// Перехват закрытия окна: с включённым треем крестик (и Alt+F4) прячет окно.
+    /// Перехват закрытия окна: с включённым треем крестик, Alt+F4 и «Закрыть окно» на панели
+    /// задач прячут окно.
     fn close_to_tray(&mut self, ctx: &egui::Context) {
         // mem::take — забрать значение и оставить на его месте false.
         let hide_now = std::mem::take(&mut self.desktop.hide_on_start);
@@ -702,8 +736,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         if to_tray || hide_now {
-            self.desktop.hidden = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hide_to_tray(ctx);
         }
     }
 
@@ -760,7 +793,7 @@ impl App {
             Event::Lobby(_) => {}
             Event::Clash(state) => self.clash = state,
             Event::ClashHistoryLoaded { riot_id, result } => {
-                self.clash_histories.insert(riot_id, Some(result));
+                self.clash_histories.insert(riot_id, Some((Instant::now(), result)));
             }
             Event::LiveGames(games) => self.live = games.into_iter().collect(),
 
@@ -1034,10 +1067,11 @@ impl App {
             Event::HistoryDone { account, progress, error } => {
                 let name = self.accounts.iter().find(|a| a.id == account).map(|a| a.riot_id.to_string());
                 let name = name.unwrap_or_default();
+                let saved = progress.saved;
                 match &error {
-                    Some(e) => self.notify_error_text(format!("История {name}: {e} (загружено +{} игр)", progress.saved)),
-                    None if progress.stopped => self.notify(format!("История {name}: остановлено, +{} игр", progress.saved)),
-                    None => self.notify(format!("История {name} загружена: +{} новых игр", progress.saved)),
+                    Some(e) => self.notify_error_text(format!("История {name}: {e} (загружено новых игр: {saved})")),
+                    None if progress.stopped => self.notify(format!("История {name}: остановлено, новых игр: {saved}")),
+                    None => self.notify(format!("История {name} загружена, новых игр: {saved}")),
                 }
                 self.history_loads.insert(account, HistoryLoad { progress, running: false, error });
                 // Старые записи Арены загрузка обновила — открытые раньше больше не показываем.
@@ -1060,7 +1094,7 @@ impl App {
             Event::UpdateProgress { received, total } => self.update.progress = Some((received, total)),
             Event::UpdateInstalling => {
                 self.update.progress = None;
-                self.update.installing = true; // окно закроется в `ui`
+                self.update.installing = true; // окно закроется в `logic`
             }
             Event::HelloLockSaved(result) => {
                 self.hello.busy = false;
@@ -1072,6 +1106,11 @@ impl App {
             Event::UpdateFailed(error) => {
                 self.update.progress = None;
                 self.update.result = Some(Err(error));
+            }
+
+            Event::ApiKeyExpired => {
+                self.settings.result = Some(Err(AppError::InvalidApiKey));
+                self.settings.key_expired = true;
             }
 
             Event::Warning(error) => self.notify_error(&error),
@@ -1105,7 +1144,6 @@ impl App {
         }
     }
 
-    /// «Проверить сейчас» (кнопка в настройках или команда «обновление»).
     /// Сказать о новой версии: уведомление Windows с кнопкой «Обновить» и строка снизу.
     fn announce_update(&mut self, info: &UpdateInfo) {
         let one_click = self.update.can_install && info.installer.is_some();
@@ -1139,6 +1177,7 @@ impl App {
         self.backend.send(Command::InstallUpdate(info));
     }
 
+    /// «Проверить сейчас» (кнопка в настройках или команда «обновление»).
     fn check_update(&mut self) {
         if self.update.checking || self.update.progress.is_some() {
             return;
@@ -1252,12 +1291,16 @@ impl App {
     /// Окно «Подробности игры»: уже открывали — сразу, иначе просим фоновый поток
     /// (он возьмёт из архива, клиента League или Riot API).
     fn open_match(&mut self, id: AccountId, owner: RiotId, summary: MatchSummary) {
+        if self.player_ranks_since.elapsed() >= PLAYERS_FRESH_FOR {
+            self.player_ranks.clear();
+            self.player_ranks_since = Instant::now();
+        }
         let cached = self.match_cache.get(&summary.id).cloned();
         if let Some(details) = &cached {
             self.request_ranks(id, details);
         }
-        let details = cached.map(Ok);
-        if details.is_none() {
+        // Старую запись Арены показываем, но просим снова: вдруг теперь найдётся полная.
+        if !cached.as_ref().is_some_and(MatchDetails::teams_known) {
             self.backend.send(Command::LoadMatch {
                 account: id,
                 match_id: summary.id.clone(),
@@ -1267,7 +1310,7 @@ impl App {
             account: id,
             owner,
             summary,
-            details,
+            details: cached.map(Ok),
         });
     }
 
@@ -1446,10 +1489,14 @@ impl App {
         self.rate_limited_until = Some(Instant::now() + Duration::from_secs(secs));
     }
 
-    /// `impl Into<String>` — принимает и `&str`, и `String`.
-    /// Окно «прошлые Clash» игрока: загруженное — сразу, иначе (или после ошибки) — с запросом.
+    /// Окно «прошлые Clash» игрока: недавно загруженное — сразу, иначе (или после ошибки) —
+    /// с запросом.
     fn open_clash_history(&mut self, request: HistoryRequest) {
-        let loaded = matches!(self.clash_histories.get(&request.riot_id), Some(None | Some(Ok(_))));
+        let loaded = match self.clash_histories.get(&request.riot_id) {
+            Some(None) => true, // уже загружается
+            Some(Some((at, Ok(_)))) => at.elapsed() < PLAYERS_FRESH_FOR,
+            _ => false,
+        };
         if !loaded {
             self.load_clash_history(request.clone());
         }
@@ -1482,6 +1529,7 @@ impl App {
         }
     }
 
+    /// `impl Into<String>` — принимает и `&str`, и `String`.
     fn notify(&mut self, text: impl Into<String>) {
         self.notice = Some(Notice {
             text: text.into(),
@@ -1641,20 +1689,14 @@ impl App {
         }
     }
 
-    /// Карточка «после игры», модальные окна и закрытие ради установщика обновления.
+    /// Карточка «после игры» и модальные окна — поверх всего.
     fn overlays(&mut self, ctx: &egui::Context) {
-        // Карточка «после игры» и модальные окна — поверх всего.
         if let Some(card) = &mut self.post_game
             && card.show(ctx, &self.images)
         {
             self.post_game = None;
         }
         self.dialogs(ctx);
-        // Установщик новой версии запущен: закрываемся, чтобы он смог заменить exe-файл.
-        if self.update.installing {
-            self.desktop.quitting = true; // не в трей, а закрыться по-настоящему
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
     }
 
     /// Соло-ранг аккаунта, в который выполнен вход в клиенте League (для цвета снега).
@@ -1995,8 +2037,6 @@ impl App {
         }
     }
 
-    /// Экран «Аккаунты»: строка состояния списка, таблица и панель выбранного аккаунта.
-    /// Возвращает, что нажали мышью (выполнит `run`).
     /// «✓ обновлено до X · что нового ▸» над списком. Щелчок раскрывает пункты из
     /// CHANGELOG.md; строка висит, пока её не закроют ✕ (это запоминается в базе).
     fn whats_new_banner(&mut self, ui: &mut egui::Ui) {
@@ -2042,6 +2082,8 @@ impl App {
         }
     }
 
+    /// Экран «Аккаунты»: строка состояния списка, таблица и панель выбранного аккаунта.
+    /// Возвращает, что нажали мышью (выполнит `run`).
     fn accounts_page(&mut self, ui: &mut egui::Ui) -> Vec<Invocation> {
         let mut out = Vec::new();
         let font = theme::mono(terminal::FONT);
@@ -2754,7 +2796,7 @@ impl App {
             }
         }
         if let Some(request) = self.clash_history.clone() {
-            let state = self.clash_histories.get(&request.riot_id).and_then(Option::as_ref);
+            let state = self.clash_histories.get(&request.riot_id).and_then(Option::as_ref).map(|(_, result)| result);
             match clash_history_view::show(ctx, &request.riot_id, state, self.client_region()) {
                 HistoryAction::None => {}
                 HistoryAction::Close => self.clash_history = None,
@@ -3131,7 +3173,7 @@ impl App {
                     .set_parent(frame)
                     .set_title("Экспорт списка аккаунтов")
                     .add_filter("Список аккаунтов (JSON)", &["json"])
-                    .set_file_name(transfer::default_file_name(unix_now()))
+                    .set_file_name(transfer::default_file_name(format::local_day(unix_now())))
                     .save_file();
                 if let Some(path) = picked {
                     // Имя без расширения — добавим .json, чтобы файл легко было найти.
@@ -3202,7 +3244,7 @@ impl App {
                     .set_parent(frame)
                     .set_title("Зашифрованная копия аккаунтов")
                     .add_filter("Зашифрованная копия", &[vault::EXTENSION])
-                    .set_file_name(vault::default_file_name(unix_now()))
+                    .set_file_name(vault::default_file_name(format::local_day(unix_now())))
                     .save_file()
             {
                 let path = if path.extension().is_none() { path.with_extension(vault::EXTENSION) } else { path };
@@ -3245,8 +3287,10 @@ impl App {
             egui::Label::new(
                 RichText::new(
                     "Основной источник данных. Пока клиент запущен, уровни и ранги аккаунтов \
-                     его сервера обновляются через него — без ключа и без лимитов. Приложение \
-                     только читает данные: ничего не вводит в клиент и ничего в нём не нажимает.",
+                     его сервера обновляются через него — без ключа и без лимитов. В клиенте \
+                     приложение меняет только две вещи, обе по вашей команде: принимает игру \
+                     (автопринятие на вкладке «Лобби») и ставит фон профиля (вкладка «Обои»). \
+                     Остальное только читает.",
                 )
                 .size(12.0)
                 .color(theme::TEXT_MUTED),
@@ -3698,7 +3742,6 @@ fn own_accounts(accounts: &[Account]) -> Vec<Account> {
     accounts.iter().filter(|a| !a.friend).cloned().collect()
 }
 
-/// Текст-кнопка моноширинным шрифтом с подсказкой. Возвращает true при щелчке.
 /// Пункт «что нового»: `**жирное**` — светлым, остальное — приглушённым.
 fn release_note_job(note: &str, font: &egui::FontId) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
@@ -3762,6 +3805,7 @@ fn update_button(ui: &mut egui::Ui, badge: UpdateBadge) -> bool {
     }
 }
 
+/// Текст-кнопка моноширинным шрифтом с подсказкой. Возвращает true при щелчке.
 fn link(ui: &mut egui::Ui, text: &str, color: Color32, hint: &str) -> bool {
     ui.add(egui::Label::new(RichText::new(text).font(theme::mono(12.5)).color(color)).sense(egui::Sense::click()))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -3828,11 +3872,19 @@ fn client_status(status: &LcuStatus, phase: LobbyPhase) -> ClientStatus {
 impl eframe::App for App {
     /// Вызывается перед каждым кадром. Забираем все накопившиеся события:
     /// `try_recv` не ждёт, поэтому окно не тормозит, даже если событий нет.
+    ///
+    /// Для свёрнутого окна eframe вызывает только эту функцию, а `ui` — нет. Поэтому всё,
+    /// что должно работать и тогда (трей, закрытие, установка обновления), — здесь.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         while let Some(event) = self.backend.try_recv() {
             self.handle_event(event);
         }
         self.desktop_events(ctx);
+        // Установщик новой версии запущен: закрываемся, чтобы он смог заменить exe-файл.
+        if self.update.installing {
+            self.quit(ctx);
+        }
+        self.close_to_tray(ctx);
         perf::begin_frame(ctx, frame, &self.perf, self.desktop.focused, self.desktop.hidden);
     }
 
@@ -3849,7 +3901,9 @@ impl eframe::App for App {
             self.snow.begin(&ctx, ui.painter(), tier);
         }
         self.request_images();
-        self.close_to_tray(&ctx);
+        if std::mem::take(&mut self.settings.key_expired) {
+            self.notify_error_text(format!("{} — новый можно вставить в настройках", AppError::InvalidApiKey));
+        }
         self.expire_notice(&ctx);
         // Арты образов, которые давно не рисовались, — из памяти (их тысячи на «Обоях»).
         self.images.evict_unused(&ctx, Instant::now());
@@ -3901,6 +3955,15 @@ impl eframe::App for App {
     /// сохраняет сам). eframe вызывает это при выходе и раз в 30 секунд; всё
     /// попадает в window.ron в папке данных. Только несекретное: сейчас — сортировка.
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // У свёрнутого окна нет ни размера, ни места, а eframe только что записал именно их:
+        // в следующий раз окно открылось бы маленьким в углу. Возвращаем прежние.
+        if !self.desktop.minimized {
+            self.desktop.window = storage.get_string(WINDOW_KEY);
+        } else if let Some(window) = &self.desktop.window {
+            storage.set_string(WINDOW_KEY, window.clone());
+        } else {
+            storage.remove_string(WINDOW_KEY);
+        }
         storage.set_string(SORT_KEY, self.view.sort.key().to_string());
         // Сохраняем сами галочки, а не то, удалось ли их выполнить в этот раз.
         let tray = if self.desktop.tray.wanted() { "1" } else { "0" };

@@ -616,7 +616,7 @@ fn summary(ui: &mut egui::Ui, games: &[MatchSummary]) {
     let dot = (" · ", k);
     let totals = Totals::of(games);
 
-    let games_text = format!("{} игр", totals.games);
+    let games_text = lobby::games_count(totals.games);
     let record = format!("{}W {}L", totals.wins, totals.losses());
     let winrate = totals.winrate().map(|w| (format!("{w:.0}%"), winrate_color(w)));
     let streak = profile::streak(games).filter(|(_, n)| *n >= 2).map(|(win, n)| {

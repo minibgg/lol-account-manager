@@ -464,6 +464,12 @@ impl MatchDetails {
         teams_known(self.queue_id, self.teams.len())
     }
 
+    /// Стоит ли заменить этими подробностями старую запись Арены: здесь известны и команды,
+    /// и кто из игроков — мы сами.
+    pub fn is_better_than(&self, old: &Self) -> bool {
+        !old.teams_known() && self.teams_known() && self.teams.iter().any(TeamDetails::is_mine)
+    }
+
     /// Своя команда — первой (порядок остальных не меняется).
     pub fn put_my_team_first(&mut self) {
         // sort_by_key устойчивая: `false` (своя) раньше `true`.
@@ -1053,9 +1059,18 @@ mod tests {
         assert_eq!(d.teams[0].kills(), 6, "убийства — своей команды, а не половины таблицы");
 
         // Номеров нет (или есть не у всех) — остаются две половины: кто с кем, неизвестно.
+        let full = d;
         let d = game(&[("Второй", 100, 4, 2), ("Я", 200, 0, 0), ("Последний", 200, 0, 0)]);
         assert_eq!(teams(&d), [(false, names(&["Я", "Последний"])), (true, names(&["Второй"]))]);
         assert!(!d.teams_known());
+
+        // Такую запись архива меняем на полную, если в полной нашлись мы сами.
+        assert!(full.is_better_than(&d));
+        assert!(!d.is_better_than(&d), "команд по-прежнему нет");
+        assert!(!full.is_better_than(&full), "менять незачем");
+        let strangers = game(&[("Второй", 100, 4, 2), ("Первый", 100, 2, 1), ("Последний", 200, 3, 4)]);
+        assert!(strangers.teams_known() && !strangers.is_better_than(&d));
+
         // В обычных режимах команд две — и это именно команды.
         assert!(MatchDetails { queue_id: 420, ..d }.teams_known());
     }

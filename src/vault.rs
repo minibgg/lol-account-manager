@@ -221,9 +221,9 @@ pub fn open(bytes: &[u8], password: &str) -> AppResult<VaultPlan> {
     Ok(VaultPlan { entries, invalid })
 }
 
-/// Имя файла по умолчанию: «lol-accounts-2026-11-07.lolvault».
-pub fn default_file_name(unix_secs: i64) -> String {
-    crate::transfer::default_file_name(unix_secs).replace(".json", &format!(".{EXTENSION}"))
+/// Имя файла по умолчанию: «lol-accounts-2026-11-07.lolvault» (`day` — как у списка в JSON).
+pub fn default_file_name(day: i64) -> String {
+    crate::transfer::default_file_name(day).replace(".json", &format!(".{EXTENSION}"))
 }
 
 #[cfg(test)]

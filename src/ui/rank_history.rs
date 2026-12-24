@@ -452,11 +452,7 @@ fn lp_chart(ui: &mut egui::Ui, history: &[RankPoint], games: &[MatchSummary], qu
                 .semibold()
                 .color(theme::tier_color(Some(stats.tier))),
         );
-        let what = match bar.progress.step_games() {
-            StepGames::Win => "победа".to_string(),
-            StepGames::Loss => "поражение".to_string(),
-            StepGames::Several => format!("{} подряд", bar.progress.record()),
-        };
+        let what = step_text(&bar.progress);
         ui.label(
             RichText::new(format!("{} · {what}", history::signed_lp(bar.progress.lp)))
                 .size(11.5)
@@ -629,6 +625,21 @@ fn stat_tiles(ui: &mut egui::Ui, history: &[RankPoint], queue: Queue, since: i64
         },
     ];
     tile_row(ui, tiles);
+}
+
+/// Из чего сложилось одно изменение LP — для подсказки столбика.
+fn step_text(progress: &Progress) -> String {
+    match (progress.step_games(), progress.games()) {
+        (StepGames::Win, _) => "победа".to_string(),
+        (StepGames::Loss, _) => "поражение".to_string(),
+        // LP меняются и без игры: их снимают за выход из выбора чемпионов и за простой.
+        (StepGames::Several, Some(0)) if progress.lp < 0 => {
+            "без игр: выход из выбора чемпионов или сгорание ранга".to_string()
+        }
+        (StepGames::Several, Some(0)) => "без игр".to_string(),
+        (StepGames::Several, None) if progress.wins == 0 => "поражения скрыты".to_string(),
+        (StepGames::Several, _) => format!("{} подряд", progress.record()),
+    }
 }
 
 /// Четыре плитки для «LP за игру»: в среднем за победу и за поражение, итог, перекос.
@@ -834,6 +845,18 @@ mod tests {
         let (texts, dots) = show(&history);
         assert_eq!(dots, [theme::ACCENT_LIGHT, theme::ACCENT_LIGHT, theme::RED]);
         assert!(texts.iter().any(|text| text == "−20 LP"), "{texts:?}");
+    }
+
+    /// Выход из выбора чемпионов снимает LP без игры — это не «0W 0L подряд».
+    #[test]
+    fn change_without_games_is_not_a_streak() {
+        let text = |lp, wins, losses| step_text(&Progress { lp, wins, losses });
+        assert_eq!(text(-5, 0, Some(0)), "без игр: выход из выбора чемпионов или сгорание ранга");
+        assert_eq!(text(12, 0, Some(0)), "без игр");
+        assert_eq!(text(-30, 0, None), "поражения скрыты");
+        assert_eq!(text(21, 1, Some(0)), "победа");
+        assert_eq!(text(-18, 0, Some(1)), "поражение");
+        assert_eq!(text(24, 3, Some(2)), "3W 2L подряд");
     }
 
     /// График «LP за игру» рисуется без паники: пустой, с одной игрой и с повышением.

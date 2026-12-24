@@ -272,7 +272,6 @@ struct Ball {
 struct Snowman {
     built: f32,
     hat: bool,
-    col: usize,
 }
 
 struct Hat {
@@ -975,7 +974,7 @@ impl Snow {
         }
         let fill = if cs > 0.0 { hs / cs } else { 0.0 };
         if self.snowman.is_none() && fill > 0.7 && self.clock > self.snowman_cooldown {
-            self.snowman = Some(Snowman { built: 0.0, hat: true, col: cols - 10 });
+            self.snowman = Some(Snowman { built: 0.0, hat: true });
         }
         if let Some(man) = self.snowman.as_mut()
             && man.built < 1.0
@@ -1002,17 +1001,23 @@ impl Snow {
         }
     }
 
+    /// Столбец сугроба под серединой снеговика — всегда у правого края окна.
+    fn snowman_col(&self) -> usize {
+        self.heights.len().saturating_sub(10)
+    }
+
     /// Нижняя строка снеговика стоит на верхушке сугроба.
-    fn snowman_base(&self, man: &Snowman) -> (f32, f32) {
+    fn snowman_base(&self) -> (f32, f32) {
         let drift_bottom = self.drift.map_or(self.area.bottom(), |d| d.bottom());
-        let h = self.heights.get(man.col).copied().unwrap_or(0.0).floor();
-        let x = self.area.left() + (man.col as f32 - 3.0) * CW;
+        let col = self.snowman_col();
+        let h = self.heights.get(col).copied().unwrap_or(0.0).floor();
+        let x = self.area.left() + (col as f32 - 3.0) * CW;
         (x, drift_bottom - h * CH)
     }
 
     fn crumble_snowman(&mut self) {
         let Some(man) = self.snowman.take() else { return };
-        let (x, base) = self.snowman_base(&man);
+        let (x, base) = self.snowman_base();
         let shown = (man.built * SNOWMAN.len() as f32).ceil() as usize;
         for (r, line) in SNOWMAN.iter().enumerate() {
             let from_bottom = SNOWMAN.len() - 1 - r;
@@ -1031,7 +1036,7 @@ impl Snow {
             }
         }
         for j in -3..=3_i64 {
-            let col = man.col as i64 + j;
+            let col = self.snowman_col() as i64 + j;
             self.land(self.area.left() + col as f32 * CW, 2.0);
         }
         self.snowman_box = None;
@@ -1246,7 +1251,7 @@ impl Snow {
     fn poke_snowman(&mut self) {
         let Some(man) = self.snowman.as_ref() else { return };
         if man.hat && man.built >= 1.0 {
-            let (x, base) = self.snowman_base(man);
+            let (x, base) = self.snowman_base();
             let side = if self.rng.next() < 0.5 { -1.0 } else { 1.0 };
             let vx = side * (1.5 + self.rng.next() * 2.0);
             let vr = (self.rng.next() - 0.5) * 0.3;
@@ -1314,7 +1319,7 @@ impl Snow {
         // Снеговик.
         self.snowman_box = None;
         if let Some(man) = self.snowman.as_ref() {
-            let (x, base) = self.snowman_base(man);
+            let (x, base) = self.snowman_base();
             let shown = (man.built * SNOWMAN.len() as f32).ceil() as usize;
             for (r, line) in SNOWMAN.iter().enumerate() {
                 let from_bottom = SNOWMAN.len() - 1 - r;
@@ -1398,6 +1403,27 @@ mod tests {
         let cols = 120;
         assert!(drift_cap(0, cols) > drift_cap(cols / 2, cols) * 2.0);
         assert!(drift_cap(cols - 1, cols) > drift_cap(cols / 2, cols) * 2.0);
+    }
+
+    /// Окно растянули или сжали — снеговик снова у правого края, а не посередине и не за краем.
+    #[test]
+    fn snowman_stays_at_the_right_edge() {
+        let window = |width: f32| Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 600.0));
+        let mut snow = Snow { drift: Some(window(1100.0)), clock: 1.0, ..Snow::default() };
+        snow.resize(window(1100.0));
+        let cols = snow.heights.len();
+        snow.heights = (0..cols).map(|i| drift_cap(i, cols)).collect();
+        snow.step_snowman(1.0);
+        assert!(snow.snowman.is_some(), "сугроб полный — снеговик слепился");
+
+        let gap = |snow: &Snow| snow.area.right() - snow.snowman_base().0;
+        let before = gap(&snow);
+        let chars = SNOWMAN.iter().map(|line| line.chars().count()).max().unwrap();
+        assert!(before >= chars as f32 * CW, "снеговик помещается в окно целиком: до края {before}");
+        for width in [1600.0, 940.0] {
+            snow.resize(window(width));
+            assert!((gap(&snow) - before).abs() <= CW, "ширина {width}: до края {}, было {before}", gap(&snow));
+        }
     }
 
     #[test]

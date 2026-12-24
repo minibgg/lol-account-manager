@@ -16,6 +16,7 @@ use eframe::egui::{self, Align, Layout, Margin, Rect, RichText, Sense, Stroke, p
 
 use crate::error::AppError;
 use crate::history::{self, GameRank, Queue, RankPoint};
+use crate::lobby::games_count;
 use crate::messages::HistoryProgress;
 use crate::riot::{MatchSummary, RiotId};
 use crate::storage::{AccountId, ArchivedPlayer};
@@ -183,13 +184,13 @@ impl HistoryLoad {
         };
         let HistoryProgress { scanned, saved, stopped } = load.progress;
         if load.running {
-            let text = format!("загружаю историю… +{saved} игр, просмотрено {scanned} — можно закрыть окно");
+            let text = format!("загружаю историю… новых игр: {saved}, просмотрено: {scanned} — можно закрыть окно");
             return (text, theme::ACCENT_TEXT);
         }
         match &load.error {
             Some(error) => (format!("! {error} — загружено +{saved}, h — продолжить"), theme::RED_TEXT),
-            None if stopped => (format!("остановлено: +{saved} игр, h — продолжить с того же места"), theme::TEXT_MUTED),
-            None => (format!("история загружена: +{saved} новых игр, всего просмотрено {scanned}"), theme::GREEN_TEXT),
+            None if stopped => (format!("остановлено, новых игр: {saved}, h — продолжить с того же места"), theme::TEXT_MUTED),
+            None => (format!("история загружена, новых игр: {saved}, всего просмотрено: {scanned}"), theme::GREEN_TEXT),
         }
     }
 }
@@ -642,7 +643,7 @@ fn summary(visible: &[&MatchSummary]) -> Vec<(String, egui::Color32)> {
     let wins = visible.iter().filter(|g| g.counts() && g.win).count();
     let losses = counted - wins;
     let mut summary = vec![
-        (format!("{} игр", visible.len()), theme::TEXT),
+        (games_count(visible.len() as u32), theme::TEXT),
         (" · ".into(), k),
         (format!("{wins}W {losses}L"), theme::TEXT),
     ];
@@ -780,6 +781,8 @@ mod tests {
         let visible: Vec<&MatchSummary> = games.iter().collect();
         let text: String = summary(&visible).into_iter().map(|(text, _)| text).collect();
         assert_eq!(text, "5 игр · 1W 1L · 50%   чаще всего экко 2");
+        let text: String = summary(&visible[..1]).into_iter().map(|(text, _)| text).collect();
+        assert_eq!(text, "1 игра · 1W 0L · 100%   чаще всего экко 1");
     }
 
     /// У первой игры нового сезона — только ранг, без изменения LP.

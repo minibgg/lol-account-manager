@@ -708,26 +708,43 @@ impl Worker {
 
     /// Раз в несколько минут спрашивает Riot API, не идёт ли игра у аккаунтов списка
     /// (кроме того, что в клиенте: про него всё знает сам клиент). Нужен API-ключ.
+    ///
+    /// Ключ разработчика живёт сутки. Когда он истёк, говорим об этом (один раз): иначе
+    /// «в игре» и поражения просто пропадают, и непонятно почему.
     async fn watch_live_games(self) {
         let mut last: Vec<(AccountId, LiveGame)> = Vec::new();
         let mut puuids = ApiPuuids::new();
+        let mut key_reported = false;
         tokio::time::sleep(LIVE_FIRST_POLL).await;
         loop {
-            let now = self.live_games(&mut puuids).await;
+            let (now, error) = self.live_games(&mut puuids).await;
             if now != last {
                 self.events.send(Event::LiveGames(now.clone()));
                 last = now;
+            }
+            match error {
+                None => key_reported = false,
+                // Riot отвечает так и на один недоступный раздел — проверяем сам ключ.
+                Some(AppError::InvalidApiKey) if !key_reported => {
+                    if self.check_api_key(None).await == Err(AppError::InvalidApiKey) {
+                        key_reported = true;
+                        self.events.send(Event::ApiKeyExpired);
+                    }
+                }
+                Some(_) => {}
             }
             tokio::time::sleep(LIVE_POLL_INTERVAL).await;
         }
     }
 
-    async fn live_games(&self, puuids: &mut ApiPuuids) -> Vec<(AccountId, LiveGame)> {
+    /// Кто сейчас в игре и что помешало спросить обо всех.
+    async fn live_games(&self, puuids: &mut ApiPuuids) -> (Vec<(AccountId, LiveGame)>, Option<AppError>) {
         if !self.riot.has_api_key() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
-        let Ok(accounts) = self.with_storage(|s| s.list_accounts()).await else {
-            return Vec::new();
+        let accounts = match self.with_storage(|s| s.list_accounts()).await {
+            Ok(accounts) => accounts,
+            Err(error) => return (Vec::new(), Some(error)),
         };
         let client = match self.lcu.status().await {
             LcuStatus::Connected { region, riot_id, puuid } => Some((region, riot_id, puuid)),
@@ -736,7 +753,7 @@ impl Worker {
         let in_client = |account: &Account| {
             client.as_ref().is_some_and(|(region, riot_id, lcu_puuid)| is_same_account(account, *region, riot_id, lcu_puuid))
         };
-        let games = games_in_progress(
+        let (games, error) = games_in_progress(
             accounts.iter().filter(|account| !in_client(account)).collect(),
             puuids,
             |account| async move { self.riot.account_by_riot_id(&account.riot_id, account.region).await.map(|a| a.puuid) },
@@ -767,7 +784,7 @@ impl Worker {
                 },
             ));
         }
-        live
+        (live, error)
     }
 
     /// Спрашивает у клиента этап и состав лобби. Данные самих игроков загружают отдельные
@@ -2124,11 +2141,32 @@ impl Worker {
 
     /// Обе команды одной игры: из архива, если она там уже есть; иначе из клиента League
     /// (если он на сервере этой игры) или через Riot API — и в архив.
+    ///
+    /// В старых записях Арены (см. [`MatchDetails::teams_known`]) не хватает состава команд:
+    /// их показываем сразу, а полные подробности берём заново. Не вышло — остаётся запись.
     async fn load_match(&self, account_id: AccountId, match_id: &str) -> AppResult<MatchDetails> {
         let key = match_id.to_string();
-        if let Ok(Some(details)) = self.with_storage(move |s| s.archived_details(account_id, &key)).await {
+        let archived = self.with_storage(move |s| s.archived_details(account_id, &key)).await.ok().flatten();
+        let Some(old) = archived else {
+            let details = self.fetch_match(account_id, match_id).await?;
+            self.save_match(account_id, &details).await;
             return Ok(details);
+        };
+        if old.teams_known() {
+            return Ok(old);
         }
+        self.events.send(Event::MatchLoaded { match_id: match_id.to_string(), result: Ok(old.clone()) });
+        match self.fetch_match(account_id, match_id).await {
+            Ok(fresh) if fresh.is_better_than(&old) => {
+                self.save_match(account_id, &fresh).await;
+                Ok(fresh)
+            }
+            _ => Ok(old),
+        }
+    }
+
+    /// Подробности из клиента League, а если он не запущен или на другом сервере, — через Riot API.
+    async fn fetch_match(&self, account_id: AccountId, match_id: &str) -> AppResult<MatchDetails> {
         let account = self.with_storage(move |s| s.get_account(account_id)).await?;
         let mut details = match self.match_via_lcu(&account, match_id).await {
             Ok(details) => details,
@@ -2146,12 +2184,15 @@ impl Worker {
             }
         };
         self.fill_champion_names(details.players_mut().map(|p| &mut p.stats)).await;
+        Ok(details)
+    }
+
+    /// Подробности — в архив. Не сохранились — не страшно: окно всё равно их покажет.
+    async fn save_match(&self, account_id: AccountId, details: &MatchDetails) {
         let saved = details.clone();
-        // Не сохранилось — не страшно: окно всё равно покажет подробности.
         if let Err(e) = self.with_storage(move |s| s.save_details(account_id, &saved)).await {
             debug!(error = %e, "подробности игры не сохранились в архив");
         }
-        Ok(details)
     }
 
     /// Нынешние ранги игроков (для окна «Подробности игры»). Клиент League отдаёт ранги
@@ -2403,8 +2444,6 @@ struct ClashCache {
     registered: Vec<i64>,
 }
 
-/// Где искать клиент League с учётом папки из настроек, и где игра нашлась.
-/// Блокирующая функция (проверяет диск).
 /// Показать ли «обновлено до …» над списком: эту версию ещё не видели. Новая установка
 /// (настройки нет и аккаунтов нет) — не обновление: запоминаем версию и молчим.
 /// Настройки нет, а аккаунты есть — обновились с версии, где её ещё не было.
@@ -2425,6 +2464,8 @@ fn update_check_enabled(setting: Option<String>) -> bool {
     setting.as_deref() != Some("0")
 }
 
+/// Где искать клиент League с учётом папки из настроек, и где игра нашлась.
+/// Блокирующая функция (проверяет диск).
 fn league_dirs(custom: Option<String>) -> (LeagueDirInfo, Vec<PathBuf>) {
     let dirs = lockfile::candidate_dirs(custom.as_deref().map(Path::new));
     let found = lockfile::find_install_dir(&dirs);
@@ -2483,7 +2524,8 @@ pub fn is_same_account(account: &Account, region: Region, riot_id: &RiotId, lcu_
 type ApiPuuids = HashMap<(RiotId, Region), String>;
 
 /// Кто из аккаунтов сейчас в игре: аккаунт, его номер (PUUID) в Riot API и сама игра.
-/// `find` находит номер по Riot ID, `ask` спрашивает игру по номеру.
+/// `find` находит номер по Riot ID, `ask` спрашивает игру по номеру. Вторая часть ответа —
+/// ошибка, на которой опрос прервался (`None` — спросили обо всех).
 ///
 /// Номера в базе может не быть (аккаунт обновлялся только через клиент League), а прежний —
 /// стать «чужим» (сменили ключ). Тогда находим его здесь и запоминаем в `puuids`, пока
@@ -2493,7 +2535,7 @@ async fn games_in_progress<'a, Found, Answer>(
     puuids: &mut ApiPuuids,
     find: impl Fn(&'a Account) -> Found,
     ask: impl Fn(String, Region) -> Answer,
-) -> Vec<(&'a Account, String, CurrentGameDto)>
+) -> (Vec<(&'a Account, String, CurrentGameDto)>, Option<AppError>)
 where
     Found: Future<Output = AppResult<String>>,
     Answer: Future<Output = AppResult<Option<CurrentGameDto>>>,
@@ -2524,11 +2566,11 @@ where
             // Ключ истёк, лимит, нет сети — просто не знаем; попробуем в следующий раз.
             Err(error) => {
                 debug!(id = account.id, %error, "не удалось узнать, идёт ли игра");
-                break;
+                return (live, Some(error));
             }
         }
     }
-    live
+    (live, None)
 }
 
 /// Отметка «аккаунт обновляется».
@@ -2657,10 +2699,14 @@ mod tests {
 
     /// Опрос «в игре» с выдуманным Riot API: номер (PUUID) игрока — «ник/ключ», номер с другим
     /// ключом — «чужой» (400), ника «Сменил» больше нет, «Дома» не играет, остальные в игре.
-    /// Возвращает, кто в игре и сколько ушло запросов.
-    async fn playing(accounts: &[Account], puuids: &mut ApiPuuids, key: &str) -> (Vec<AccountId>, u32) {
+    /// Возвращает, кто в игре, сколько ушло запросов и что прервало опрос.
+    async fn playing(
+        accounts: &[Account],
+        puuids: &mut ApiPuuids,
+        key: &str,
+    ) -> (Vec<AccountId>, u32, Option<AppError>) {
         let requests = std::cell::Cell::new(0);
-        let games = games_in_progress(
+        let (games, error) = games_in_progress(
             accounts.iter().collect(),
             puuids,
             |account| {
@@ -2686,7 +2732,7 @@ mod tests {
             },
         )
         .await;
-        (games.iter().map(|(account, ..)| account.id).collect(), requests.get())
+        (games.iter().map(|(account, ..)| account.id).collect(), requests.get(), error)
     }
 
     /// Аккаунт для опроса «в игре»; `puuid` — номер, сохранённый в базе.
@@ -2710,9 +2756,9 @@ mod tests {
         ];
         let mut puuids = ApiPuuids::new();
         // Ненайденный ник не мешает остальным.
-        assert_eq!(playing(&accounts, &mut puuids, "ключ").await, (vec![2, 4], 6));
+        assert_eq!(playing(&accounts, &mut puuids, "ключ").await, (vec![2, 4], 6, None));
         // Номера запомнили: дальше по запросу на аккаунт.
-        assert_eq!(playing(&accounts, &mut puuids, "ключ").await, (vec![2, 4], 4));
+        assert_eq!(playing(&accounts, &mut puuids, "ключ").await, (vec![2, 4], 4, None));
     }
 
     #[tokio::test]
@@ -2720,10 +2766,10 @@ mod tests {
         let accounts = [polled(1, "Первый", Some("Первый/старый")), polled(2, "Второй", Some("Второй/старый"))];
         let mut puuids = ApiPuuids::new();
         // Сменили ключ: прежние номера «чужие» — ищем заново, но только один раз.
-        assert_eq!(playing(&accounts, &mut puuids, "новый").await, (vec![1, 2], 6));
-        assert_eq!(playing(&accounts, &mut puuids, "новый").await, (vec![1, 2], 2));
-        // Ключ истёк — остальных спрашивать незачем.
-        assert_eq!(playing(&accounts, &mut puuids, "истёк").await, (vec![], 1));
+        assert_eq!(playing(&accounts, &mut puuids, "новый").await, (vec![1, 2], 6, None));
+        assert_eq!(playing(&accounts, &mut puuids, "новый").await, (vec![1, 2], 2, None));
+        // Ключ истёк — остальных спрашивать незачем, а окно должно об этом узнать.
+        assert_eq!(playing(&accounts, &mut puuids, "истёк").await, (vec![], 1, Some(AppError::InvalidApiKey)));
     }
 
     #[test]

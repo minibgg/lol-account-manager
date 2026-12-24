@@ -1,4 +1,5 @@
-//! HTTP-клиент LCU: только GET-запросы к 127.0.0.1.
+//! HTTP-клиент LCU: запросы к 127.0.0.1. Почти все — чтение (GET). Меняют что-то в клиенте
+//! только два: [`LcuClient::set_background_skin`] и [`LcuClient::accept_ready_check`].
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,6 +31,12 @@ use crate::riot::{
 /// Сколько последних игр смотреть в истории клиента, чтобы найти игры Clash
 /// (см. [`LcuClient::clash_matches`]).
 pub const LCU_CLASH_DEPTH: usize = 100;
+
+/// Сколько ждём ответа клиента.
+const LCU_TIMEOUT: Duration = Duration::from_secs(10);
+/// Сколько ждём [`LCU_CLASH_DEPTH`] игр: клиент сам скачивает их у Riot, и это ~10 с —
+/// с общим пределом запрос часто обрывался перед самым ответом.
+const LCU_CLASH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Что сейчас происходит с клиентом League.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +79,7 @@ impl LcuClient {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(10))
+            .timeout(LCU_TIMEOUT)
             .build()?;
         Ok(Self {
             http,
@@ -181,7 +188,7 @@ impl LcuClient {
             encode_segment(puuid),
             LCU_CLASH_DEPTH - 1 // endIndex включительно
         );
-        let history: Option<LcuMatchHistory> = self.get_json(&path).await?;
+        let history: Option<LcuMatchHistory> = self.get_json_within(&path, LCU_CLASH_TIMEOUT).await?;
         let mut games = history.map(|h| h.all_summaries()).unwrap_or_default();
         games.retain(|g| crate::clash::CLASH_QUEUES.contains(&g.queue_id));
         Ok(games)
@@ -419,7 +426,7 @@ impl LcuClient {
     /// Порт и токен — из аргументов LeagueClientUx.exe (см. `riot_client::read_auth`).
     pub async fn chat_participants(&self, auth: &RiotClientAuth) -> AppResult<Vec<ChatParticipant>> {
         let url = format!("https://127.0.0.1:{}/chat/v5/participants", auth.port);
-        let response = self.get(&url, auth.token()).await?;
+        let response = self.get(&url, auth.token(), LCU_TIMEOUT).await?;
         let status = response.status();
         debug!(status = status.as_u16(), "Riot Client: участники чата");
         match status {
@@ -495,9 +502,10 @@ impl LcuClient {
     // ----- HTTP ---------------------------------------------------------------
 
     /// GET на 127.0.0.1 с Basic-авторизацией `riot:<токен>`.
-    async fn get(&self, url: &str, token: &str) -> AppResult<reqwest::Response> {
+    async fn get(&self, url: &str, token: &str, timeout: Duration) -> AppResult<reqwest::Response> {
         self.http
             .get(url)
+            .timeout(timeout)
             // basic_auth сам помечает заголовок как секретный (не попадёт в отладочный вывод).
             .basic_auth("riot", Some(token))
             .header(ACCEPT, "application/json")
@@ -508,6 +516,11 @@ impl LcuClient {
 
     /// GET к LCU. `Ok(None)` на 404.
     async fn get_json<T: DeserializeOwned>(&self, path: &str) -> AppResult<Option<T>> {
+        self.get_json_within(path, LCU_TIMEOUT).await
+    }
+
+    /// То же со своим пределом ожидания — для ответов, которые клиент собирает долго.
+    async fn get_json_within<T: DeserializeOwned>(&self, path: &str, timeout: Duration) -> AppResult<Option<T>> {
         // lockfile читаем каждый раз: после перезапуска клиента порт и пароль новые.
         // Замок на список папок держим только на время копирования указателя —
         // через `.await` его держать нельзя (другие задачи ждали бы).
@@ -516,7 +529,7 @@ impl LcuClient {
             .await?
             .ok_or(AppError::LcuNotRunning)?;
         let url = format!("https://127.0.0.1:{}{path}", lock.port);
-        let response = self.get(&url, lock.password()).await?;
+        let response = self.get(&url, lock.password(), timeout).await?;
 
         let status = response.status();
         debug!(path, status = status.as_u16(), "LCU");

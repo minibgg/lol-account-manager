@@ -378,9 +378,9 @@ const SCOUT_CHAMPIONS: usize = 5;
 
 /// Кого банить против команды: сначала [`BAN_SUGGESTIONS`] основных, затем до
 /// [`BAN_RESERVE`] запасных. Опаснее тот чемпион, на котором у игрока больше игр
-/// в этом сезоне и выше процент побед (по разведке). Один чемпион — один раз (у самого
-/// опасного игрока), на одного игрока — не больше трёх. Если ни у кого нет игр в
-/// сезоне — по мастерству (оно стоит в разведке первым).
+/// в этом сезоне и выше процент побед (по разведке). Чемпионы без игр в сезоне — по
+/// мастерству, после всех сыгранных. Один чемпион — один раз (у самого опасного игрока),
+/// на одного игрока — не больше трёх.
 pub fn ban_suggestions(team: &ClashTeam) -> Vec<BanSuggestion> {
     // (очки, номер игрока, подсказка)
     let mut all: Vec<(u32, usize, BanSuggestion)> = Vec::new();
@@ -388,7 +388,7 @@ pub fn ban_suggestions(team: &ClashTeam) -> Vec<BanSuggestion> {
         let name = player.riot_id.as_ref().map(|id| id.game_name.clone()).unwrap_or_default();
         for (rank, champion) in player.champions.iter().enumerate() {
             // Очки: игры × (1 + доля побед). Мастерство без игр — совсем немного,
-            // чтобы попасть в список, только если больше ничего нет.
+            // чтобы стоять в списке после всех, на ком в сезоне играли.
             let score = if champion.games > 0 {
                 champion.games * 100 + champion.wins * 100
             } else {
@@ -408,15 +408,10 @@ pub fn ban_suggestions(team: &ClashTeam) -> Vec<BanSuggestion> {
         }
     }
     all.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
-    let has_games = all.iter().any(|(.., s)| s.games > 0);
     let mut seen = std::collections::HashSet::new();
     let mut per_player: HashMap<usize, usize> = HashMap::new();
     let mut picked = Vec::new();
     for (_, player, suggestion) in all {
-        // Есть игры в сезоне — одиночные «по мастерству» уже не нужны.
-        if has_games && suggestion.games < 2 {
-            continue;
-        }
         let count = per_player.entry(player).or_default();
         if *count >= BANS_PER_PLAYER || !seen.insert(suggestion.champion.clone()) {
             continue;
@@ -966,18 +961,24 @@ mod tests {
         let bans = ban_suggestions(&team);
         let seen: Vec<_> = bans.iter().map(|b| (b.champion.as_str(), b.player.as_str(), b.games)).collect();
         // Ари: 12 игр + 5 побед = 1700; Ривен у top: 9 + 6 = 1500; Ривен у mid повторно не берём;
-        // Джакс с одной игрой и Тареш без игр — не нужны, когда есть сыгранные чемпионы.
-        assert_eq!(seen, [("Ари", "mid", 12), ("Ривен", "top", 9)]);
+        // Джакс с одной игрой и Тареш без игр — последними.
+        assert_eq!(seen, [("Ари", "mid", 12), ("Ривен", "top", 9), ("Джакс", "top", 1), ("Тареш", "sup", 0)]);
         assert_eq!(bans[1].label(), "ривен — top: 9 игр, 66%");
 
-        // Ни у кого нет игр в сезоне — подсказываем по мастерству.
-        let quiet = ClashTeam {
-            players: vec![player("a", vec![champ("Тареш", 0, 0), champ("Лулу", 0, 0)])],
-            ..ClashTeam::default()
+        // Начало сезона: у кого-то одна игра, у остальных ни одной — дальше идёт мастерство.
+        let labels = |players: Vec<ClashPlayer>| -> Vec<String> {
+            let team = ClashTeam { players, ..ClashTeam::default() };
+            ban_suggestions(&team).iter().map(BanSuggestion::label).collect()
         };
-        let bans = ban_suggestions(&quiet);
-        assert_eq!(bans.len(), 2);
-        assert_eq!(bans[0].label(), "тареш — a: мастерство");
+        let first_games = vec![
+            player("a", vec![champ("Тареш", 0, 0), champ("Лулу", 0, 0)]),
+            player("b", vec![champ("Джакс", 1, 1)]),
+        ];
+        assert_eq!(labels(first_games), ["джакс — b: 1 игра, 100%", "тареш — a: мастерство", "лулу — a: мастерство"]);
+
+        // Ни у кого нет игр в сезоне — подсказываем по мастерству.
+        let quiet = vec![player("a", vec![champ("Тареш", 0, 0), champ("Лулу", 0, 0)])];
+        assert_eq!(labels(quiet), ["тареш — a: мастерство", "лулу — a: мастерство"]);
     }
 
     #[test]

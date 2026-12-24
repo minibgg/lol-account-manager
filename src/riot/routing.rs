@@ -208,6 +208,7 @@ impl RiotId {
     /// Параметр `&str` — заимствованная строка (только читаем), а в структуру кладём
     /// `String` — собственную копию. `to_string()` как раз создаёт такую копию.
     pub fn parse(input: &str) -> Result<Self, AppError> {
+        let input: String = input.chars().filter(|c| !is_invisible(*c)).collect();
         let (name, tag) = input.trim().split_once('#').ok_or(AppError::InvalidRiotId)?;
         let (name, tag) = (name.trim(), tag.trim());
 
@@ -229,6 +230,12 @@ impl RiotId {
             Err(AppError::InvalidRiotId)
         }
     }
+}
+
+/// Невидимые знаки: направление текста, нулевая ширина. В самом нике их не бывает, а вместе
+/// со скопированным текстом они приходят — и такой ник не находится.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 
 impl fmt::Display for RiotId {
@@ -294,6 +301,10 @@ mod tests {
 
         let cyr = RiotId::parse("Ёжик в тумане#RU1").unwrap();
         assert_eq!(cyr.game_name, "Ёжик в тумане");
+
+        // Скопировано вместе с невидимыми знаками направления текста.
+        assert_eq!(RiotId::parse("\u{2066}Hide on bush\u{2069}#\u{2066}KR1\u{2069}"), Ok(id));
+        assert_eq!(RiotId::parse("\u{FEFF}Шестнадцать_букв\u{200E}#RU1").unwrap().game_name, "Шестнадцать_букв");
 
         assert!(RiotId::parse("NoTag").is_err());
         assert!(RiotId::parse("#TAG").is_err());

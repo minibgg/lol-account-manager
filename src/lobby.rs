@@ -41,7 +41,6 @@ pub enum LobbyPhase {
 }
 
 impl LobbyPhase {
-    /// Из ответа `/lol-gameflow/v1/gameflow-phase`.
     /// Игра ещё идёт (до экрана после игры). На «EndOfGame» клиент уже знает новые LP.
     pub fn game_running(phase: &str) -> bool {
         matches!(
@@ -50,6 +49,7 @@ impl LobbyPhase {
         )
     }
 
+    /// Из ответа `/lol-gameflow/v1/gameflow-phase`.
     pub fn from_gameflow(phase: &str) -> Self {
         match phase {
             "Lobby" => Self::Party,

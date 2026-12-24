@@ -15,13 +15,14 @@ use eframe::egui::{
 use crate::decay;
 use crate::error::AppError;
 use crate::history::{self, DAY};
-use crate::lobby::LiveGame;
+use crate::lobby::{self, LiveGame};
 use crate::riot::{MatchSummary, RankedStats};
 use crate::storage::{Account, AccountId, CachedProfile, unix_now};
 use crate::ui::command::{Invocation, Suggestion};
 use crate::ui::format;
 use crate::ui::keymap::{self, Action};
 use crate::ui::match_view;
+use crate::ui::rank_history::lp_color;
 use crate::ui::theme::{self, Weight, alpha, white};
 
 /// Размер шрифта таблицы и панели.
@@ -75,21 +76,18 @@ fn decay_mark(account: &Account, queue: history::Queue, now: i64) -> Option<(Str
     Some((format!(" {}", decay.short_label()), color))
 }
 
-/// «+62» / «−11» за неделю (Solo/Duo, а если там тихо — Flex).
-fn week_cell(account: &Account) -> (String, Color32) {
+/// Как изменился ранг за неделю: Solo/Duo, а если там тихо — Flex.
+fn week_progress(account: &Account) -> Option<(history::Queue, history::Progress)> {
     let since = unix_now() - 7 * DAY;
-    let progress = history::Queue::ALL
+    history::Queue::ALL
         .into_iter()
-        .find_map(|queue| history::progress_since(&account.history, queue, since));
-    match progress {
-        Some(p) => (
-            history::signed_lp(p.lp).trim_end_matches(" LP").to_string(),
-            match p.lp {
-                0 => theme::TEXT_MUTED,
-                lp if lp > 0 => theme::GREEN_TEXT,
-                _ => theme::RED_TEXT,
-            },
-        ),
+        .find_map(|queue| Some((queue, history::progress_since(&account.history, queue, since)?)))
+}
+
+/// «+62» / «−11» за неделю.
+fn week_cell(account: &Account) -> (String, Color32) {
+    match week_progress(account) {
+        Some((_, p)) => (history::signed_lp(p.lp).trim_end_matches(" LP").to_string(), lp_color(p.lp)),
         None => ("·".into(), theme::TEXT_HINT),
     }
 }
@@ -369,7 +367,7 @@ impl Details<'_> {
                 if account.archived_games > 0 {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        let total = format!("{} игр сохранено", account.archived_games);
+                        let total = lobby::games_count(account.archived_games as u32);
                         ui.label(job(&[("архив ", k), (&total, theme::TEXT_MUTED)], &font));
                         if key_button(ui, "m", "все игры", false).clicked() {
                             action = Some(Invocation::on(Action::Games, account.id));
@@ -399,18 +397,18 @@ impl Details<'_> {
         action
     }
 
+    /// То же изменение, что и в колонке «7д», но со счётом. Очередь подписана, если это Flex.
     fn week_text(&self) -> LayoutJob {
         let font = font();
         let k = theme::TEXT_HINT;
-        let since = unix_now() - 7 * DAY;
-        let solo = history::progress_since(&self.account.history, history::Queue::Solo, since);
-        match solo {
-            Some(p) => {
-                let color = if p.lp >= 0 { theme::GREEN_TEXT } else { theme::RED_TEXT };
-                job(&[("7 дней ", k), (&history::signed_lp(p.lp), color), (" · ", k), (&p.record(), theme::TEXT)], &font)
-            }
-            None => job(&[("7 дней ", k), ("без изменений", theme::TEXT_MUTED)], &font),
-        }
+        let Some((queue, p)) = week_progress(self.account) else {
+            return job(&[("7 дней ", k), ("без изменений", theme::TEXT_MUTED)], &font);
+        };
+        let title = match queue {
+            history::Queue::Solo => "7 дней ",
+            history::Queue::Flex => "7 дней flex ",
+        };
+        job(&[(title, k), (&history::signed_lp(p.lp), lp_color(p.lp)), (" · ", k), (&p.record(), theme::TEXT)], &font)
     }
 
     /// «обновлено 5 мин назад», «обновляется…», ошибка.
@@ -802,7 +800,52 @@ pub fn focus_outline(ui: &Ui, rect: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::riot::PlayerStats;
+    use crate::riot::{Division, PlayerStats, Region, RiotId, Tier};
+
+    /// «7 дней» в панели — та же очередь и то же число, что в колонке «7д».
+    #[test]
+    fn week_in_the_panel_matches_the_table() {
+        let point = |queue, days_ago: i64, lp, wins| history::RankPoint {
+            queue,
+            taken_at: unix_now() - days_ago * DAY,
+            stats: RankedStats { tier: Tier::Gold, division: Division::Two, lp, wins, losses: Some(3) },
+        };
+        let mut account = Account {
+            id: 1,
+            riot_id: RiotId::parse("Name#RU1").unwrap(),
+            region: Region::Ru,
+            puuid: None,
+            lcu_puuid: None,
+            note: String::new(),
+            tags: vec![],
+            secret_ref: String::new(),
+            has_login: false,
+            has_password: false,
+            friend: false,
+            created_at: 0,
+            cache: None,
+            history: vec![],
+            archived_games: 0,
+            ranked_games: vec![],
+        };
+        // Ячейка таблицы, текст панели и цвет LP в ней.
+        let mut week = |history: Vec<history::RankPoint>| {
+            account.history = history;
+            let (cell, _) = week_cell(&account);
+            let details =
+                Details { account: &account, in_client: false, live: None, refreshing: false, error: None, login_pending: false };
+            let text = details.week_text();
+            (cell, text.text.clone(), text.sections[1].format.color)
+        };
+        use history::Queue::{Flex, Solo};
+        let flex = [point(Flex, 9, 10, 5), point(Flex, 2, 28, 6)];
+        let both = [&flex[..], &[point(Solo, 9, 60, 5), point(Solo, 2, 42, 5)]].concat();
+        assert_eq!(week(both), ("−18".into(), "7 дней −18 LP · 0W 0L".into(), theme::RED_TEXT));
+        assert_eq!(week(flex.to_vec()), ("+18".into(), "7 дней flex +18 LP · 1W 0L".into(), theme::GREEN_TEXT));
+        let even = vec![point(Solo, 9, 50, 5), point(Solo, 2, 50, 6)];
+        assert_eq!(week(even), ("±0".into(), "7 дней ±0 LP · 1W 0L".into(), theme::TEXT_MUTED));
+        assert_eq!(week(vec![]), ("·".into(), "7 дней без изменений".into(), theme::TEXT_MUTED));
+    }
 
     /// W и L — только у игр, которые идут в счёт.
     #[test]

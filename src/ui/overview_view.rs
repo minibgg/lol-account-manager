@@ -6,6 +6,7 @@
 use eframe::egui::{self, Align, Layout, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 
 use crate::history::{self, DAY};
+use crate::lobby::games_count;
 use crate::overview::{self, Overview, Row};
 use crate::storage::{Account, AccountId, unix_now};
 use crate::ui::terminal::{self, FONT, ROW_HEIGHT, job};
@@ -228,7 +229,7 @@ fn totals(ui: &mut egui::Ui, overview: &Overview, accounts: usize) {
         line.push((format!(" — {}", best.name), theme::TEXT_MUTED));
         line.push((" · ".into(), k));
     }
-    line.push((format!("в архиве {} игр", overview.archived_games), theme::TEXT_MUTED));
+    line.push((format!("в архиве {}", games_count(overview.archived_games as u32)), theme::TEXT_MUTED));
     let decaying = overview.decaying();
     if decaying > 0 {
         line.push((" · ".into(), k));

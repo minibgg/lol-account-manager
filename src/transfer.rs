@@ -107,9 +107,10 @@ pub fn parse_import(bytes: &[u8]) -> AppResult<ImportPlan> {
     Ok(ImportPlan { accounts, invalid })
 }
 
-/// Имя файла по умолчанию: «lol-accounts-2026-11-07.json» (дата по UTC).
-pub fn default_file_name(unix_secs: i64) -> String {
-    let (year, month, day) = civil_date(unix_secs.div_euclid(86_400));
+/// Имя файла по умолчанию: «lol-accounts-2026-11-07.json». `day` — номер дня от 1970-01-01
+/// (сегодняшний по местному времени — `format::local_day`).
+pub fn default_file_name(day: i64) -> String {
+    let (year, month, day) = civil_date(day);
     format!("lol-accounts-{year:04}-{month:02}-{day:02}.json")
 }
 
@@ -198,9 +199,9 @@ mod tests {
     #[test]
     fn file_name_has_date() {
         assert_eq!(default_file_name(0), "lol-accounts-1970-01-01.json");
-        assert_eq!(default_file_name(1_794_009_600 + 3600), "lol-accounts-2026-11-07.json");
-        assert_eq!(default_file_name(1_709_164_800), "lol-accounts-2024-02-29.json");
-        assert_eq!(default_file_name(1_709_164_800 - 1), "lol-accounts-2024-02-28.json");
-        assert_eq!(default_file_name(946_684_799), "lol-accounts-1999-12-31.json");
+        assert_eq!(default_file_name(20_764), "lol-accounts-2026-11-07.json");
+        assert_eq!(default_file_name(19_782), "lol-accounts-2024-02-29.json");
+        assert_eq!(default_file_name(19_781), "lol-accounts-2024-02-28.json");
+        assert_eq!(default_file_name(10_956), "lol-accounts-1999-12-31.json");
     }
 }
