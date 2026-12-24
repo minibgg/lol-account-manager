@@ -1,21 +1,21 @@
 //! Зимнее оформление (декабрь–февраль): снег из символов, сугробы, гирлянда,
-//! снег на панели аккаунта, снежки и снеговик. Идея и физика — из фона op.gg v2
+//! снег на панели аккаунта и снеговик. Идея и физика — из фона op.gg v2
 //! (AsciiBackground): снег трёх глубин, сугробы из `@ 8 o`, гирлянда `~ +` с лампочками.
 //!
 //! Всё рисуется символами моноширинного шрифта на сетке 8×11 px: снежинки — где угодно,
 //! сугробы и гирлянда — по сетке. Снег идёт всегда, в том числе в неактивном окне;
-//! стоит, только когда окно свёрнуто или в трее.
+//! стоит, только когда окно свёрнуто или в трее. Это просто фон, на мышь он не отзывается;
+//! правый щелчок по сугробу или снеговику лишь открывает меню погоды (см. app.rs).
 //!
 //! Окно (app.rs) каждый кадр:
 //! 1. [`Snow::begin`] сразу после фона — физика и «задний» слой (под текстом);
 //! 2. сообщает, где гирлянда, сугробы и панель аккаунта ([`Snow::garland_area`] и т. п.);
-//! 3. [`Snow::end`] в самом конце — щелчки и «передний» слой (снег на панели, снеговик,
-//!    снежок, комья — поверх текста).
+//! 3. [`Snow::end`] в самом конце — «передний» слой (снег на панели, снеговик, комья —
+//!    поверх текста).
 
 use std::f32::consts::PI;
 
-use eframe::egui::{self, Align2, Color32, FontId, Id, Painter, Pos2, Rect, Sense, Ui, pos2};
-use eframe::epaint::TextShape;
+use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, pos2};
 
 use crate::riot::Tier;
 
@@ -216,32 +216,17 @@ struct Flake {
     phase: f32,
     size: u8,
     alpha: f32,
-    kx: f32,
-    ky: f32,
     parked: bool,
     catches: bool,
 }
 
-/// Брызги, искры, комья — символ, который летит и падает.
+/// Снежная пыль и комья — символ, который летит и падает.
 struct Particle {
     pos: Pos2,
     vx: f32,
     vy: f32,
     life: f32,
     ch: char,
-    color: [u8; 3],
-}
-
-/// Снежинка из горсти, которую подбросили щелчком: падает и оседает.
-struct Puff {
-    pos: Pos2,
-    vx: f32,
-    vy: f32,
-    depth: f32,
-    big: bool,
-    catches: bool,
-    t: f32,
-    phase: f32,
 }
 
 /// Порыв ветра — строка `~ ~~`, пролетающая по экрану.
@@ -254,32 +239,12 @@ struct Streak {
 
 struct Bulb {
     x: f32,
-    y: f32,
     index: usize,
-    off: bool,
     dx: f32,
-    color: [u8; 3],
-}
-
-struct Ball {
-    pos: Pos2,
-    size: f32,
-    held: bool,
-    vx: f32,
-    vy: f32,
 }
 
 struct Snowman {
     built: f32,
-    hat: bool,
-}
-
-struct Hat {
-    pos: Pos2,
-    vx: f32,
-    vy: f32,
-    rot: f32,
-    vr: f32,
 }
 
 /// Панель аккаунта: на её верхнем крае копится снег.
@@ -295,8 +260,6 @@ const SNOWMAN: [&str; 4] = [" _===_ ", " (o>o) ", "<( : )>", "(  :  )"];
 pub struct Snow {
     /// Галочка «зимнее оформление».
     pub enabled: bool,
-    /// Строка подсказок со снегом внизу главного экрана.
-    pub hints: bool,
     pub mode: WeatherMode,
     pub color: SnowColor,
 
@@ -312,7 +275,6 @@ pub struct Snow {
     flakes: Vec<Flake>,
     sparks: Vec<Particle>,
     chunks: Vec<Particle>,
-    puffs: Vec<Puff>,
     streaks: Vec<Streak>,
     bulbs: Vec<Bulb>,
     span: f32,
@@ -325,33 +287,20 @@ pub struct Snow {
     wind: f32,
     gust: f32,
     color_now: [f32; 3],
-    ball: Option<Ball>,
     snowman: Option<Snowman>,
     snowman_cooldown: f64,
     snowman_box: Option<Rect>,
-    hit_snowman: bool,
-    hat: Option<Hat>,
 
     garland: Option<Rect>,
     drift: Option<Rect>,
     cap: Option<Cap>,
     cap_seen: bool,
-    panel_rect: Option<Rect>,
-
-    down_now: bool,
-    was_down: bool,
-    press_pos: Option<Pos2>,
-    down_at: f64,
-    pointer: Option<Pos2>,
-    pointer_delta: egui::Vec2,
-    knock: bool,
 }
 
 impl Default for Snow {
     fn default() -> Self {
         Self {
             enabled: true,
-            hints: false,
             mode: WeatherMode::Auto,
             color: SnowColor::Client,
             rng: Rng(0x9E37_79B9_7F4A_7C15),
@@ -364,7 +313,6 @@ impl Default for Snow {
             flakes: Vec::new(),
             sparks: Vec::new(),
             chunks: Vec::new(),
-            puffs: Vec::new(),
             streaks: Vec::new(),
             bulbs: Vec::new(),
             span: SPAN,
@@ -377,24 +325,13 @@ impl Default for Snow {
             wind: 0.35,
             gust: 0.0,
             color_now: [245.0, 250.0, 255.0],
-            ball: None,
             snowman: None,
             snowman_cooldown: 0.0,
             snowman_box: None,
-            hit_snowman: false,
-            hat: None,
             garland: None,
             drift: None,
             cap: None,
             cap_seen: false,
-            panel_rect: None,
-            down_now: false,
-            was_down: false,
-            press_pos: None,
-            down_at: 0.0,
-            pointer: None,
-            pointer_delta: egui::Vec2::ZERO,
-            knock: false,
         }
     }
 }
@@ -449,18 +386,14 @@ impl Snow {
         }
     }
 
-    /// Полоса гирлянды (под шапкой). Щелчок по лампочке гасит или зажигает её.
-    pub fn garland_area(&mut self, ui: &mut Ui, rect: Rect) {
+    /// Полоса гирлянды (под шапкой).
+    pub fn garland_area(&mut self, rect: Rect) {
         self.garland = Some(rect);
-        let response = ui.interact(rect, Id::unique("snow_garland"), Sense::click_and_drag());
-        self.track(&response);
     }
 
     /// Полоса сугробов (над подвалом).
-    pub fn drift_area(&mut self, ui: &mut Ui, rect: Rect) {
+    pub fn drift_area(&mut self, rect: Rect) {
         self.drift = Some(rect);
-        let response = ui.interact(rect, Id::unique("snow_drift"), Sense::click_and_drag());
-        self.track(&response);
     }
 
     /// Здесь правый щелчок открывает меню погоды и цвета снега: сугробы внизу и снеговик.
@@ -468,44 +401,11 @@ impl Snow {
         self.drift.is_some_and(|r| r.contains(pos)) || self.snowman_box.is_some_and(|r| r.expand(4.0).contains(pos))
     }
 
-    /// Пустое место экрана: щелчок подбрасывает снег, зажатая кнопка лепит снежок.
-    /// Вызывать ДО остальных виджетов области — тогда щелчки по ним достаются им.
-    pub fn free_area(&mut self, ui: &mut Ui, rect: Rect) {
-        let response = ui.interact(rect, Id::unique("snow_free"), Sense::click_and_drag());
-        self.track(&response);
-    }
-
-    /// Панель аккаунта: на её верхнем крае копится снег, щелчок по ней стряхивает его.
-    /// Вызывать ДО содержимого панели — кнопки на ней остаются нажимаемыми.
-    /// `top` — где начнётся панель, `width` — её ширина (высота — с прошлого кадра).
-    pub fn panel_area(&mut self, ui: &mut Ui, left: f32, top: f32, width: f32) {
+    /// Панель аккаунта: на её верхнем крае копится снег.
+    /// `top` — где начнётся панель, `width` — её ширина.
+    pub fn panel_area(&mut self, left: f32, top: f32, width: f32) {
         self.cap = Some(Cap { x0: left, x1: left + width, top });
         self.cap_seen = true;
-        let rect = match self.panel_rect {
-            Some(prev) => Rect::from_min_size(pos2(left, top - CAP_GAP), egui::vec2(width, prev.height() + CAP_GAP)),
-            None => Rect::from_min_size(pos2(left, top - CAP_GAP), egui::vec2(width, CAP_GAP + 120.0)),
-        };
-        let response = ui.interact(rect, Id::unique("snow_panel"), Sense::click());
-        if response.clicked() {
-            self.knock = true;
-        }
-    }
-
-    /// Где закончилась панель аккаунта — чтобы в следующем кадре ловить щелчки по ней всей.
-    pub fn panel_bottom(&mut self, bottom: f32) {
-        if let Some(cap) = self.cap {
-            self.panel_rect = Some(Rect::from_min_max(pos2(cap.x0, cap.top), pos2(cap.x1, bottom.max(cap.top))));
-        }
-    }
-
-    fn track(&mut self, response: &egui::Response) {
-        // Только левая кнопка: правая открывает меню погоды (см. `menu_spot`).
-        if response.is_pointer_button_down_on() && response.ctx.input(|i| i.pointer.primary_down()) {
-            self.down_now = true;
-            if self.press_pos.is_none() {
-                self.press_pos = response.interact_pointer_pos();
-            }
-        }
     }
 
     fn resize(&mut self, area: Rect) {
@@ -540,21 +440,13 @@ impl Snow {
         let width = self.area.width() - 16.0;
         let spans = (width / SPAN).round().max(1.0);
         self.span = width / spans;
-        let old: Vec<bool> = self.bulbs.iter().map(|b| b.off).collect();
         self.bulbs.clear();
         let mut index = 0;
         for k in 0..spans as usize {
             for u in [0.25, 0.75] {
                 index += 1;
                 let x = 8.0 + self.span * (k as f32 + u);
-                self.bulbs.push(Bulb {
-                    x: (x / CW).round() * CW,
-                    y: 0.0,
-                    index,
-                    off: old.get(index - 1).copied().unwrap_or(false),
-                    dx: 0.0,
-                    color: TIERS[index % TIERS.len()].3,
-                });
+                self.bulbs.push(Bulb { x: (x / CW).round() * CW, index, dx: 0.0 });
             }
         }
     }
@@ -582,8 +474,6 @@ impl Snow {
                 1
             },
             alpha: 0.35 + depth * 0.6,
-            kx: 0.0,
-            ky: 0.0,
             parked: false,
             catches: r.next() < CAP_CATCH,
         }
@@ -725,7 +615,6 @@ impl Snow {
         self.step_flakes(k);
         self.step_particles(k);
         self.step_drifts(k);
-        self.step_ball(k);
         self.step_snowman(k);
     }
 
@@ -747,35 +636,7 @@ impl Snow {
             let mut f = self.flakes[i];
             f.y += f.vy * SPEED * self.fall * k;
             f.bx += self.wind * (0.35 + f.depth * 0.9) * SPEED * k;
-            if f.kx != 0.0 || f.ky != 0.0 {
-                f.bx += f.kx * k;
-                f.y += f.ky * k;
-                let damp = 0.93_f32.powf(k);
-                f.kx *= damp;
-                f.ky *= damp;
-                if f.kx.abs() + f.ky.abs() < 0.05 {
-                    f.kx = 0.0;
-                    f.ky = 0.0;
-                }
-            }
             f.x = f.bx + (self.t * f.freq + f.phase).sin() * f.amp * (1.0 - (aw / 5.0).min(0.7));
-            // Снежок, который лепят, притягивает снег.
-            if let Some(ball_pos) = self.ball.as_ref().filter(|b| b.held).map(|b| b.pos) {
-                let (dx, dy) = (ball_pos.x - (left + f.x), ball_pos.y - (top + f.y));
-                let d = (dx * dx + dy * dy).sqrt();
-                if d < 10.0 {
-                    if let Some(ball) = self.ball.as_mut() {
-                        ball.size = (ball.size + 0.06 * f32::from(f.size)).min(4.0);
-                    }
-                    self.flakes[i] = self.make_flake(false);
-                    continue;
-                }
-                if d < 140.0 {
-                    let pull = 1.0 - d / 140.0;
-                    f.bx += dx * 0.07 * pull * k;
-                    f.y += (dy * 0.07 * pull - f.vy * pull * 0.8) * k;
-                }
-            }
             if self.wind > 0.0 && f.x > w + 40.0 {
                 f.bx -= w + 80.0;
                 f.x -= w + 80.0;
@@ -832,53 +693,12 @@ impl Snow {
                 p.life > 0.0 && p.pos.y < bottom
             });
         }
-        let mut landed = Vec::new();
-        let t = self.t;
-        let mut i = 0;
-        while i < self.puffs.len() {
-            let p = &mut self.puffs[i];
-            p.t += k / 60.0;
-            p.vy = (p.vy + 0.05 * k).min(0.5 + p.depth * 0.6);
-            p.vx *= 0.96_f32.powf(k);
-            p.pos.x += (p.vx + wind * 0.5 + (t * 3.0 + p.phase).sin() * 0.3) * k;
-            p.pos.y += p.vy * SPEED * k;
-            let (pos, big, catches, vy) = (p.pos, p.big, p.catches, p.vy);
-            let amount = if big { 2.0 } else { 1.0 };
-            if catches
-                && vy > 0.0
-                && let Some(surface) = self.cap_surface(pos.x)
-                && pos.y > surface - 4.0
-                && pos.y < self.cap.map_or(0.0, |c| c.top) + 12.0
-            {
-                landed.push((pos.x, amount, true));
-                self.puffs.swap_remove(i);
-                continue;
-            }
-            if pos.y > self.floor_at(pos.x) {
-                landed.push((pos.x, amount, false));
-                self.puffs.swap_remove(i);
-                continue;
-            }
-            if pos.x < self.area.left() - 50.0 || pos.x > self.area.right() + 50.0 {
-                self.puffs.swap_remove(i);
-                continue;
-            }
-            i += 1;
-        }
-        for (x, amount, cap) in landed {
-            if cap {
-                self.land_cap(x, amount);
-            } else {
-                self.land(x, amount);
-            }
-        }
     }
 
     fn step_drifts(&mut self, k: f32) {
         let cols = self.heights.len();
         let aw = self.wind.abs();
         let dir: i64 = if self.wind > 0.0 { 1 } else { -1 };
-        let hover = self.pointer.filter(|_| !self.was_down);
         let drift_bottom = self.drift.map_or(self.area.bottom(), |d| d.bottom());
         for i in 0..cols {
             let x = self.area.left() + i as f32 * CW;
@@ -897,23 +717,7 @@ impl Snow {
                 if self.rng.next() < 0.004 * aw * k {
                     let y = drift_bottom - self.heights[i] * CH - 8.0;
                     let vy = -0.6 - self.rng.next();
-                    self.sparks.push(Particle { pos: pos2(x, y), vx: self.wind * 0.8, vy, life: 35.0, ch: '.', color: [0, 0, 0] });
-                }
-            }
-            // Курсор над сугробом разгребает его.
-            if let Some(p) = hover
-                && (x - p.x).abs() < 14.0
-                && p.y > drift_bottom - self.heights[i] * CH - 30.0
-                && p.y < drift_bottom + 4.0
-                && self.heights[i] > 0.2
-            {
-                self.heights[i] = (self.heights[i] - 0.15 * k).max(0.0);
-                if self.rng.next() < 0.35 * k {
-                    let vx = (self.rng.next() - 0.5) * 3.0;
-                    let vy = -2.0 - self.rng.next() * 2.5;
-                    let ch = if self.rng.next() > 0.5 { '*' } else { '.' };
-                    let y = drift_bottom - self.heights[i] * CH - 8.0;
-                    self.sparks.push(Particle { pos: pos2(x, y), vx, vy, life: 40.0, ch, color: [0, 0, 0] });
+                    self.sparks.push(Particle { pos: pos2(x, y), vx: self.wind * 0.8, vy, life: 35.0, ch: '.' });
                 }
             }
         }
@@ -925,39 +729,6 @@ impl Snow {
                     self.cap_h[i] += lap * 0.002 * k;
                 }
             }
-        }
-    }
-
-    fn step_ball(&mut self, k: f32) {
-        let Some(ball) = self.ball.as_mut() else { return };
-        if ball.held {
-            return;
-        }
-        ball.vy += 0.3 * k;
-        ball.pos.x += ball.vx * k;
-        ball.pos.y += ball.vy * k;
-        ball.vx *= 0.99_f32.powf(k);
-        let (pos, size, vx) = (ball.pos, ball.size, ball.vx);
-        let on_cap = self.cap.is_some_and(|c| pos.x > c.x0 && pos.x < c.x1 && pos.y < c.top + 6.0)
-            && self.cap_surface(pos.x).is_some_and(|s| pos.y >= s - 6.0);
-        let floor = self.floor_at(pos.x) - 6.0;
-        if on_cap || pos.y >= floor || pos.x < self.area.left() - 40.0 || pos.x > self.area.right() + 40.0 {
-            let n = (8.0 + size * 10.0) as usize;
-            for _ in 0..n {
-                let a = -PI * self.rng.next();
-                let sp = 1.5 + self.rng.next() * (2.0 + size);
-                let ch = ['*', '.', 'o', '8', '·'][(self.rng.next() * 5.0) as usize % 5];
-                let life = 50.0 + self.rng.next() * 30.0;
-                self.chunks.push(Particle { pos: pos2(pos.x, pos.y - 4.0), vx: a.cos() * sp + vx * 0.3, vy: a.sin() * sp, life, ch, color: [0, 0, 0] });
-            }
-            if on_cap {
-                self.land_cap(pos.x, size * 3.0);
-            } else if pos.y >= floor {
-                for j in -1..=1 {
-                    self.land(pos.x + j as f32 * CW * 2.0, size * 2.0);
-                }
-            }
-            self.ball = None;
         }
     }
 
@@ -974,7 +745,7 @@ impl Snow {
         }
         let fill = if cs > 0.0 { hs / cs } else { 0.0 };
         if self.snowman.is_none() && fill > 0.7 && self.clock > self.snowman_cooldown {
-            self.snowman = Some(Snowman { built: 0.0, hat: true });
+            self.snowman = Some(Snowman { built: 0.0 });
         }
         if let Some(man) = self.snowman.as_mut()
             && man.built < 1.0
@@ -983,21 +754,6 @@ impl Snow {
         }
         if self.snowman.is_some() && fill < 0.4 {
             self.crumble_snowman();
-        }
-        if let Some(hat) = self.hat.as_mut() {
-            hat.vy += 0.25 * k;
-            hat.pos.x += hat.vx * k;
-            hat.pos.y += hat.vy * k;
-            hat.rot += hat.vr * k;
-            let pos = hat.pos;
-            if pos.y > self.floor_at(pos.x) || pos.x < self.area.left() - 60.0 || pos.x > self.area.right() + 60.0 {
-                for j in 0..5 {
-                    let vx = (self.rng.next() - 0.5) * 2.0;
-                    let vy = -1.0 - self.rng.next();
-                    self.chunks.push(Particle { pos: pos2(pos.x + j as f32 * 4.0, pos.y - 6.0), vx, vy, life: 40.0, ch: '.', color: [0, 0, 0] });
-                }
-                self.hat = None;
-            }
         }
     }
 
@@ -1021,7 +777,7 @@ impl Snow {
         let shown = (man.built * SNOWMAN.len() as f32).ceil() as usize;
         for (r, line) in SNOWMAN.iter().enumerate() {
             let from_bottom = SNOWMAN.len() - 1 - r;
-            if from_bottom >= shown || (r == 0 && !man.hat) {
+            if from_bottom >= shown {
                 continue;
             }
             for (c, ch) in line.chars().enumerate() {
@@ -1032,7 +788,7 @@ impl Snow {
                 let vy = -1.0 - self.rng.next() * 3.0;
                 let life = 60.0 + self.rng.next() * 40.0;
                 let pos = pos2(x + c as f32 * CW, base - (from_bottom + 1) as f32 * CH);
-                self.chunks.push(Particle { pos, vx, vy, life, ch, color: [0, 0, 0] });
+                self.chunks.push(Particle { pos, vx, vy, life, ch });
             }
         }
         for j in -3..=3_i64 {
@@ -1068,14 +824,7 @@ impl Snow {
             painter.text(pos2(left + s.x, top + s.y), Align2::LEFT_TOP, s.text, small.clone(), snow_alpha(color, (aw * 0.05).min(0.22)));
         }
         for p in &self.sparks {
-            let c = if p.color == [0, 0, 0] { snow_alpha(color, (p.life / 30.0).min(1.0)) } else { color_alpha(p.color, (p.life / 30.0).min(1.0)) };
-            painter.text(p.pos, Align2::LEFT_TOP, p.ch.to_string(), small.clone(), c);
-        }
-        for p in &self.puffs {
-            if p.big {
-                painter.circle_filled(p.pos + egui::vec2(3.0, 6.0), 3.5, snow_alpha(color, 0.12));
-            }
-            painter.text(p.pos, Align2::LEFT_TOP, if p.big { "*" } else { "·" }, small.clone(), snow_alpha(color, 0.55 + p.depth * 0.4));
+            painter.text(p.pos, Align2::LEFT_TOP, p.ch.to_string(), small.clone(), snow_alpha(color, (p.life / 30.0).min(1.0)));
         }
 
         // Сугробы.
@@ -1125,143 +874,23 @@ impl Snow {
             for b in &mut self.bulbs {
                 let swing = (self.t * 2.6 + b.index as f32 * 0.9).sin() * aw.min(5.0) * 0.9 + self.wind * 0.8;
                 b.dx += (swing - b.dx) * 0.1;
-                b.y = snap(gy(b.x)) + CH;
                 let shift = if off { 0 } else { (self.t * 0.7).floor() as usize };
-                b.color = TIERS[(b.index + shift) % TIERS.len()].3;
+                let bulb = TIERS[(b.index + shift) % TIERS.len()].3;
                 let wave = if off { 1.0 } else { 0.5 + 0.5 * (self.t * 1.5 + b.index as f32 * 1.7).sin() };
-                let glow = if b.off { 0.0 } else { 0.35 + 0.65 * wave * wave * (3.0 - 2.0 * wave) };
-                let pos = pos2(left + b.x + b.dx, b.y + b.dx.abs() * 0.15);
-                if b.off {
-                    painter.text(pos, Align2::LEFT_TOP, "o", small.clone(), color_alpha(b.color, 0.3));
-                } else {
-                    painter.circle_filled(pos + egui::vec2(3.0, 6.0), 6.0, color_alpha(b.color, 0.18 * glow));
-                    painter.text(pos, Align2::LEFT_TOP, "@", small.clone(), color_alpha(b.color, glow));
-                }
+                let glow = 0.35 + 0.65 * wave * wave * (3.0 - 2.0 * wave);
+                let pos = pos2(left + b.x + b.dx, snap(gy(b.x)) + CH + b.dx.abs() * 0.15);
+                painter.circle_filled(pos + egui::vec2(3.0, 6.0), 6.0, color_alpha(bulb, 0.18 * glow));
+                painter.text(pos, Align2::LEFT_TOP, "@", small.clone(), color_alpha(bulb, glow));
             }
         }
     }
 
-    /// В конце кадра: щелчки и передний слой (поверх текста).
-    pub fn end(&mut self, ctx: &egui::Context, painter: &Painter) {
+    /// В конце кадра: передний слой (поверх текста).
+    pub fn end(&mut self, painter: &Painter) {
         if !self.cap_seen {
             self.cap = None;
         }
-        let pointer = ctx.pointer_latest_pos();
-        if let (Some(now), Some(prev)) = (pointer, self.pointer) {
-            self.pointer_delta = now - prev;
-        }
-        self.pointer = ctx.pointer_hover_pos();
-        let off = self.mode == WeatherMode::Off;
-
-        if std::mem::take(&mut self.knock) {
-            self.knock_cap();
-        }
-        let down = std::mem::take(&mut self.down_now) && !off;
-        let press = self.press_pos.take();
-        if down && !self.was_down {
-            if let Some(pos) = press {
-                self.press(pos);
-            }
-        } else if down {
-            if let (Some(ball), Some(p)) = (self.ball.as_mut().filter(|b| b.held), pointer) {
-                ball.pos = p;
-            }
-        } else if self.was_down {
-            self.release();
-        }
-        self.was_down = down;
-        if self.hit_snowman {
-            self.hit_snowman = false;
-            self.poke_snowman();
-        }
         self.paint_front(painter);
-    }
-
-    fn press(&mut self, pos: Pos2) {
-        if let Some(b) = self.bulbs.iter_mut().find(|b| (self.area.left() + b.x + b.dx + 3.0 - pos.x).abs() < 9.0 && (b.y + 5.0 - pos.y).abs() < 9.0) {
-            b.off = !b.off;
-            if !b.off {
-                let (x, y, color) = (self.area.left() + b.x, b.y, b.color);
-                for k in 0..8 {
-                    let vx = (self.rng.next() - 0.5) * 4.0;
-                    let vy = -1.0 - self.rng.next() * 2.0;
-                    self.sparks.push(Particle { pos: pos2(x, y), vx, vy, life: 45.0, ch: if k % 2 == 0 { '+' } else { '*' }, color });
-                }
-            }
-            return;
-        }
-        if self.snowman_box.is_some_and(|r| r.expand(4.0).contains(pos)) {
-            self.hit_snowman = true;
-            return;
-        }
-        self.ball = Some(Ball { pos, size: 0.1, held: true, vx: 0.0, vy: 0.0 });
-        self.down_at = self.clock;
-    }
-
-    fn release(&mut self) {
-        let Some(ball) = self.ball.as_mut().filter(|b| b.held) else { return };
-        // Короткий щелчок — горсть снега из-под курсора.
-        if ball.size < 0.2 || self.clock - self.down_at < 0.22 {
-            let pos = ball.pos;
-            self.ball = None;
-            for _ in 0..16 {
-                let r = &mut self.rng;
-                let a = r.next() * PI * 2.0;
-                let sp = r.next() * 2.6;
-                self.puffs.push(Puff {
-                    pos,
-                    vx: a.cos() * sp,
-                    vy: a.sin() * sp - 1.2,
-                    depth: r.next(),
-                    big: r.next() > 0.6,
-                    catches: r.next() < 0.6,
-                    t: 0.0,
-                    phase: r.next() * 6.0,
-                });
-            }
-            return;
-        }
-        ball.held = false;
-        ball.vx = (self.pointer_delta.x * 0.6).clamp(-8.0, 8.0);
-        ball.vy = (self.pointer_delta.y * 0.6).clamp(-8.0, 4.0);
-    }
-
-    fn knock_cap(&mut self) {
-        let Some(cap) = self.cap else { return };
-        let mid = (cap.x0 + cap.x1) / 2.0;
-        let half = ((cap.x1 - cap.x0) / 2.0).max(1.0);
-        for i in 0..self.cap_h.len() {
-            let h = self.cap_h[i];
-            if h < 0.15 {
-                continue;
-            }
-            let x = self.area.left() + i as f32 * CW;
-            let side = (x - mid) / half;
-            for k in 0..(h * 1.5).ceil() as usize {
-                let vx = side * (0.6 + self.rng.next() * 1.4) + (self.rng.next() - 0.5);
-                let vy = -1.2 - self.rng.next() * 1.8;
-                let life = 80.0 + self.rng.next() * 30.0;
-                let ch = ['8', 'o', '*', '.', '@'][(self.rng.next() * 5.0) as usize % 5];
-                self.chunks.push(Particle { pos: pos2(x, cap.top - (k + 1) as f32 * CH), vx, vy, life, ch, color: [0, 0, 0] });
-            }
-            self.cap_h[i] = 0.0;
-        }
-    }
-
-    fn poke_snowman(&mut self) {
-        let Some(man) = self.snowman.as_ref() else { return };
-        if man.hat && man.built >= 1.0 {
-            let (x, base) = self.snowman_base();
-            let side = if self.rng.next() < 0.5 { -1.0 } else { 1.0 };
-            let vx = side * (1.5 + self.rng.next() * 2.0);
-            let vr = (self.rng.next() - 0.5) * 0.3;
-            self.hat = Some(Hat { pos: pos2(x + CW, base - 4.0 * CH), vx, vy: -4.5, rot: 0.0, vr });
-            if let Some(man) = self.snowman.as_mut() {
-                man.hat = false;
-            }
-        } else {
-            self.crumble_snowman();
-        }
     }
 
     fn paint_front(&mut self, painter: &Painter) {
@@ -1323,7 +952,7 @@ impl Snow {
             let shown = (man.built * SNOWMAN.len() as f32).ceil() as usize;
             for (r, line) in SNOWMAN.iter().enumerate() {
                 let from_bottom = SNOWMAN.len() - 1 - r;
-                if from_bottom >= shown || (r == 0 && !man.hat) {
+                if from_bottom >= shown {
                     continue;
                 }
                 let y = base - (from_bottom + 1) as f32 * CH;
@@ -1343,32 +972,9 @@ impl Snow {
             }
             self.snowman_box = Some(Rect::from_min_max(pos2(x, base - 4.0 * CH), pos2(x + 7.0 * CW, base)));
         }
-        if let Some(hat) = &self.hat {
-            let galley = painter.layout_no_wrap("_===_".into(), small.clone(), HAT);
-            painter.add(TextShape::new(hat.pos, galley, HAT).with_angle(hat.rot));
-        }
-
-        // Снежок.
-        if let Some(ball) = &self.ball {
-            let s = ball.size;
-            let ch = if s < 0.8 {
-                "o"
-            } else if s < 2.0 {
-                "O"
-            } else {
-                "@"
-            };
-            painter.circle_filled(ball.pos, 6.0 + s * 3.0, snow_alpha(color, 0.12));
-            painter.text(ball.pos, Align2::CENTER_CENTER, ch, font(10.0 + s.min(4.0) * 3.0), snow_alpha(color, 0.95));
-            if ball.held {
-                painter.circle_stroke(ball.pos, 140.0, egui::Stroke::new(1.0, snow_alpha([245.0, 250.0, 255.0], 0.06)));
-            }
-        }
 
         for p in &self.chunks {
-            let a = (p.life / 30.0).min(0.95);
-            let c = if p.color == [0, 0, 0] { snow_alpha(color, a) } else { color_alpha(p.color, a) };
-            painter.text(p.pos, Align2::LEFT_TOP, p.ch.to_string(), small.clone(), c);
+            painter.text(p.pos, Align2::LEFT_TOP, p.ch.to_string(), small.clone(), snow_alpha(color, (p.life / 30.0).min(0.95)));
         }
     }
 }

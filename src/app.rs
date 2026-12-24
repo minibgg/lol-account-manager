@@ -56,27 +56,6 @@ use crate::ui::clash_history_view::{self, HistoryAction};
 use crate::ui::snow::{self, Snow, SnowColor, WeatherMode};
 use crate::ui::{clash_view, lobby_view, wallpapers_view, window_frame};
 
-/// Что можно делать со снегом: для настроек.
-const SNOW_ACTIONS: [(&str, &str); 7] = [
-    ("щелчок", "по пустому месту — подбросить горсть снега"),
-    ("зажать кнопку", "слепить снежок, отпустить — бросить"),
-    ("курсор над сугробом", "разгрести"),
-    ("щелчок по панели аккаунта", "стряхнуть с неё снег"),
-    ("щелчок по лампочке", "погасить или зажечь"),
-    ("снеговик", "первый щелчок сбивает ведро, второй рассыпает"),
-    ("правый щелчок по сугробу", "погода и цвет снега"),
-];
-
-/// Короткая строка подсказок со снегом внизу экрана.
-const SNOW_HINTS: [(&str, &str); 6] = [
-    ("щелчок", "снег"),
-    ("зажать", "снежок"),
-    ("курсор над сугробом", "разгрести"),
-    ("щелчок по панели", "стряхнуть"),
-    ("лампочка", "погасить"),
-    ("снеговик", "сбить ведро"),
-];
-
 /// Загрузка истории: открытые окна перечитывают архив после каждых стольких новых игр.
 const HISTORY_RELOAD_EVERY: usize = 20;
 
@@ -105,8 +84,6 @@ const NOTIFY_KEY: &str = "notifications";
 const HOTKEY_KEY: &str = "global_hotkey";
 /// Зимнее оформление в window.ron: «0» — выключено.
 const WINTER_KEY: &str = "winter";
-/// Строка подсказок со снегом внизу экрана: «1» — показывать.
-const SNOW_HINTS_KEY: &str = "snow_hints";
 /// Погода: auto, calm, snow, wind, off.
 const WEATHER_KEY: &str = "snow_weather";
 /// Цвет снега: white, client или ранг (gold…).
@@ -399,11 +376,10 @@ impl App {
         {
             view.sort = sort;
         }
-        // Зимнее оформление: галочки, погода и цвет снега с прошлого запуска.
+        // Зимнее оформление: галочка, погода и цвет снега с прошлого запуска.
         let mut snow = Snow::default();
         if let Some(storage) = cc.storage {
             snow.enabled = storage.get_string(WINTER_KEY).as_deref() != Some("0");
-            snow.hints = storage.get_string(SNOW_HINTS_KEY).as_deref() == Some("1");
             if let Some(mode) = storage.get_string(WEATHER_KEY).and_then(|k| WeatherMode::from_key(&k)) {
                 snow.set_mode(mode);
             }
@@ -1718,11 +1694,11 @@ impl App {
             .show(ui, |ui| {
                 let viewport = ui.ctx().viewport_rect();
                 let rect = egui::Rect::from_x_y_ranges(viewport.x_range(), ui.max_rect().y_range());
-                self.snow.garland_area(ui, rect);
+                self.snow.garland_area(rect);
             });
     }
 
-    /// Полоса сугробов над подвалом и над ней — подсказки со снегом, если включены.
+    /// Полоса сугробов над подвалом (только зимой).
     fn drift_band(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("drift")
             .frame(egui::Frame::new())
@@ -1730,25 +1706,7 @@ impl App {
             .show(ui, |ui| {
                 let viewport = ui.ctx().viewport_rect();
                 let rect = egui::Rect::from_x_y_ranges(viewport.x_range(), ui.max_rect().y_range());
-                self.snow.drift_area(ui, rect);
-            });
-        if !self.snow.hints {
-            return;
-        }
-        egui::Panel::bottom("snow_hints")
-            .frame(egui::Frame::new().inner_margin(Margin::symmetric(16, 0)))
-            .exact_size(22.0)
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 18.0;
-                    for (key, what) in SNOW_HINTS {
-                        let font = theme::mono(11.5);
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(key, 0.0, egui::text::TextFormat::simple(font.clone(), theme::TEXT));
-                        job.append(&format!(" {what}"), 0.0, egui::text::TextFormat::simple(font, theme::TEXT_HINT));
-                        ui.label(job);
-                    }
-                });
+                self.snow.drift_area(rect);
             });
     }
 
@@ -1853,8 +1811,8 @@ impl App {
     fn winter_settings(&mut self, ui: &mut egui::Ui) {
         ui.label(theme::caps("Оформление"));
         ui.add_space(6.0);
-        let label = |text: &str| RichText::new(text).size(12.5).color(theme::TEXT);
-        ui.checkbox(&mut self.snow.enabled, label("зимнее оформление: снег, сугробы и гирлянда"));
+        let label = RichText::new("зимнее оформление: снег, сугробы и гирлянда").size(12.5).color(theme::TEXT);
+        ui.checkbox(&mut self.snow.enabled, label);
         let text = if snow::in_season(unix_now()) {
             "Снег идёт с декабря по февраль. Стоит, когда приложение свёрнуто, а в неактивном окне — \
              как выбрано в «Производительности» ниже. Погода и цвет снега — правый щелчок \
@@ -1863,18 +1821,6 @@ impl App {
             "Включится само в декабре и продержится до конца февраля."
         };
         ui.add(egui::Label::new(RichText::new(text).size(12.0).color(theme::TEXT_MUTED)).wrap());
-        ui.add_space(4.0);
-        ui.add_enabled_ui(self.snow.enabled, |ui| {
-            ui.checkbox(&mut self.snow.hints, label("подсказки: что можно делать со снегом — внизу главного экрана"));
-        });
-        ui.add_space(8.0);
-        ui.label(RichText::new("что можно делать со снегом").size(11.5).color(theme::TEXT_HINT));
-        for (key, what) in SNOW_ACTIONS {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(key).font(theme::mono(12.0)).color(theme::TEXT));
-                ui.label(RichText::new(what).size(12.0).color(theme::TEXT_MUTED));
-            });
-        }
     }
 
     /// Игровая сессия аккаунта, в который выполнен вход в клиенте.
@@ -2173,7 +2119,7 @@ impl App {
         if let Some(account) = visible.iter().find(|a| Some(a.id) == self.cursor) {
             if winter {
                 let top = ui.cursor().top();
-                self.snow.panel_area(ui, ui.max_rect().left(), top, ui.max_rect().width());
+                self.snow.panel_area(ui.max_rect().left(), top, ui.max_rect().width());
             }
             let details = terminal::Details {
                 account,
@@ -2185,9 +2131,6 @@ impl App {
             };
             if let Some(run) = details.show(ui) {
                 out.push(run);
-            }
-            if winter {
-                self.snow.panel_bottom(ui.cursor().top());
             }
         }
         out
@@ -3926,10 +3869,6 @@ impl eframe::App for App {
                 bottom: 8,
             }))
             .show(ui, |ui| {
-                // Пустое место под виджетами: щелчок — горсть снега, зажать — снежок.
-                if winter {
-                    self.snow.free_area(ui, ui.max_rect());
-                }
                 self.page_contents(ui, frame, &mut actions);
             });
         if !actions.is_empty() {
@@ -3942,9 +3881,9 @@ impl eframe::App for App {
         if winter {
             self.snow_menu(&ctx);
         }
-        // Снег на панели аккаунта, снеговик, снежок и комья — поверх текста.
+        // Снег на панели аккаунта, снеговик и комья — поверх текста.
         if winter {
-            self.snow.end(&ctx, ui.painter());
+            self.snow.end(ui.painter());
         }
         window_frame::border(&ctx);
         // Последним: курсор «изменить размер» у краёв окна не должен перебиваться.
@@ -3973,7 +3912,6 @@ impl eframe::App for App {
         let hotkey = if self.desktop.hotkey.wanted() { "1" } else { "0" };
         storage.set_string(HOTKEY_KEY, hotkey.to_string());
         storage.set_string(WINTER_KEY, if self.snow.enabled { "1" } else { "0" }.to_string());
-        storage.set_string(SNOW_HINTS_KEY, if self.snow.hints { "1" } else { "0" }.to_string());
         storage.set_string(WEATHER_KEY, self.snow.mode.key().to_string());
         storage.set_string(SNOW_COLOR_KEY, self.snow.color.key().to_string());
         storage.set_string(PERF_KEY, self.perf.key());
