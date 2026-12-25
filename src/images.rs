@@ -1,5 +1,5 @@
 //! Картинки для карточек: иконки профиля, эмблемы рангов и иконки чемпионов
-//! (плюс русские названия чемпионов для подсказок).
+//! (плюс список чемпионов: их названия и кого можно банить).
 //!
 //! - **Иконки профиля** — из Data Dragon, официального CDN Riot со статикой игры.
 //! - **Эмблемы рангов** — из CommunityDragon (raw.communitydragon.org): там выложены
@@ -19,6 +19,7 @@ use reqwest::StatusCode;
 use tokio::sync::{OnceCell, Semaphore};
 use tracing::{debug, warn};
 
+use crate::draft::Champion;
 use crate::error::{AppError, AppResult};
 use crate::riot::{RiotClient, Tier};
 use crate::storage::{APP_DIR, DATA_DIR_ENV};
@@ -31,11 +32,14 @@ const EMBLEM_BASE_URL: &str =
 const CHAMPION_ICON_BASE_URL: &str =
     "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/champion-icons";
 
-/// id и русские названия всех чемпионов.
-const CHAMPION_NAMES_URL: &str =
+/// Все чемпионы: id, русское название и служебное имя.
+const CHAMPIONS_URL: &str =
     "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/ru_ru/v1/champion-summary.json";
 /// Копия списка в кэш-папке — чтобы названия были и без сети.
-const CHAMPION_NAMES_FILE: &str = "champion-summary-ru.json";
+const CHAMPIONS_FILE: &str = "champion-summary-ru.json";
+/// С этого id в списке идут копии чемпионов для особых режимов (вторая «Ари» и так далее).
+/// Названия у них те же, а банить нужно самих чемпионов.
+const CHAMPION_COPIES_FROM: i32 = 10_000;
 
 /// Оригинальные эмблемы весят ~150 КБ, а на карточке занимают ~50 px.
 /// В кэш кладём уменьшенные — и места меньше, и выглядят чётче.
@@ -162,8 +166,8 @@ pub struct ImageCache {
     /// ячейка, которую можно заполнить асинхронно; если запрос не удался,
     /// она остаётся пустой и следующая картинка попробует снова.
     ddragon_version: Arc<OnceCell<String>>,
-    /// Названия чемпионов — тоже один раз за запуск (см. [`Self::champion_names`]).
-    champion_names: Arc<OnceCell<Arc<HashMap<i32, String>>>>,
+    /// Список чемпионов — тоже один раз за запуск (см. [`Self::champion_names`]).
+    champions: Arc<OnceCell<ChampionList>>,
     /// Адреса артов образов по id — заполняются, когда загрузился каталог «Обоев».
     skin_urls: Arc<RwLock<HashMap<i64, String>>>,
     slots: Arc<Semaphore>,
@@ -182,7 +186,7 @@ impl ImageCache {
             http,
             riot,
             ddragon_version: Arc::default(),
-            champion_names: Arc::default(),
+            champions: Arc::default(),
             skin_urls: Arc::default(),
             slots: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
         })
@@ -202,36 +206,43 @@ impl ImageCache {
             .ok_or_else(|| AppError::Image("у этого образа нет арта".into()))
     }
 
-    /// Русские названия чемпионов по id. Свежий список берём из сети (появляются новые
-    /// чемпионы) и кладём копию на диск; без сети — читаем копию.
+    /// Русские названия чемпионов по id.
     pub async fn champion_names(&self) -> AppResult<Arc<HashMap<i32, String>>> {
-        self.champion_names
-            .get_or_try_init(|| self.load_champion_names())
-            .await
-            .cloned()
+        Ok(Arc::clone(&self.champion_list().await?.names))
     }
 
-    async fn load_champion_names(&self) -> AppResult<Arc<HashMap<i32, String>>> {
-        let path = self.dir.join(CHAMPION_NAMES_FILE);
+    /// Чемпионы по алфавиту — чтобы выбрать, кого банить.
+    pub async fn champions(&self) -> AppResult<Vec<Champion>> {
+        Ok(self.champion_list().await?.champions.clone())
+    }
+
+    /// Свежий список берём из сети (появляются новые чемпионы) и кладём копию на диск; без
+    /// сети — читаем копию.
+    async fn champion_list(&self) -> AppResult<&ChampionList> {
+        self.champions.get_or_try_init(|| self.load_champions()).await
+    }
+
+    async fn load_champions(&self) -> AppResult<ChampionList> {
+        let path = self.dir.join(CHAMPIONS_FILE);
         let downloaded = async {
-            let bytes = self.http.get(CHAMPION_NAMES_URL).send().await?.error_for_status()?.bytes().await?;
+            let bytes = self.http.get(CHAMPIONS_URL).send().await?.error_for_status()?.bytes().await?;
             if bytes.len() > MAX_DOWNLOAD {
                 return Err(AppError::Decode("список чемпионов слишком большой".into()));
             }
             // Сначала разбираем: испорченный ответ не должен затереть хорошую копию.
-            let names = parse_champion_names(&bytes)?;
+            let list = parse_champions(&bytes)?;
             if let Err(e) = save_atomically(&self.dir, &path, &bytes).await {
                 warn!(error = %e, "не удалось сохранить список чемпионов");
             }
-            Ok(names)
+            Ok(list)
         }
         .await;
         match downloaded {
-            Ok(names) => Ok(Arc::new(names)),
+            Ok(list) => Ok(list),
             Err(e) => {
                 debug!(error = %e, "список чемпионов не скачался — берём копию с диска");
                 let bytes = tokio::fs::read(&path).await.map_err(|_| e)?;
-                Ok(Arc::new(parse_champion_names(&bytes)?))
+                parse_champions(&bytes)
             }
         }
     }
@@ -298,15 +309,69 @@ impl ImageCache {
     }
 }
 
-/// `champion-summary.json` → id → название. id -1 — служебная запись «нет чемпиона».
-fn parse_champion_names(bytes: &[u8]) -> AppResult<HashMap<i32, String>> {
+/// То, что нужно программе из `champion-summary.json`.
+#[derive(Debug)]
+struct ChampionList {
+    /// id → название. Здесь и копии для особых режимов: их id тоже встречаются в играх.
+    names: Arc<HashMap<i32, String>>,
+    /// Сами чемпионы, без копий, по алфавиту.
+    champions: Vec<Champion>,
+}
+
+/// Разбирает `champion-summary.json`. id -1 — служебная запись «нет чемпиона».
+fn parse_champions(bytes: &[u8]) -> AppResult<ChampionList> {
     #[derive(serde::Deserialize)]
-    struct Champion {
+    struct Entry {
         id: i32,
         name: String,
+        /// «MonkeyKing», «LeeSin».
+        #[serde(default)]
+        alias: String,
     }
-    let list: Vec<Champion> = serde_json::from_slice(bytes).map_err(|e| AppError::Decode(e.to_string()))?;
-    Ok(list.into_iter().filter(|c| c.id > 0).map(|c| (c.id, c.name)).collect())
+    let mut list: Vec<Entry> = serde_json::from_slice(bytes).map_err(|e| AppError::Decode(e.to_string()))?;
+    list.retain(|c| c.id > 0);
+    let mut champions: Vec<Champion> = list
+        .iter()
+        .filter(|c| c.id < CHAMPION_COPIES_FROM)
+        .map(|c| Champion { id: c.id, name: c.name.to_lowercase(), english: english_name(&c.alias) })
+        .collect();
+    // «ё» по коду стоит после «я» — без замены «ёнэ» оказался бы в самом конце.
+    champions.sort_by_cached_key(|c| c.name.replace('ё', "е"));
+    let names = list.into_iter().map(|c| (c.id, c.name)).collect();
+    Ok(ChampionList { names: Arc::new(names), champions })
+}
+
+/// Английское имя из служебного: «LeeSin» → «lee sin».
+fn english_name(alias: &str) -> String {
+    /// Те, у кого служебное имя от настоящего отличается.
+    const OTHER: [(&str, &str); 13] = [
+        ("Belveth", "bel'veth"),
+        ("Chogath", "cho'gath"),
+        ("DrMundo", "dr. mundo"),
+        ("FiddleSticks", "fiddlesticks"),
+        ("KSante", "k'sante"),
+        ("Kaisa", "kai'sa"),
+        ("Khazix", "kha'zix"),
+        ("KogMaw", "kog'maw"),
+        ("MonkeyKing", "wukong"),
+        ("Nunu", "nunu & willump"),
+        ("RekSai", "rek'sai"),
+        ("Renata", "renata glasc"),
+        ("Velkoz", "vel'koz"),
+    ];
+    if let Some((_, name)) = OTHER.iter().find(|(other, _)| *other == alias) {
+        return (*name).to_string();
+    }
+    let mut name = String::new();
+    let mut after_small = false;
+    for c in alias.chars() {
+        if c.is_uppercase() && after_small {
+            name.push(' ');
+        }
+        after_small = c.is_lowercase();
+        name.extend(c.to_lowercase());
+    }
+    name
 }
 
 /// Как уменьшить скачанную картинку.
@@ -418,13 +483,34 @@ mod tests {
     }
 
     #[test]
-    fn parses_champion_names() {
+    fn parses_champions() {
         let json = r#"[{"id": -1, "name": "Нет", "alias": "None"},
-                       {"id": 42, "name": "Корки", "alias": "Corki", "squarePortraitPath": "/x.png"}]"#;
-        let names = parse_champion_names(json.as_bytes()).unwrap();
-        assert_eq!(names.len(), 1);
-        assert_eq!(names[&42], "Корки");
-        assert!(parse_champion_names(b"not json").is_err());
+                       {"id": 42, "name": "Корки", "alias": "Corki", "squarePortraitPath": "/x.png"},
+                       {"id": 777, "name": "Ёнэ", "alias": "Yone"},
+                       {"id": 103, "name": "Ари", "alias": "Ahri"},
+                       {"id": 60103, "name": "Ари", "alias": "Jade_Ahri"}]"#;
+        let list = parse_champions(json.as_bytes()).unwrap();
+        assert_eq!(list.names.len(), 4);
+        assert_eq!(list.names[&42], "Корки");
+        assert_eq!(list.names[&60103], "Ари", "копия из особого режима встречается в играх");
+        let champions: Vec<_> = list.champions.iter().map(|c| (c.id, c.name.as_str(), c.english.as_str())).collect();
+        assert_eq!(champions, [(103, "ари", "ahri"), (777, "ёнэ", "yone"), (42, "корки", "corki")]);
+        assert!(parse_champions(b"not json").is_err());
+    }
+
+    #[test]
+    fn english_champion_names() {
+        for (alias, name) in [
+            ("Draven", "draven"),
+            ("LeeSin", "lee sin"),
+            ("JarvanIV", "jarvan iv"),
+            ("MonkeyKing", "wukong"),
+            ("KSante", "k'sante"),
+            ("FiddleSticks", "fiddlesticks"),
+            ("", ""),
+        ] {
+            assert_eq!(english_name(alias), name);
+        }
     }
 
     #[test]

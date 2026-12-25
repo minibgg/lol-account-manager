@@ -1,6 +1,7 @@
 //! Ответы LCU (только нужные нам поля; остальные serde пропускает).
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -56,6 +57,104 @@ pub struct LcuChampSelectMember {
     pub puuid: String,
     pub game_name: String,
     pub tag_line: String,
+}
+
+/// Тот же выбор чемпионов, но с ходами, временем и заклинаниями — для автобана (см. draft.rs).
+/// Отдельно от [`LcuChampSelectSession`]: если клиент однажды что-то здесь поменяет, имена и
+/// линии на вкладке «Лобби» от этого не пропадут.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LcuDraft {
+    pub queue_id: Option<i32>,
+    pub local_player_cell_id: i64,
+    pub my_team: Vec<LcuDraftMember>,
+    pub their_team: Vec<LcuDraftMember>,
+    /// Ходы по порядку; внутри группы — одновременные (в ранговой банят все сразу).
+    pub actions: Vec<Vec<LcuDraftAction>>,
+    pub bans: LcuDraftBans,
+    pub timer: LcuDraftTimer,
+}
+
+impl LcuDraft {
+    /// Вы сами.
+    pub fn me(&self) -> Option<&LcuDraftMember> {
+        self.my_team.iter().find(|m| m.cell_id == self.local_player_cell_id)
+    }
+
+    /// Ваши ходы: баны и выбор чемпиона.
+    pub fn own_actions(&self) -> impl Iterator<Item = &LcuDraftAction> {
+        self.actions.iter().flatten().filter(|a| a.actor_cell_id == self.local_player_cell_id)
+    }
+
+    /// Этот ход уже позади: началось то, что идёт после него.
+    pub fn is_past(&self, action_id: i64) -> bool {
+        let later = self.actions.iter().skip_while(|group| group.iter().all(|a| a.id != action_id)).skip(1);
+        later.flatten().any(|a| a.completed || a.is_in_progress)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LcuDraftMember {
+    pub cell_id: i64,
+    pub assigned_position: String,
+    pub champion_id: i32,
+    /// Кого игрок показывает: «хочу взять его».
+    pub champion_pick_intent: i32,
+    /// Заклинание на D.
+    pub spell1_id: u64,
+    /// Заклинание на F.
+    pub spell2_id: u64,
+}
+
+/// Ход в выборе чемпионов.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LcuDraftAction {
+    pub id: i64,
+    pub actor_cell_id: i64,
+    /// Кто стоит на месте хода: 0 — никто, −1 — «никого не банить».
+    pub champion_id: i32,
+    /// "ban", "pick" или служебный "ten_bans_reveal".
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub completed: bool,
+    pub is_in_progress: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LcuDraftBans {
+    pub my_team_bans: Vec<i32>,
+    pub their_team_bans: Vec<i32>,
+}
+
+/// Время этапа, мс.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LcuDraftTimer {
+    /// "PLANNING" — показывают, кого хотят взять; "BAN_PICK" — баны и выбор; "FINALIZATION",
+    /// "GAME_STARTING" — всё решено.
+    pub phase: String,
+    pub adjusted_time_left_in_phase: f64,
+    pub total_time_in_phase: f64,
+    /// Когда клиент назвал этот остаток (мс от 1970 года, по часам этого компьютера).
+    pub internal_now_in_epoch_ms: f64,
+    pub is_infinite: bool,
+}
+
+impl LcuDraftTimer {
+    /// Сколько осталось до конца этапа. Между изменениями клиент отдаёт один и тот же остаток,
+    /// поэтому вычитаем, сколько прошло с тех пор. `None` — время не ограничено или неизвестно:
+    /// если прошло больше, чем длится весь этап, значит, часы клиента и наши разошлись.
+    pub fn left(&self, unix_ms: f64) -> Option<Duration> {
+        let age = (unix_ms - self.internal_now_in_epoch_ms).max(0.0);
+        if self.is_infinite || self.total_time_in_phase <= 0.0 || age > self.total_time_in_phase {
+            return None;
+        }
+        let left = (self.adjusted_time_left_in_phase - age).clamp(0.0, self.total_time_in_phase);
+        Some(Duration::from_millis(left as u64))
+    }
 }
 
 /// `/lol-champions/v1/owned-champions-minimal` — чемпионы аккаунта из клиента (там же —

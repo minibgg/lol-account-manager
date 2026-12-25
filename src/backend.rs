@@ -15,23 +15,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 use crate::clash::{self, ClashHistory, ClashPhase, ClashPlayer, ClashState, ClashTeam, HistoryRequest};
 use crate::clipboard::{self, Clearing, SecretClipboard};
+use crate::draft::{Draft, DraftSettings, DraftState, Request, SETTLE, Tick};
 use crate::error::{AppError, AppResult};
 use crate::hello;
 use crate::history::Queue;
 use crate::images::{self, ImageCache};
 use crate::launcher;
-use crate::lcu::models::ChatParticipant;
+use crate::lcu::models::{ChatParticipant, LcuDraft};
 use crate::lcu::riot_client;
 use crate::lcu::{LcuClient, LcuStatus, lockfile};
 use crate::lobby::{self, LiveGame, LobbyPhase, LobbyPlayer, LobbyState, PlayerProfile};
@@ -63,6 +64,8 @@ const LCU_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Как часто смотреть, что с лобби (выбор чемпионов идёт быстро — чаще, чем LCU_POLL_INTERVAL).
 const LOBBY_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Как часто смотреть на сам выбор чемпионов, пока включён автобан или клавиши заклинаний.
+const DRAFT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Как часто смотреть турнир Clash. Сетка меняется раз в раунд — чаще не нужно.
 const CLASH_POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// Как часто перечитывать расписание турниров Clash (оно меняется редко).
@@ -96,6 +99,8 @@ pub const UPDATE_CHECK_SETTING: &str = "update_check";
 pub const WHATS_NEW_SETTING: &str = "whats_new_seen";
 /// Ключ настройки «принимать найденную игру автоматически» («1» — да).
 pub const AUTO_ACCEPT_SETTING: &str = "auto_accept";
+/// Ключ настроек автобана и клавиш заклинаний (JSON, см. [`DraftSettings`]).
+pub const DRAFT_SETTING: &str = "draft";
 
 /// Ключ настройки «спрашивать Windows Hello перед копированием пароля» («1» — да).
 pub const HELLO_LOCK_SETTING: &str = "hello_lock";
@@ -333,6 +338,41 @@ where
         .map_err(|_| AppError::Internal("фоновая задача аварийно завершилась".into()))?
 }
 
+/// Что окно говорит слежению за выбором чемпионов (см. `Worker::watch_draft`).
+#[derive(Default)]
+struct DraftControl {
+    settings: Mutex<DraftSettings>,
+    /// В этой игре автобан отменили.
+    skipped: AtomicBool,
+    /// Что-то из этого изменилось: посмотреть сразу, не дожидаясь опроса.
+    changed: Notify,
+}
+
+impl DraftControl {
+    fn new(settings: DraftSettings) -> Self {
+        Self { settings: Mutex::new(settings), ..Self::default() }
+    }
+
+    fn settings(&self) -> DraftSettings {
+        self.settings.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn set(&self, settings: DraftSettings) {
+        let enabled = settings.ban.enabled;
+        let before = std::mem::replace(&mut *self.settings.lock().unwrap_or_else(PoisonError::into_inner), settings);
+        // Включили снова — значит, прошлое «отменить» уже не в счёт.
+        if enabled && !before.ban.enabled {
+            self.skipped.store(false, Ordering::SeqCst);
+        }
+        self.changed.notify_one();
+    }
+
+    fn skip(&self, skipped: bool) {
+        self.skipped.store(skipped, Ordering::SeqCst);
+        self.changed.notify_one();
+    }
+}
+
 /// Всё, что нужно задачам. `Clone` дешёвый: внутри только `Arc` и клиенты,
 /// которые сами по себе — указатели на общие данные.
 #[derive(Clone)]
@@ -367,6 +407,8 @@ struct Worker {
     hello_lock: Arc<AtomicBool>,
     /// Принимать ли найденную игру автоматически (см. `watch_ready_check`).
     auto_accept: Arc<AtomicBool>,
+    /// Автобан и клавиши заклинаний (см. `watch_draft`).
+    draft: Arc<DraftControl>,
     /// До какого момента действует последняя успешная проверка Windows Hello.
     hello_ok_until: Arc<Mutex<Option<Instant>>>,
     /// Проверка и скачивание новой версии приложения.
@@ -393,19 +435,20 @@ impl Worker {
         } = config;
         // Открыть базу и найти папку клиента League (папка из настроек + стандартные
         // места) — всё это блокирующие операции с диском, поэтому в `blocking`.
-        let (storage, (league_dir, dirs), update_check, hello_lock, auto_accept, whats_new) = blocking(move || {
+        let (storage, (league_dir, dirs), update_check, hello_lock, auto_accept, draft, whats_new) = blocking(move || {
             let mut storage = open_storage()?;
             let whats_new = whats_new_pending(&mut storage)?;
             let custom = storage.setting(LEAGUE_DIR_SETTING)?;
             let update_check = update_check_enabled(storage.setting(UPDATE_CHECK_SETTING)?);
             let hello_lock = storage.setting(HELLO_LOCK_SETTING)?.as_deref() == Some("1");
             let auto_accept = storage.setting(AUTO_ACCEPT_SETTING)?.as_deref() == Some("1");
+            let draft = DraftSettings::from_json(storage.setting(DRAFT_SETTING)?.as_deref());
             let league = if find_league {
                 league_dirs(custom)
             } else {
                 (LeagueDirInfo { custom, found: None }, Vec::new())
             };
-            Ok((storage, league, update_check, hello_lock, auto_accept, whats_new))
+            Ok((storage, league, update_check, hello_lock, auto_accept, draft, whats_new))
         })
         .await?;
         debug!(?dirs, "где искать клиент League");
@@ -435,6 +478,7 @@ impl Worker {
             lobby_slots: Arc::new(Semaphore::new(PARALLEL_LOBBY_REQUESTS)),
             hello_lock: Arc::new(AtomicBool::new(hello_lock)),
             auto_accept: Arc::new(AtomicBool::new(auto_accept)),
+            draft: Arc::new(DraftControl::new(draft.clone())),
             hello_ok_until: Arc::default(),
             updater: Updater::new(update_dir)?,
             update_running: Arc::default(),
@@ -461,6 +505,7 @@ impl Worker {
             update_check,
             hello_lock,
             auto_accept,
+            draft,
             whats_new,
         });
         worker.reload_accounts().await;
@@ -469,6 +514,7 @@ impl Worker {
         tokio::spawn(worker.clone().watch_lcu());
         tokio::spawn(worker.clone().watch_lobby());
         tokio::spawn(worker.clone().watch_ready_check());
+        tokio::spawn(worker.clone().watch_draft());
         tokio::spawn(worker.clone().watch_live_games());
         tokio::spawn(worker.clone().watch_clash());
         if auto_update_check {
@@ -574,6 +620,17 @@ impl Worker {
         let saved = self
             .with_storage(move |s| s.set_setting(AUTO_ACCEPT_SETTING, if enabled { "1" } else { "0" }))
             .await;
+        if let Err(error) = saved {
+            self.events.send(Event::Warning(error));
+        }
+    }
+
+    /// Записать в базу настройки автобана и клавиш. Действуют они уже сейчас: их принял
+    /// [`Self::handle`]. Пишем нынешние, а не те, с которыми пришла команда: пока до неё дошла
+    /// очередь, их могли поменять ещё раз.
+    async fn save_draft(&self) {
+        let control = Arc::clone(&self.draft);
+        let saved = self.with_storage(move |s| s.set_setting(DRAFT_SETTING, &control.settings().to_json())).await;
         if let Err(error) = saved {
             self.events.send(Event::Warning(error));
         }
@@ -703,6 +760,87 @@ impl Worker {
                 Ok(false) | Err(AppError::LcuNotRunning) => {}
                 Err(error) => debug!(%error, "не удалось проверить или принять игру"),
             }
+        }
+    }
+
+    /// Автобан и клавиши заклинаний (см. draft.rs). Отдельно от `watch_lobby`: там ждут данных
+    /// десяти игроков, а здесь важна каждая секунда. Пока выключено и то и другое, клиент не
+    /// спрашиваем вовсе.
+    async fn watch_draft(self) {
+        let mut draft = Draft::default();
+        let mut shown = DraftState::default();
+        loop {
+            if !self.draft.settings().is_on() {
+                draft = Draft::default();
+                self.show_draft(&mut shown, DraftState::default());
+                self.draft.changed.notified().await;
+                continue;
+            }
+            let wait = match self.lcu.draft().await {
+                Ok(Some(session)) => self.play_draft(&mut draft, &mut shown, &session).await,
+                // Выбора чемпионов нет. Следующий начнём с чистого листа: и «отменить» на него
+                // уже не действует.
+                Ok(None) | Err(AppError::LcuNotRunning) => {
+                    draft = Draft::default();
+                    self.draft.skipped.store(false, Ordering::SeqCst);
+                    self.show_draft(&mut shown, DraftState::default());
+                    LOBBY_POLL_INTERVAL
+                }
+                // Один неудачный ответ — не повод всё забыть.
+                Err(error) => {
+                    debug!(%error, "не удалось посмотреть выбор чемпионов");
+                    DRAFT_POLL_INTERVAL
+                }
+            };
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = self.draft.changed.notified() => {}
+            }
+        }
+    }
+
+    /// Идёт выбор чемпионов: показать, что происходит, и попросить клиент о том, что решил
+    /// [`Draft`]. Возвращает, через сколько посмотреть снова.
+    async fn play_draft(&self, draft: &mut Draft, shown: &mut DraftState, session: &LcuDraft) -> Duration {
+        // Кого можно банить, лучше всех знает клиент. Не ответил — обойдёмся без него.
+        let my_turn = session.own_actions().any(|a| a.kind == "ban" && a.is_in_progress && !a.completed);
+        let bannable = if my_turn && self.draft.settings().ban.enabled {
+            self.lcu.bannable_champions().await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        // Настройки берём в последний момент: пока клиент отвечал, их могли поменять.
+        let tick = Tick {
+            skipped: self.draft.skipped.load(Ordering::SeqCst),
+            bannable: &bannable,
+            now: Instant::now(),
+            unix_ms: unix_ms(),
+        };
+        let step = draft.step(&self.draft.settings(), session, tick);
+        self.show_draft(shown, step.state);
+        let mut wake = Instant::now() + DRAFT_POLL_INTERVAL;
+        if let Some(at) = step.wake {
+            wake = wake.min(at);
+        }
+        for request in step.requests {
+            let result = match request {
+                Request::Ban { action_id, champion_id, confirm } => {
+                    self.lcu.ban_champion(action_id, champion_id, confirm).await
+                }
+                Request::Spells { d, f } => self.lcu.set_spells(d, f).await,
+            };
+            info!(?request, ?result, "выбор чемпионов: просим клиент");
+            draft.answered(request, matches!(result, Ok(true)), Instant::now());
+            wake = Instant::now() + SETTLE;
+        }
+        wake.saturating_duration_since(Instant::now())
+    }
+
+    /// Сообщить окну, что с автобаном и заклинаниями, — если это изменилось.
+    fn show_draft(&self, shown: &mut DraftState, state: DraftState) {
+        if *shown != state {
+            self.events.send(Event::Draft(state.clone()));
+            *shown = state;
         }
     }
 
@@ -1379,6 +1517,13 @@ impl Worker {
     /// Каждая команда выполняется отдельной задачей: долгое «Обновить все»
     /// не задерживает, например, копирование пароля.
     fn handle(&self, command: Command) {
+        // Автобан настраивают быстрыми щелчками, а задачи могут обогнать друг друга. Поэтому
+        // его команды выполняем сразу, по порядку; в базу настройки запишет задача.
+        match &command {
+            Command::SetDraft(settings) => self.draft.set(DraftSettings::clone(settings)),
+            Command::SkipBan(skipped) => self.draft.skip(*skipped),
+            _ => {}
+        }
         // Задача может жить дольше этого вызова, поэтому ей нужна СВОЯ копия
         // worker (`move`), а не ссылка на self — иначе компилятор не пропустит.
         let worker = self.clone();
@@ -1479,6 +1624,15 @@ impl Worker {
                 Command::SetUpdateCheck(enabled) => worker.set_update_check(enabled).await,
                 Command::DismissWhatsNew => worker.dismiss_whats_new().await,
                 Command::SetAutoAccept(enabled) => worker.set_auto_accept(enabled).await,
+                Command::SetDraft(_) => worker.save_draft().await,
+                Command::SkipBan(_) => {} // уже выполнена
+                Command::LoadChampions => {
+                    let result = worker.images.champions().await;
+                    if let Err(error) = &result {
+                        warn!(%error, "список чемпионов не загрузился");
+                    }
+                    worker.events.send(Event::ChampionsLoaded(result));
+                }
                 Command::SetHelloLock(enabled) => {
                     let result = worker.set_hello_lock(enabled).await;
                     worker.events.send(Event::HelloLockSaved(result));
@@ -2459,6 +2613,11 @@ fn whats_new_pending(storage: &mut Storage) -> AppResult<bool> {
     }
 }
 
+/// Часы компьютера, мс от 1970 года: по ним клиент League ведёт таймер выбора чемпионов.
+fn unix_ms() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64() * 1000.0)
+}
+
 /// Значение настройки «проверять обновления»: выключает только явный «0».
 fn update_check_enabled(setting: Option<String>) -> bool {
     setting.as_deref() != Some("0")
@@ -2607,6 +2766,7 @@ impl Drop for RefreshGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::draft::BanMoment;
     use crate::riot::{Division, RankedStats, Tier};
     use crate::storage::CachedProfile;
 
@@ -2619,6 +2779,26 @@ mod tests {
         assert_eq!(rename_verdict(&new, &[id("новый#ru1")]), Ok(()), "регистр не важен");
         // Клиент помнит старый ник, Riot API уже знает новый.
         assert_eq!(rename_verdict(&new, &[id("Старый#RU1"), id("Новый#RU1")]), Ok(()));
+    }
+
+    /// «Отменить» действует до конца выбора чемпионов — или пока автобан не включат заново.
+    #[test]
+    fn enabling_auto_ban_again_forgets_the_skip() {
+        let settings = |enabled, moment| {
+            let mut settings = DraftSettings::default();
+            settings.ban.enabled = enabled;
+            settings.ban.moment = moment;
+            settings
+        };
+        let control = DraftControl::new(settings(true, BanMoment::AfterPause));
+        let skipped = || control.skipped.load(Ordering::SeqCst);
+        control.skip(true);
+        control.set(settings(true, BanMoment::AtEnd));
+        assert!(skipped(), "поменяли другое — отмена в силе");
+        control.set(settings(false, BanMoment::AtEnd));
+        control.set(settings(true, BanMoment::AtOnce));
+        assert!(!skipped());
+        assert_eq!(control.settings(), settings(true, BanMoment::AtOnce), "действует последняя настройка");
     }
 
     #[tokio::test]

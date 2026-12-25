@@ -38,6 +38,7 @@ use crate::ui::account_card::CardAction;
 use crate::ui::account_form::{AccountForm, FormAction};
 use crate::ui::account_list::{self, ListView, SortOrder};
 use crate::ui::collection_view::CollectionView;
+use crate::ui::draft_view::DraftPanel;
 use crate::ui::format;
 use crate::ui::perf::{self, FpsMeter, Perf};
 use crate::ui::image_store::ImageStore;
@@ -265,6 +266,8 @@ pub struct App {
     lobby: LobbyState,
     /// Принимать ли найденную игру автоматически (галочка в лобби и в настройках).
     auto_accept: bool,
+    /// Автобан и клавиши заклинаний на вкладке «Лобби».
+    draft: DraftPanel,
     /// Турнир Clash: команда и соперник. Пока турнир идёт, вкладка «Лобби» показывает его.
     clash: ClashState,
     /// Каталог образов и поиск — для вкладки «Обои».
@@ -412,6 +415,7 @@ impl App {
             lcu: LcuStatus::NotRunning,
             lobby: LobbyState::default(),
             auto_accept: false,
+            draft: DraftPanel::default(),
             clash: ClashState::default(),
             wallpapers: wallpapers_view::State::default(),
             live: HashMap::new(),
@@ -728,6 +732,7 @@ impl App {
                 update_check,
                 hello_lock,
                 auto_accept,
+                draft,
                 whats_new,
             } => {
                 // LOLAM_DEBUG_PAGE=whats-new(-open) — строка «обновлено до …» для скриншотов.
@@ -748,6 +753,7 @@ impl App {
                 self.state = BackendState::Ready;
                 self.hello.enabled = hello_lock;
                 self.auto_accept = auto_accept;
+                self.draft.set_settings(draft);
                 self.update.auto = update_check;
                 self.has_api_key = has_api_key;
                 self.league_dir.input = league_dir.custom.clone().unwrap_or_default();
@@ -767,6 +773,8 @@ impl App {
             Event::LcuStatus(status) => self.lcu = status,
             Event::Lobby(state) if !self.debug_lobby => self.lobby = state,
             Event::Lobby(_) => {}
+            Event::Draft(state) => self.draft.set_state(state),
+            Event::ChampionsLoaded(result) => self.draft.set_champions(result),
             Event::Clash(state) => self.clash = state,
             Event::ClashHistoryLoaded { riot_id, result } => {
                 self.clash_histories.insert(riot_id, Some((Instant::now(), result)));
@@ -1611,13 +1619,14 @@ impl App {
             Page::Lobby => {
                 // Клиент сообщает об идущем турнире Clash — показываем его вместо лобби.
                 if self.clash.is_shown() {
-                    if let Some(request) = clash_view::show(ui, &self.clash) {
+                    if let Some(request) = clash_view::show(ui, &self.clash, &self.lobby, &mut self.draft) {
                         self.open_clash_history(request);
                     }
                 } else {
                     let region = self.client_region();
                     let mut auto_accept = self.auto_accept;
-                    let action = lobby_view::show(ui, &self.lobby, region, &self.clash.schedule, &mut auto_accept);
+                    let schedule = &self.clash.schedule;
+                    let action = lobby_view::show(ui, &self.lobby, region, schedule, &mut auto_accept, &mut self.draft);
                     self.set_auto_accept(auto_accept);
                     match action {
                         lobby_view::LobbyAction::None => {}
@@ -1632,6 +1641,9 @@ impl App {
                             }
                         }
                     }
+                }
+                for command in self.draft.take_commands() {
+                    self.backend.send(command);
                 }
             }
             Page::Wallpapers => {
@@ -2254,6 +2266,7 @@ impl App {
             || self.overview.is_some()
             || self.collection.is_some()
             || self.command.is_some()
+            || (self.page == Page::Lobby && self.draft.is_picking())
             || ctx.text_edit_focused();
         if busy {
             return Vec::new();
@@ -3230,10 +3243,10 @@ impl App {
             egui::Label::new(
                 RichText::new(
                     "Основной источник данных. Пока клиент запущен, уровни и ранги аккаунтов \
-                     его сервера обновляются через него — без ключа и без лимитов. В клиенте \
-                     приложение меняет только две вещи, обе по вашей команде: принимает игру \
-                     (автопринятие на вкладке «Лобби») и ставит фон профиля (вкладка «Обои»). \
-                     Остальное только читает.",
+                     его сервера обновляются через него — без ключа и без лимитов. Менять \
+                     что-то в клиенте приложение может только там, где вы это включили: \
+                     принимать игру, банить, ставить заклинания на свои клавиши (вкладка \
+                     «Лобби») и фон профиля (вкладка «Обои»). Остальное только читает.",
                 )
                 .size(12.0)
                 .color(theme::TEXT_MUTED),

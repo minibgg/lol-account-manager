@@ -391,6 +391,8 @@ pub enum Icon {
     Download,
     /// Стрелка вверх из лотка — «загрузить из файла».
     Upload,
+    /// Стрелка вверх — «поднять в списке».
+    Up,
     Minimize,
     Maximize,
     Restore,
@@ -451,6 +453,10 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             line(&[p(3.0, 10.0), p(3.0, 13.0), p(13.0, 13.0), p(13.0, 10.0)]);
             line(&[p(8.0, 10.0), p(8.0, 2.5)]);
             line(&[p(5.0, 5.5), p(8.0, 2.5), p(11.0, 5.5)]);
+        }
+        Icon::Up => {
+            line(&[p(8.0, 12.5), p(8.0, 3.5)]);
+            line(&[p(4.5, 7.0), p(8.0, 3.5), p(11.5, 7.0)]);
         }
         Icon::Warning => {
             line(&[p(8.0, 2.8), p(13.8, 12.8), p(2.2, 12.8), p(8.0, 2.8)]);

@@ -13,6 +13,7 @@ pub mod backend;
 pub mod clash;
 pub mod clipboard;
 pub mod decay;
+pub mod draft;
 pub mod error;
 pub mod hello;
 pub mod history;

@@ -9,7 +9,8 @@
 //! Пометки после ника: «↺3» — вы уже играли с ним (или против него) 3 раза, по архиву игр
 //! всех ваших аккаунтов; «смурф?» — низкий уровень и много побед в solo/duo. Игроки одной
 //! команды, которые, похоже, пришли вместе (общие игры в истории), подкрашены цветом своей
-//! пати; порядок строк — по линиям. Пока лобби нет — расписание турниров Clash.
+//! пати; порядок строк — по линиям. Пока лобби нет — расписание турниров Clash и настройка
+//! автобана и заклинаний; в лобби от неё остаются две строки над командой (см. draft_view.rs).
 
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ use crate::lobby::{
 };
 use crate::riot::{RankedStats, Region, RiotId};
 use crate::storage::unix_now;
+use crate::ui::draft_view::DraftPanel;
 use crate::ui::format;
 use crate::ui::terminal::{self, FONT, ROW_HEIGHT, job};
 use crate::ui::theme::{self, white};
@@ -42,7 +44,7 @@ const CELL_GAP: f32 = 8.0;
 const NAME_COLUMN: usize = 1;
 
 /// Кусочек строки: текст и его цвет.
-type Part = (String, Color32);
+pub(super) type Part = (String, Color32);
 
 /// Riot ID для `c` / `o`: противники, если идёт игра и они известны, иначе игроки лобби.
 pub fn riot_ids(state: &LobbyState) -> Vec<RiotId> {
@@ -89,14 +91,15 @@ struct View {
 
 /// Рисует вкладку. `region` — сервер клиента League (для ссылок на op.gg), `schedule` —
 /// ближайшие дни Clash (показываются, пока лобби нет), `auto_accept` — галочка
-/// «автопринятие» в шапке (окно само сохраняет её, если она изменилась).
-/// Возвращает, что сделали щелчком по игроку.
+/// «автопринятие» в шапке (окно само сохраняет её, если она изменилась), `draft` — автобан и
+/// клавиши заклинаний. Возвращает, что сделали щелчком по игроку.
 pub fn show(
     ui: &mut egui::Ui,
     state: &LobbyState,
     region: Option<Region>,
     schedule: &[ClashDay],
     auto_accept: &mut bool,
+    draft: &mut DraftPanel,
 ) -> LobbyAction {
     let found = state.players.iter().filter(|p| p.riot_id.is_some()).count();
     header(ui, state, found, auto_accept);
@@ -105,14 +108,6 @@ pub fn show(
     }
     ui.add_space(10.0);
 
-    if state.players.is_empty() && state.enemies.is_empty() {
-        empty_state(ui, state.phase);
-        if !schedule.is_empty() {
-            ui.add_space(14.0);
-            clash_schedule(ui, schedule);
-        }
-        return LobbyAction::None;
-    }
     let view = View {
         queue: state.rank_queue(),
         picking: state.phase == LobbyPhase::ChampSelect,
@@ -123,6 +118,15 @@ pub fn show(
         .id_salt("lobby_page")
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            draft.show_strip(ui, state.phase, state.queue_id);
+            if state.players.is_empty() && state.enemies.is_empty() {
+                empty_state(ui, state.phase);
+                if !schedule.is_empty() {
+                    ui.add_space(14.0);
+                    clash_schedule(ui, schedule);
+                }
+                draft.show_idle(ui, state.phase);
+            }
             if !state.enemies.is_empty() {
                 team_table(ui, "противники", theme::RED_TEXT, &state.enemies, view, &mut action);
                 ui.add_space(14.0);
@@ -516,7 +520,7 @@ fn notes(player: &LobbyPlayer, smurf: Option<&str>) -> Vec<String> {
     notes
 }
 
-fn lane_name(lane: Position) -> String {
+pub(super) fn lane_name(lane: Position) -> String {
     lane.label().to_lowercase()
 }
 
@@ -536,7 +540,7 @@ fn marks(player: &LobbyPlayer, smurf: bool) -> Vec<Part> {
 }
 
 /// Кусочки строки → разметка для рисования.
-fn colored(parts: &[Part]) -> egui::text::LayoutJob {
+pub(super) fn colored(parts: &[Part]) -> egui::text::LayoutJob {
     let parts: Vec<(&str, Color32)> = parts.iter().map(|(text, color)| (text.as_str(), *color)).collect();
     job(&parts, &theme::mono(FONT))
 }
@@ -1077,7 +1081,7 @@ mod tests {
                 ..egui::RawInput::default()
             };
             ctx.run_ui(input, |ui| {
-                show(ui, state, Some(Region::Ru), schedule, &mut false);
+                show(ui, state, Some(Region::Ru), schedule, &mut false, &mut DraftPanel::default());
             })
             .drop_without_applying_deltas();
         };

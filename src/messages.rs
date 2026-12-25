@@ -20,6 +20,7 @@ use std::path::PathBuf;
 
 use zeroize::Zeroize;
 
+use crate::draft::{Champion, DraftSettings, DraftState};
 use crate::error::AppError;
 use crate::images::{ImageBytes, ImageKey};
 use crate::lcu::LcuStatus;
@@ -170,6 +171,12 @@ pub enum Command {
     SetHelloLock(bool),
     /// Принимать ли найденную игру автоматически.
     SetAutoAccept(bool),
+    /// Новые настройки автобана и клавиш заклинаний (см. draft.rs).
+    SetDraft(Box<DraftSettings>),
+    /// Не банить в этой игре: «отменить» (`true`) или «вернуть» (`false`) на вкладке «Лобби».
+    SkipBan(bool),
+    /// Список чемпионов — чтобы выбрать, кого банить.
+    LoadChampions,
     /// Загрузить каталог образов (CommunityDragon) — для вкладки «Обои».
     LoadSkins,
     /// Поставить образ фоном профиля того аккаунта, в который сейчас выполнен вход
@@ -211,6 +218,8 @@ pub enum Event {
         hello_lock: bool,
         /// Принимать ли найденную игру автоматически.
         auto_accept: bool,
+        /// Настройки автобана и клавиш заклинаний.
+        draft: DraftSettings,
         /// Программу обновили, а «что нового» в этой версии ещё не закрывали.
         whats_new: bool,
     },
@@ -222,6 +231,10 @@ pub enum Event {
     LcuStatus(LcuStatus),
     /// Изменилось лобби: группа, выбор чемпионов, игра.
     Lobby(LobbyState),
+    /// Изменилось то, что делает автобан, или где стоят заклинания.
+    Draft(DraftState),
+    /// Ответ на `LoadChampions`.
+    ChampionsLoaded(Result<Vec<Champion>, AppError>),
     /// Кто из аккаунтов (кроме того, что в клиенте) сейчас в игре — по данным Riot API.
     LiveGames(Vec<(AccountId, LiveGame)>),
     /// Изменилось что-то в турнире Clash: этап, команда, соперник, ранги.

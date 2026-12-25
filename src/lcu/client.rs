@@ -1,13 +1,15 @@
 //! HTTP-клиент LCU: запросы к 127.0.0.1. Почти все — чтение (GET). Меняют что-то в клиенте
-//! только два: [`LcuClient::set_background_skin`] и [`LcuClient::accept_ready_check`].
+//! только четыре действия, каждое — по команде или настройке пользователя:
+//! [`LcuClient::set_background_skin`], [`LcuClient::accept_ready_check`],
+//! [`LcuClient::ban_champion`] и [`LcuClient::set_spells`].
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use reqwest::StatusCode;
 use reqwest::header::ACCEPT;
+use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use tracing::{debug, warn};
@@ -15,7 +17,7 @@ use tracing::{debug, warn};
 use super::lockfile::Lockfile;
 use super::models::{
     ChatParticipant, ChatParticipants, LcuChampSelectSession, LcuChampionSummary, LcuChatRestriction, LcuClashBracket,
-    LcuClashRoster, LcuClashSummary, LcuClashTournament, LcuHonorProfile, LcuLeaverNotification, LcuLobby,
+    LcuClashRoster, LcuClashSummary, LcuClashTournament, LcuDraft, LcuHonorProfile, LcuLeaverNotification, LcuLobby,
     LcuRankedRestriction, LcuClashRosterStats, LcuRecommendedPage, LcuRecommendedPositions, LcuScoutingChampions, LcuSkinMinimal, LcuSummonerById,
     LcuGame, LcuGameflowSession, LcuInventoryItem, LcuMatchHistory, LcuOwnedChampion, LcuRankedStats, LcuRegionLocale, LcuSummoner,
 };
@@ -407,6 +409,16 @@ impl LcuClient {
         self.get_json("/lol-champ-select/v1/session").await
     }
 
+    /// Выбор чемпионов глазами автобана: ходы, время, заклинания (`None` — его сейчас нет).
+    pub async fn draft(&self) -> AppResult<Option<LcuDraft>> {
+        self.get_json("/lol-champ-select/v1/session").await
+    }
+
+    /// Кого клиент сейчас разрешает банить.
+    pub async fn bannable_champions(&self) -> AppResult<Vec<i32>> {
+        Ok(self.get_json("/lol-champ-select/v1/bannable-champion-ids").await?.unwrap_or_default())
+    }
+
     /// Группа: её участники и очередь (`None` — группы нет).
     pub async fn lobby(&self) -> AppResult<Option<LcuLobby>> {
         self.get_json("/lol-lobby/v2/lobby").await
@@ -547,13 +559,11 @@ impl LcuClient {
     /// Поставить образ (skin) фоном профиля. Фон меняется у того аккаунта, в который
     /// сейчас выполнен вход в клиенте League, — так устроен сам LCU.
     ///
-    /// Запросов, которые что-то меняют в клиенте (POST), у приложения два: этот и
-    /// [`Self::accept_ready_check`]. Всё остальное — только чтение. `skin_id` — id
-    /// образа из каталога CommunityDragon (см. [`crate::wallpapers`]).
+    /// `skin_id` — id образа из каталога CommunityDragon (см. [`crate::wallpapers`]).
     pub async fn set_background_skin(&self, skin_id: i64) -> AppResult<()> {
         let body = json!({ "key": "backgroundSkinId", "value": skin_id });
         let found = self
-            .post("/lol-summoner/v1/current-summoner/summoner-profile", Some(&body))
+            .send(Method::POST, "/lol-summoner/v1/current-summoner/summoner-profile", Some(&body))
             .await?;
         debug!(skin_id, found, "LCU: смена фона профиля");
         // 404 — профиль ещё не готов, обычно вход не выполнен.
@@ -570,18 +580,31 @@ impl LcuClient {
         if !check.needs_answer() {
             return Ok(false);
         }
-        self.post("/lol-matchmaking/v1/ready-check/accept", None).await
+        self.send(Method::POST, "/lol-matchmaking/v1/ready-check/accept", None).await
     }
 
-    /// POST к LCU. `Ok(false)` на 404.
-    async fn post(&self, path: &str, body: Option<&serde_json::Value>) -> AppResult<bool> {
+    /// Поставить чемпиона на место вашего бана, а с `confirm` — и подтвердить бан. `action_id` —
+    /// номер хода из [`Self::draft`]. `Ok(false)` — такого хода уже нет.
+    pub async fn ban_champion(&self, action_id: i64, champion_id: i32, confirm: bool) -> AppResult<bool> {
+        let body = json!({ "type": "ban", "championId": champion_id, "completed": confirm });
+        self.send(Method::PATCH, &format!("/lol-champ-select/v1/session/actions/{action_id}"), Some(&body)).await
+    }
+
+    /// Поставить заклинания на клавиши D и F. `Ok(false)` — выбора чемпионов уже нет.
+    pub async fn set_spells(&self, d: u64, f: u64) -> AppResult<bool> {
+        let body = json!({ "spell1Id": d, "spell2Id": f });
+        self.send(Method::PATCH, "/lol-champ-select/v1/session/my-selection", Some(&body)).await
+    }
+
+    /// Запрос к LCU, который что-то меняет (POST или PATCH). `Ok(false)` на 404.
+    async fn send(&self, method: Method, path: &str, body: Option<&serde_json::Value>) -> AppResult<bool> {
         // lockfile League (не Riot Client) — порт и пароль, как в get_json.
         let dirs = self.current_dirs();
         let lock = Lockfile::find(&dirs).await?.ok_or(AppError::LcuNotRunning)?;
         let url = format!("https://127.0.0.1:{}{path}", lock.port);
         let mut request = self
             .http
-            .post(&url)
+            .request(method.clone(), &url)
             // basic_auth сам помечает заголовок секретным (пароль не попадёт в лог).
             .basic_auth("riot", Some(lock.password()))
             .header(ACCEPT, "application/json");
@@ -589,7 +612,7 @@ impl LcuClient {
             request = request.json(body);
         }
         let status = request.send().await.map_err(lcu_error)?.status();
-        debug!(path, status = status.as_u16(), "LCU POST");
+        debug!(%method, path, status = status.as_u16(), "LCU: изменение");
         match status {
             s if s.is_success() => Ok(true),
             StatusCode::NOT_FOUND => Ok(false),

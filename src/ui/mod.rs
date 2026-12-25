@@ -7,6 +7,7 @@ pub mod clash_history_view;
 pub mod clash_view;
 pub mod collection_view;
 pub mod command;
+pub mod draft_view;
 pub mod format;
 pub mod games_view;
 pub mod image_store;

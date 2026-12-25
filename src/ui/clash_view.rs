@@ -9,9 +9,10 @@
 use eframe::egui::{self, Color32, CursorIcon, Rect, RichText, Sense, Stroke, pos2, vec2};
 
 use crate::clash::{self, ClashPhase, ClashPlayer, ClashState, ClashTeam, HistoryRequest};
-use crate::lobby;
+use crate::lobby::{self, LobbyPhase, LobbyState};
 use crate::riot::{Region, RiotId};
 use crate::storage::unix_now;
+use crate::ui::draft_view::DraftPanel;
 use crate::ui::lobby_view::rank_cell;
 use crate::ui::terminal::{FONT, ROW_HEIGHT, job};
 use crate::ui::theme::{self, white};
@@ -52,23 +53,30 @@ pub fn open_multisearch(ctx: &egui::Context, state: &ClashState, region: Option<
     }
 }
 
-/// Рисует вкладку. Возвращает, чьи прошлые Clash открыть (по нику щёлкнули).
-pub fn show(ui: &mut egui::Ui, state: &ClashState) -> Option<HistoryRequest> {
+/// Рисует вкладку. `lobby` и `draft` — для двух строк про автобан и заклинания: в Clash они
+/// нужны так же, как в обычном лобби. Возвращает, чьи прошлые Clash открыть (по нику щёлкнули).
+pub fn show(ui: &mut egui::Ui, state: &ClashState, lobby: &LobbyState, draft: &mut DraftPanel) -> Option<HistoryRequest> {
     header(ui, state);
     if let Some(problem) = &state.problem {
         ui.label(RichText::new(format!("! {problem}")).font(theme::mono(12.0)).color(theme::AMBER_TEXT));
     }
     ui.add_space(10.0);
 
-    let Some(team) = &state.team else {
-        empty_state(ui, state.phase);
-        return None;
-    };
     let mut clicked = None;
     egui::ScrollArea::vertical()
         .id_salt("clash_page")
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            // Между раундами лобби нет, а настроить автобан к следующему нужно и тогда.
+            let (phase, queue_id) = match lobby.phase {
+                LobbyPhase::NoClient | LobbyPhase::Idle => (LobbyPhase::Party, clash::CLASH_QUEUES[0]),
+                phase => (phase, lobby.queue_id),
+            };
+            draft.show_strip(ui, phase, queue_id);
+            let Some(team) = &state.team else {
+                empty_state(ui, state.phase);
+                return;
+            };
             match &state.opponent {
                 Some(opponent) => {
                     bans(ui, opponent);
@@ -495,14 +503,15 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let mut sizes = Vec::new();
-        // Узкое окно и широкое: ничего не должно падать.
-        for width in [320.0, 1400.0] {
+        // Узкое окно и широкое, между раундами и в выборе чемпионов: ничего не должно падать.
+        for (width, phase) in [(320.0, LobbyPhase::Idle), (1400.0, LobbyPhase::ChampSelect)] {
+            let lobby = LobbyState { phase, queue_id: 700, ..LobbyState::default() };
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 900.0))),
                 ..Default::default()
             };
             ctx.run_ui(input, |ui| {
-                show(ui, &state);
+                show(ui, &state, &lobby, &mut DraftPanel::default());
                 sizes.push(ui.min_rect().height());
             })
             .drop_without_applying_deltas();
