@@ -106,6 +106,11 @@ pub fn candidate_dirs(custom: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
+/// Папка с lockfile Riot Client (он того же вида, что и у клиента League).
+pub fn riot_client_dir() -> Option<PathBuf> {
+    Some(dirs::data_local_dir()?.join("Riot Games").join("Riot Client").join("Config"))
+}
+
 /// Исполняемый файл клиента — по нему узнаём папку с игрой.
 const CLIENT_EXE: &str = "LeagueClient.exe";
 

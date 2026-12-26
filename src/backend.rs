@@ -24,6 +24,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
+use crate::ban::{self, BanChange, LoginInfo};
 use crate::clash::{self, ClashHistory, ClashPhase, ClashPlayer, ClashState, ClashTeam, HistoryRequest};
 use crate::clipboard::{self, Clearing, SecretClipboard};
 use crate::draft::{Draft, DraftSettings, DraftState, Request, SETTLE, Tick};
@@ -61,6 +62,8 @@ const KEY_CHECK_REGION: Region = Region::Euw;
 /// Как часто проверять, запущен ли клиент League и в какой аккаунт выполнен вход.
 /// Проверка дешёвая: чтение маленького файла и пара запросов к 127.0.0.1.
 const LCU_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Как часто перечитывать бан, когда клиент уже ответил, кто в него вошёл.
+const BAN_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Как часто смотреть, что с лобби (выбор чемпионов идёт быстро — чаще, чем LCU_POLL_INTERVAL).
 const LOBBY_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -512,6 +515,7 @@ impl Worker {
 
         // Отдельные задачи следят за клиентом League и за лобби всё время работы программы.
         tokio::spawn(worker.clone().watch_lcu());
+        tokio::spawn(worker.clone().watch_ban());
         tokio::spawn(worker.clone().watch_lobby());
         tokio::spawn(worker.clone().watch_ready_check());
         tokio::spawn(worker.clone().watch_draft());
@@ -1427,6 +1431,61 @@ impl Worker {
         }
     }
 
+    /// Следит, не забанен ли аккаунт, в который вошли. Пока клиент не отвечает, спрашиваем
+    /// часто: с забаненным аккаунтом он может быстро закрыться.
+    async fn watch_ban(self) {
+        loop {
+            let pause = match self.lcu.login_info(unix_now()).await {
+                Ok(info) => {
+                    if let Err(e) = self.save_ban(info).await {
+                        warn!(error = %e, "бан не сохранился");
+                    }
+                    BAN_RECHECK_INTERVAL
+                }
+                Err(_) => LCU_POLL_INTERVAL,
+            };
+            tokio::time::sleep(pause).await;
+        }
+    }
+
+    /// Записать, что клиент сказал о бане, если это аккаунт из списка и что-то изменилось.
+    async fn save_ban(&self, info: LoginInfo) -> AppResult<()> {
+        let changed = self
+            .with_storage(move |s| {
+                let accounts = s.list_accounts()?;
+                let Some(account) = logged_in_account(&accounts, &info) else {
+                    return Ok(None);
+                };
+                let Some(ban) = ban::after_check(account.ban.as_ref(), info.ban) else {
+                    return Ok(None);
+                };
+                s.set_ban(account.id, ban.as_ref())?;
+                Ok(Some((account.id, ban)))
+            })
+            .await?;
+        if let Some((id, ban)) = changed {
+            info!(id, ?ban, "клиент: бан аккаунта");
+            self.events.send(Event::BanChanged { id, ban });
+        }
+        Ok(())
+    }
+
+    /// Срок бана вышел. За это время клиент мог сообщить о новом — его не трогаем.
+    async fn forget_ban(&self, id: AccountId) {
+        let result = self
+            .with_storage(move |s| {
+                let known = s.get_account(id)?.ban;
+                if known.is_some_and(|ban| !ban.is_active(unix_now())) {
+                    s.set_ban(id, None)?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(e) = result {
+            warn!(id, error = %e, "закончившийся бан не убран");
+        }
+    }
+
     /// Аккаунт, в который вошли в клиенте, есть в списке? Тогда обновляем его.
     async fn refresh_current_account(&self, region: Region, riot_id: &RiotId, puuid: &str) {
         let Ok(accounts) = self.with_storage(|s| s.list_accounts()).await else {
@@ -1537,7 +1596,9 @@ impl Worker {
                     input,
                     login,
                     password,
-                } => worker.update_account(id, input, login, password).await,
+                    ban,
+                } => worker.update_account(id, input, login, password, ban).await,
+                Command::ForgetBan(id) => worker.forget_ban(id).await,
                 Command::DeleteAccount(id) => worker.delete_account(id).await,
                 Command::RefreshAccount(id) => {
                     worker.refresh(vec![id]).await;
@@ -1855,6 +1916,7 @@ impl Worker {
         input: AccountInput,
         login: SecretChange,
         password: SecretChange,
+        ban: BanChange,
     ) {
         let result: AppResult<(Account, bool)> = async {
             let before = self.with_storage(move |s| s.get_account(id)).await?;
@@ -1866,7 +1928,14 @@ impl Worker {
                 self.check_same_player(&before, &input).await?;
             }
             let account = self
-                .with_storage(move |s| s.update_account(id, &input, login, password, same_player))
+                .with_storage(move |s| {
+                    let account = s.update_account(id, &input, login, password, same_player)?;
+                    let BanChange::Set(ban) = ban else {
+                        return Ok(account);
+                    };
+                    s.set_ban(id, ban.as_ref())?;
+                    s.get_account(id)
+                })
                 .await?;
             Ok((account, renamed))
         }
@@ -2679,6 +2748,14 @@ pub fn is_same_account(account: &Account, region: Region, riot_id: &RiotId, lcu_
     }
 }
 
+/// Свой аккаунт из списка, в который вошли. Riot ID один на все серверы, поэтому сервер не нужен.
+fn logged_in_account<'a>(accounts: &'a [Account], info: &LoginInfo) -> Option<&'a Account> {
+    accounts.iter().filter(|a| !a.friend).find(|a| match &a.lcu_puuid {
+        Some(known) => *known == info.puuid,
+        None => same_riot_id(&a.riot_id, &info.riot_id),
+    })
+}
+
 /// Номера (PUUID) аккаунтов в Riot API, с которыми получился опрос «в игре».
 type ApiPuuids = HashMap<(RiotId, Region), String>;
 
@@ -2841,6 +2918,7 @@ mod tests {
             secret_ref: String::new(),
             has_login: false,
             has_password: false,
+            ban: None,
             friend: false,
             created_at: 0,
             cache: Some(CachedProfile {

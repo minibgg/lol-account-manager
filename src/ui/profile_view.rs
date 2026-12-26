@@ -848,6 +848,7 @@ mod tests {
             secret_ref: "ref".into(),
             has_login: false,
             has_password: false,
+            ban: None,
             friend: false,
             created_at: 0,
             cache: Some(CachedProfile {

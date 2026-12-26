@@ -12,6 +12,7 @@ use eframe::egui::{
     StrokeKind, TextFormat, Ui, pos2, text::LayoutJob, vec2,
 };
 
+use crate::ban::{self, Ban};
 use crate::decay;
 use crate::error::AppError;
 use crate::history::{self, DAY};
@@ -90,6 +91,23 @@ fn week_cell(account: &Account) -> (String, Color32) {
         Some((_, p)) => (history::signed_lp(p.lp).trim_end_matches(" LP").to_string(), lp_color(p.lp)),
         None => ("·".into(), theme::TEXT_HINT),
     }
+}
+
+/// Цвет приглушённой строки: в забаненный аккаунт всё равно не зайти.
+const BANNED_ROW: Color32 = Color32::from_rgb(0x5A, 0x61, 0x6C);
+/// Плашка бана: фон и текст.
+const BAN_BG: Color32 = Color32::from_rgb(0x3A, 0x1B, 0x1F);
+const BAN_TEXT: Color32 = Color32::from_rgb(0xFF, 0x9A, 0x9C);
+
+/// Плашка «бан 6д 4ч» у левого края ячейки. Возвращает, сколько места она заняла.
+fn ban_badge(painter: &egui::Painter, left: egui::Pos2, text: String, is_cursor: bool) -> f32 {
+    let galley = painter.layout_no_wrap(text, font(), BAN_TEXT);
+    let size = vec2(galley.size().x + 12.0, 20.0);
+    let rect = Rect::from_min_size(pos2(left.x, left.y - size.y / 2.0), size);
+    // На янтарной курсор-строке красный фон терялся бы — там плашка почти чёрная.
+    painter.rect_filled(rect, 2, if is_cursor { theme::ON_ACCENT } else { BAN_BG });
+    painter.galley(rect.center() - galley.size() / 2.0, galley, BAN_TEXT);
+    size.x + 10.0
 }
 
 /// Буква результата игры: W, L или · (игра не в счёт: ремейк, тренировка, своя игра).
@@ -185,7 +203,10 @@ impl Table<'_> {
             painter.rect_filled(rect, 0, white(7));
         }
         // На курсор-строке весь текст тёмный — как выделение в терминале.
-        let ink = |color: Color32| if is_cursor { theme::ON_ACCENT } else { color };
+        // Последняя колонка не приглушается: там «в клиенте», ошибки и теги.
+        let bright = |color: Color32| if is_cursor { theme::ON_ACCENT } else { color };
+        let ban = ban::active(account.ban.as_ref(), unix_now());
+        let ink = |color: Color32| if ban.is_some() && !is_cursor { BANNED_ROW } else { bright(color) };
         let font = font();
         let cache = account.cache.as_ref();
         let ranked = cache.map(|c| &c.ranked);
@@ -221,15 +242,15 @@ impl Table<'_> {
         };
 
         let extra = if let Some(game) = self.live.get(&account.id) {
-            job(&[(&format!("● {}", game.label(now)), ink(theme::GREEN_TEXT))], &font)
+            job(&[(&format!("● {}", game.label(now)), bright(theme::GREEN_TEXT))], &font)
         } else if self.in_client == Some(account.id) {
-            job(&[("● в клиенте", ink(theme::GREEN_TEXT))], &font)
+            job(&[("● в клиенте", bright(theme::GREEN_TEXT))], &font)
         } else if self.refreshing.contains(&account.id) {
-            job(&[("обновляется…", ink(theme::ACCENT_TEXT))], &font)
+            job(&[("обновляется…", bright(theme::ACCENT_TEXT))], &font)
         } else if let Some(error) = self.errors.get(&account.id) {
-            job(&[(&short_error(error), ink(theme::RED_TEXT))], &font)
+            job(&[(&short_error(error), bright(theme::RED_TEXT))], &font)
         } else {
-            job(&[(&account.tags.join(" "), ink(theme::TEXT_HINT))], &font)
+            job(&[(&account.tags.join(" "), bright(theme::TEXT_HINT))], &font)
         };
 
         let cells = [
@@ -254,6 +275,9 @@ impl Table<'_> {
         ];
         let mut x = rect.left();
         for (index, mut cell) in cells.into_iter().enumerate() {
+            if let (Some(ban), true) = (ban, index == COLUMNS.len()) {
+                x += ban_badge(&painter, pos2(x, rect.center().y), ban.short_label(now), is_cursor);
+            }
             let width = COLUMNS.get(index).copied().unwrap_or(rect.right() - x) - 8.0;
             // Не влезает — обрезаем с «…».
             cell.wrap = egui::text::TextWrapping::truncate_at_width(width.max(8.0));
@@ -308,6 +332,10 @@ impl Details<'_> {
                 }
                 let week = self.week_text();
                 two_columns(ui, job(&who, &font), week);
+                let now = unix_now();
+                if let Some(ban) = ban::active(account.ban.as_ref(), now) {
+                    ui.add(egui::Label::new(ban_line(ban, now, &font)).truncate());
+                }
 
                 // Строки 2–3: ранги с полоской LP и общий счёт.
                 let cache = account.cache.as_ref();
@@ -434,6 +462,19 @@ impl Details<'_> {
             (None, None) => job(&[("данных ещё нет — r обновить", k)], font),
         }
     }
+}
+
+/// «бан ещё 6 дн 4 ч · до пт 1 янв, 18:20 · причина: … · проверено 2 ч назад».
+fn ban_line(ban: &Ban, now: i64, font: &FontId) -> LayoutJob {
+    let k = theme::TEXT_HINT;
+    let end = ban.until.map(|until| format!(" · до {}", format::local_datetime(until))).unwrap_or_default();
+    let reason = ban.reason_text().map(|r| format!(" · причина: {r}")).unwrap_or_default();
+    let how = if ban.manual { "вписан вручную" } else { "проверено" };
+    let source = format!(" · {how} {}", format::relative_time(ban.checked_at));
+    job(
+        &[("бан ", k), (&ban.long_label(now), theme::RED_TEXT), (&end, theme::TEXT), (&reason, k), (&source, k)],
+        font,
+    )
 }
 
 /// Две колонки одной строкой: левая — половина ширины.
@@ -821,6 +862,7 @@ mod tests {
             secret_ref: String::new(),
             has_login: false,
             has_password: false,
+            ban: None,
             friend: false,
             created_at: 0,
             cache: None,

@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use tracing::{info, warn};
 
+use crate::ban::Ban;
 use crate::error::{AppError, AppResult};
 use crate::history::{self, DAY, HISTORY_DAYS, Queue, RankPoint};
 use crate::lobby::Meeting;
@@ -111,6 +112,10 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE accounts ADD COLUMN friend INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v7: бан аккаунта (JSON, см. ban.rs). NULL — бана нет или о нём не знаем.
+    r#"
+    ALTER TABLE accounts ADD COLUMN ban_json TEXT;
+    "#,
 ];
 
 /// За сколько дней загружаем время ранговых игр вместе со списком аккаунтов.
@@ -137,7 +142,7 @@ const SELECT_HISTORY: &str = "
 
 const SELECT_ACCOUNT: &str = "
     SELECT a.id, a.game_name, a.tag_line, a.region, a.puuid, a.lcu_puuid, a.note, a.tags, a.secret_ref,
-           a.has_login, a.has_password, a.created_at, a.friend,
+           a.has_login, a.has_password, a.created_at, a.friend, a.ban_json,
            c.profile_icon_id, c.summoner_level, c.ranked_json, c.matches_json, c.fetched_at,
            (SELECT COUNT(*) FROM matches m WHERE m.account_id = a.id) AS archived_games
     FROM accounts a
@@ -162,6 +167,8 @@ pub struct Account {
     pub created_at: i64,
     /// Друг (вкладка «Друзья»), а не свой аккаунт.
     pub friend: bool,
+    /// Бан, о котором мы знаем; может быть уже закончившимся — см. [`crate::ban::active`].
+    pub ban: Option<Ban>,
     /// Последние полученные данные — чтобы показывать их без сети.
     pub cache: Option<CachedProfile>,
     /// Как менялись ранги (обе очереди вперемешку, по порядку времени): последние
@@ -403,13 +410,21 @@ impl Db {
             ],
         )?;
         if identity_changed && !same_player {
-            tx.execute("UPDATE accounts SET puuid = NULL, lcu_puuid = NULL WHERE id = ?1", [id])?;
+            tx.execute("UPDATE accounts SET puuid = NULL, lcu_puuid = NULL, ban_json = NULL WHERE id = ?1", [id])?;
             tx.execute("DELETE FROM account_cache WHERE account_id = ?1", [id])?;
             tx.execute("DELETE FROM rank_history WHERE account_id = ?1", [id])?;
             tx.execute("DELETE FROM matches WHERE account_id = ?1", [id])?;
         }
         tx.commit()?;
         self.get_account(id)
+    }
+
+    /// Записать бан аккаунта (`None` — бана нет).
+    pub fn set_ban(&mut self, id: AccountId, ban: Option<&Ban>) -> AppResult<()> {
+        let json = ban.map(to_json).transpose()?;
+        self.conn
+            .execute("UPDATE accounts SET ban_json = ?1 WHERE id = ?2", params![json, id])?;
+        Ok(())
     }
 
     pub fn delete_account(&mut self, id: AccountId) -> AppResult<()> {
@@ -845,6 +860,10 @@ fn account_from_row(row: &Row<'_>) -> AppResult<Account> {
         has_password: row.get("has_password")?,
         created_at: row.get("created_at")?,
         friend: row.get("friend")?,
+        // Испорченная запись — как будто о бане не знаем.
+        ban: row
+            .get::<_, Option<String>>("ban_json")?
+            .and_then(|json| serde_json::from_str(&json).ok()),
         cache,
         history: Vec::new(), // заполняют list_accounts / get_account
         archived_games: row.get::<_, i64>("archived_games")? as usize,
@@ -1086,6 +1105,25 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn ban_is_kept_until_the_account_becomes_another_player() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.insert_account(&input("Name#EUW", Region::Euw)).unwrap();
+        assert_eq!(a.ban, None);
+        let ban = Ban { until: Some(2000), reason: "R".into(), checked_at: 1000, manual: true };
+        db.set_ban(a.id, Some(&ban)).unwrap();
+        db.save_snapshot(a.id, &snapshot("p", "Name#EUW"), 1).unwrap();
+        assert_eq!(db.list_accounts().unwrap()[0].ban, Some(ban.clone()), "обновление бан не трогает");
+
+        let renamed = input("New#EUW", Region::Euw);
+        assert_eq!(db.update_account(a.id, &renamed, true).unwrap().ban, Some(ban.clone()), "сменил ник");
+        assert_eq!(db.update_account(a.id, &input("Other#EUW", Region::Euw), false).unwrap().ban, None);
+
+        db.set_ban(a.id, Some(&ban)).unwrap();
+        db.set_ban(a.id, None).unwrap();
+        assert_eq!(db.get_account(a.id).unwrap().ban, None);
     }
 
     #[test]

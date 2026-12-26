@@ -13,6 +13,7 @@ pub use db::{Account, AccountId, AccountInput, ArchivedPlayer, CachedProfile, Db
 pub(crate) use db::same_riot_id;
 pub use secrets::{Credentials, Secrets};
 
+use crate::ban::Ban;
 use crate::error::{AppError, AppResult};
 use crate::riot::{AccountSnapshot, ApiKey, MatchDetails, MatchSummary, RiotId};
 
@@ -169,6 +170,11 @@ impl Storage {
             return Err(e);
         }
         self.db.get_account(id)
+    }
+
+    /// Записать бан аккаунта (`None` — бана нет).
+    pub fn set_ban(&mut self, id: AccountId, ban: Option<&Ban>) -> AppResult<()> {
+        self.db.set_ban(id, ban)
     }
 
     /// Удаляет аккаунт вместе с логином и паролем.

@@ -242,6 +242,7 @@ mod tests {
             secret_ref: "keyring-ref".into(),
             has_login: true,
             has_password: true,
+            ban: None,
             friend: false,
             created_at: 0,
             cache: None,

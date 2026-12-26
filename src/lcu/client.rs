@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tracing::{debug, warn};
 
-use super::lockfile::Lockfile;
+use super::lockfile::{Lockfile, riot_client_dir};
 use super::models::{
     ChatParticipant, ChatParticipants, LcuChampSelectSession, LcuChampionSummary, LcuChatRestriction, LcuClashBracket,
     LcuClashRoster, LcuClashSummary, LcuClashTournament, LcuDraft, LcuHonorProfile, LcuLeaverNotification, LcuLobby,
@@ -22,6 +22,7 @@ use super::models::{
     LcuGame, LcuGameflowSession, LcuInventoryItem, LcuMatchHistory, LcuOwnedChampion, LcuRankedStats, LcuRegionLocale, LcuSummoner,
 };
 use super::riot_client::RiotClientAuth;
+use crate::ban::{self, LoginInfo};
 use crate::error::{AppError, AppResult};
 use crate::riot::client::encode_segment;
 use crate::riot::models::FETCH_MATCHES;
@@ -133,6 +134,31 @@ impl LcuClient {
         self.get_json("/lol-summoner/v1/current-summoner")
             .await?
             .ok_or(AppError::LcuNotLoggedIn)
+    }
+
+    /// Кто вошёл в клиент и забанен ли он (см. ban.rs). Сначала спрашиваем клиент League;
+    /// с забаненным аккаунтом он может и не запуститься — тогда Riot Client.
+    pub async fn login_info(&self, now: i64) -> AppResult<LoginInfo> {
+        let dirs = self.current_dirs();
+        let league = self.user_info(&dirs, "/lol-rso-auth/v1/authorization/userinfo", now).await;
+        match (league, riot_client_dir()) {
+            (Ok(info), _) => Ok(info),
+            (Err(_), Some(dir)) => self.user_info(&[dir], "/rso-auth/v1/authorization/userinfo", now).await,
+            (Err(e), None) => Err(e),
+        }
+    }
+
+    /// Данные входа из локального API, чей lockfile лежит в одной из папок `dirs`.
+    /// В ответе есть личные данные — его нельзя ни сохранять, ни писать в лог.
+    async fn user_info(&self, dirs: &[PathBuf], path: &str, now: i64) -> AppResult<LoginInfo> {
+        let lock = Lockfile::find(dirs).await?.ok_or(AppError::LcuNotRunning)?;
+        let url = format!("https://127.0.0.1:{}{path}", lock.port);
+        let response = self.get(&url, lock.password(), LCU_TIMEOUT).await?;
+        if !response.status().is_success() {
+            return Err(AppError::LcuNotLoggedIn);
+        }
+        let answer: LcuUserInfo = response.json().await?;
+        ban::parse_user_info(&answer.user_info, now).ok_or(AppError::LcuNotReady)
     }
 
     /// Поиск игрока по Riot ID (на сервере клиента).
@@ -622,6 +648,13 @@ impl LcuClient {
             s => Err(AppError::UnexpectedStatus(s.as_u16())),
         }
     }
+}
+
+/// Ответ `userinfo`: внутри — JWT или JSON, разбирает его ban.rs. Без `Debug`: там личные данные.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LcuUserInfo {
+    user_info: String,
 }
 
 /// Ответ `/lol-matchmaking/v1/ready-check` — окно «Игра найдена».

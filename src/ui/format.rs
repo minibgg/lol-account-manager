@@ -42,13 +42,24 @@ const WEEKDAYS: [&str; 7] = ["пн", "вт", "ср", "чт", "пт", "сб", "в
 const MONTHS: [&str; 12] = ["янв", "февр", "мар", "апр", "мая", "июн", "июл", "авг", "сент", "окт", "нояб", "дек"];
 
 /// Секунды «по стенным часам» (unix-время уже со сдвигом часового пояса) →
-/// «сб 29 нояб, 18:00». Дата из числа дней — алгоритм Говарда Хиннанта
-/// (days_from_civil наоборот), без сторонних библиотек.
+/// «сб 29 нояб, 18:00».
 fn wall_clock(local: i64) -> String {
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
     // 1 января 1970 — четверг (в WEEKDAYS это индекс 3).
     let weekday = WEEKDAYS[(days + 3).rem_euclid(7) as usize];
+    let (_, month, day) = civil(days);
+    format!(
+        "{weekday} {day} {}, {:02}:{:02}",
+        MONTHS[(month - 1) as usize],
+        secs / 3600,
+        secs % 3600 / 60
+    )
+}
+
+/// Номер дня от 1970-01-01 → (год, месяц, день). Алгоритм Говарда Хиннанта
+/// (days_from_civil наоборот), без сторонних библиотек.
+fn civil(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -56,12 +67,48 @@ fn wall_clock(local: i64) -> String {
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!(
-        "{weekday} {day} {}, {:02}:{:02}",
-        MONTHS[(month - 1) as usize],
-        secs / 3600,
-        secs % 3600 / 60
-    )
+    let year = z.div_euclid(146_097) * 400 + yoe + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// (год, месяц, день) → номер дня от 1970-01-01.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    y.div_euclid(400) * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// «01.01.2027 18:20» по местному времени — для поля ввода.
+pub fn date_input(unix_secs: i64) -> String {
+    date_text(unix_secs + local_offset_secs())
+}
+
+fn date_text(local: i64) -> String {
+    let (year, month, day) = civil(local.div_euclid(86_400));
+    let secs = local.rem_euclid(86_400);
+    format!("{day:02}.{month:02}.{year} {:02}:{:02}", secs / 3600, secs % 3600 / 60)
+}
+
+/// Обратно: «01.01.2027 18:20» или «1.1.2027» (тогда 00:00) → unix-время. `None` — не дата.
+pub fn parse_date_input(text: &str) -> Option<i64> {
+    Some(parse_date(text)? - local_offset_secs())
+}
+
+fn parse_date(text: &str) -> Option<i64> {
+    let mut parts = text.split_whitespace();
+    let date: Vec<i64> = parts.next()?.split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    let time: Vec<i64> = parts.next().unwrap_or("0:0").split(':').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    let ([day, month, year], [hour, minute]) = (&date[..], &time[..]) else {
+        return None;
+    };
+    let valid = (1970..=9999).contains(year) && (0..24).contains(hour) && (0..60).contains(minute);
+    if !valid || parts.next().is_some() || !(1..=12).contains(month) {
+        return None;
+    }
+    let days = days_from_civil(*year, *month, *day);
+    // 31.02 «переехало» бы на март — такой даты нет.
+    (civil(days) == (*year, *month, *day)).then_some(days * 86_400 + hour * 3600 + minute * 60)
 }
 
 /// Сдвиг местного времени от UTC в секундах — из настроек часового пояса Windows
@@ -97,6 +144,18 @@ mod tests {
         assert_eq!(wall_clock(1_795_888_800), "сб 28 нояб, 18:00");
         // 2024-02-29 — високосный год.
         assert_eq!(wall_clock(1_709_164_800 + 9 * 3600 + 5 * 60), "чт 29 февр, 09:05");
+    }
+
+    #[test]
+    fn typed_dates() {
+        for text in ["01.01.1970 00:00", "29.02.2024 09:05", "28.02.2026 23:59", "01.03.2026 00:00", "31.12.2027 18:20"] {
+            assert_eq!(parse_date(text).map(date_text).as_deref(), Some(text));
+        }
+        assert_eq!(parse_date("28.11.2026 18:00"), Some(1_795_888_800));
+        assert_eq!(parse_date(" 1.1.2027 "), parse_date("01.01.2027 00:00"));
+        for bad in ["", "завтра", "31.02.2027", "00.01.2027", "1.13.2027", "1.1.27", "1.1.2027 24:00", "1.1.2027 5", "1.1.2027 1:2 3"] {
+            assert_eq!(parse_date(bad), None, "{bad}");
+        }
     }
 
     #[test]

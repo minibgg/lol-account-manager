@@ -20,6 +20,7 @@ use std::path::PathBuf;
 
 use zeroize::Zeroize;
 
+use crate::ban::{Ban, BanChange};
 use crate::draft::{Champion, DraftSettings, DraftState};
 use crate::error::AppError;
 use crate::images::{ImageBytes, ImageKey};
@@ -96,13 +97,16 @@ pub enum Command {
         input: AccountInput,
         credentials: Credentials,
     },
-    /// Изменить аккаунт. Для логина и пароля — отдельное решение: оставить, стереть, заменить.
+    /// Изменить аккаунт. Для логина, пароля и бана — отдельное решение: оставить, стереть, заменить.
     UpdateAccount {
         id: AccountId,
         input: AccountInput,
         login: SecretChange,
         password: SecretChange,
+        ban: BanChange,
     },
+    /// Срок бана вышел — убрать его из базы.
+    ForgetBan(AccountId),
     DeleteAccount(AccountId),
     /// Обновить уровень, иконку и ранги одного аккаунта (клиент League или Riot API).
     RefreshAccount(AccountId),
@@ -250,6 +254,8 @@ pub enum Event {
     AccountEdited(Account),
     EditFailed { id: AccountId, error: AppError },
     AccountDeleted(AccountId),
+    /// Клиент сообщил о бане аккаунта или о том, что бана больше нет.
+    BanChanged { id: AccountId, ban: Option<Ban> },
     DeleteFailed { id: AccountId, error: AppError },
 
     /// Аккаунт поставлен в очередь на обновление (показать индикатор загрузки).
@@ -386,6 +392,7 @@ mod tests {
                 input,
                 login: SecretChange::Set("my-login".into()),
                 password: SecretChange::Set("my-pass".into()),
+                ban: BanChange::Keep,
             },
             Command::SaveApiKey(Secret::new("RGAPI-my-key")),
             Command::CheckApiKey(Some(Secret::new("RGAPI-my-key"))),

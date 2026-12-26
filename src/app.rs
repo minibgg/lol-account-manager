@@ -17,6 +17,7 @@ use crate::autostart;
 use crate::decay;
 use crate::notify::{self, Message, Notifier};
 use crate::backend::{Backend, is_same_account};
+use crate::ban::{self, BanChange};
 use crate::clash::{ClashHistory, ClashState, HistoryRequest};
 use crate::error::AppError;
 use crate::hello;
@@ -655,6 +656,39 @@ impl App {
             self.desktop.decay_check_at = None;
             self.warn_about_decay();
         }
+        self.expire_bans(ctx);
+    }
+
+    /// Убирает баны, срок которых вышел (в том числе пока программа была закрыта),
+    /// и просит разбудить окно к концу ближайшего.
+    fn expire_bans(&mut self, ctx: &egui::Context) {
+        let now = unix_now();
+        let mut over = Vec::new();
+        let mut nearest: Option<i64> = None;
+        for account in &mut self.accounts {
+            let Some(until) = account.ban.as_ref().and_then(|ban| ban.until) else {
+                continue;
+            };
+            if until <= now {
+                account.ban = None;
+                over.push(account.riot_id.to_string());
+                self.backend.send(Command::ForgetBan(account.id));
+            } else {
+                nearest = Some(nearest.map_or(until, |n| n.min(until)));
+            }
+        }
+        if let Some(until) = nearest {
+            ctx.request_repaint_after(Duration::from_secs((until - now) as u64));
+        }
+        if !over.is_empty() {
+            self.ban_over(&over.join(", "));
+        }
+    }
+
+    /// Бан кончился или его сняли: строка внизу окна и уведомление Windows.
+    fn ban_over(&mut self, names: &str) {
+        self.toast(Message::new("Бан закончился", format!("{names} — снова можно играть")));
+        self.notify(format!("Бан закончился: {names}"));
     }
 
     /// Один раз после запуска: если у какого-то аккаунта ранг вот-вот начнёт сгорать
@@ -837,6 +871,15 @@ impl App {
                 Some(form) if form.editing() == Some(id) => form.failed(&error),
                 _ => self.notify_error(&error),
             },
+            Event::BanChanged { id, ban } => {
+                if let Some(account) = self.accounts.iter_mut().find(|a| a.id == id) {
+                    let before = std::mem::replace(&mut account.ban, ban);
+                    let name = account.riot_id.to_string();
+                    if before.is_some() && account.ban.is_none() {
+                        self.ban_over(&name);
+                    }
+                }
+            }
             Event::AccountDeleted(id) => {
                 self.marked.remove(&id);
                 if self.form.as_ref().and_then(AccountForm::editing) == Some(id) {
@@ -1338,6 +1381,11 @@ impl App {
                 if let Some(account) = self.accounts.iter().find(|a| a.history.len() >= 2) {
                     self.history_dialog = Some(HistoryDialog::new(account.id, account.history[0].queue));
                 }
+            }
+            // Форма «Изменить» первого забаненного аккаунта (а если таких нет — просто первого).
+            "edit" => {
+                let account = self.accounts.iter().find(|a| a.ban.is_some()).or(self.accounts.first());
+                self.form = account.map(AccountForm::edit);
             }
             "help" => self.help_open = true,
             // Настройки с «найденной» новой версией — посмотреть панель обновления.
@@ -2112,7 +2160,10 @@ impl App {
         // Зимой над панелью — место для снега.
         let winter = self.snow.visible(unix_now());
         let details_gap = if winter { snow::CAP_GAP } else { 12.0 };
-        let details_height = 184.0 + details_gap;
+        // У забаненного в панели на строку больше.
+        let now = unix_now();
+        let banned = visible.iter().any(|a| Some(a.id) == self.cursor && ban::active(a.ban.as_ref(), now).is_some());
+        let details_height = 184.0 + details_gap + if banned { 22.0 } else { 0.0 };
         let table = terminal::Table {
             accounts: &visible,
             cursor: self.cursor,
@@ -2157,6 +2208,8 @@ impl App {
         let list: Vec<&Account> = self.accounts.iter().filter(|a| a.friend == friends).collect();
         let total = list.len();
         let playing = list.iter().filter(|a| self.live.contains_key(&a.id)).count();
+        let now = unix_now();
+        let banned = list.iter().filter(|a| ban::active(a.ban.as_ref(), now).is_some()).count();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             let title = if friends { "друзья" } else { "аккаунты" };
@@ -2165,6 +2218,9 @@ impl App {
             ui.label(RichText::new(count).font(font.clone()).color(theme::TEXT_MUTED));
             if friends && playing > 0 {
                 ui.label(RichText::new(format!("● в игре {playing}")).font(font.clone()).color(theme::GREEN_TEXT));
+            }
+            if banned > 0 {
+                ui.label(RichText::new(format!("в бане {banned}")).font(font.clone()).color(theme::RED_TEXT));
             }
             if self.search_open {
                 ui.label(RichText::new("/").font(font.clone()).color(theme::ACCENT_TEXT));
@@ -2581,6 +2637,7 @@ impl App {
                     },
                     login: SecretChange::Keep,
                     password: SecretChange::Keep,
+                    ban: BanChange::Keep,
                 }
             })
             .collect();
@@ -2673,7 +2730,7 @@ impl App {
             match form.show(ctx, client) {
                 FormAction::None => {}
                 FormAction::Close => self.form = None,
-                FormAction::Submit(command) => self.backend.send(command),
+                FormAction::Submit(command) => self.backend.send(*command),
             }
         }
         self.delete_dialog(ctx);
@@ -2949,7 +3006,7 @@ impl App {
         let mut hotkey_on = self.desktop.hotkey.wanted();
         let (mut autostart_changed, mut tray_changed, mut hotkey_changed) = (false, false, false);
         ui.add_enabled_ui(self.desktop.notifier.is_some(), |ui| {
-            ui.checkbox(&mut self.desktop.notifications, label("уведомления Windows: результат игры, сгорание ранга, новая версия"));
+            ui.checkbox(&mut self.desktop.notifications, label("уведомления Windows: результат игры, сгорание ранга, конец бана, новая версия"));
         });
         ui.add_enabled_ui(supported, |ui| {
             autostart_changed = ui.checkbox(&mut autostart_on, label("запускать вместе с Windows")).changed();

@@ -10,11 +10,13 @@
 
 use eframe::egui::{self, RichText};
 
+use crate::ban::{self, Ban, BanChange};
 use crate::error::AppError;
 use crate::messages::Command;
 use crate::riot::{Region, RiotId};
-use crate::storage::{Account, AccountId, AccountInput, Credentials, SecretChange};
+use crate::storage::{Account, AccountId, AccountInput, Credentials, SecretChange, unix_now};
 use crate::ui::account_list::STANDARD_TAGS;
+use crate::ui::format;
 use crate::ui::theme::{self, Weight};
 use crate::ui::widgets::{self, Button};
 
@@ -35,14 +37,55 @@ enum Mode {
     },
 }
 
+/// Что выбрано в поле «бан».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BanMode {
+    No,
+    Until,
+    Forever,
+}
+
+/// Поле «бан»: что выбрано и дата текстом, как её ввели.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BanField {
+    mode: BanMode,
+    until: String,
+}
+
+impl BanField {
+    fn new(ban: Option<&Ban>) -> Self {
+        let mode = match ban {
+            None => BanMode::No,
+            Some(Ban { until: None, .. }) => BanMode::Forever,
+            Some(_) => BanMode::Until,
+        };
+        Self { mode, until: ban.and_then(|b| b.until).map(format::date_input).unwrap_or_default() }
+    }
+
+    /// Бан из формы. Ошибка — дату не разобрать или она уже прошла.
+    fn read(&self, now: i64) -> Result<Option<Ban>, &'static str> {
+        let until = match self.mode {
+            BanMode::No => return Ok(None),
+            BanMode::Forever => None,
+            BanMode::Until => match format::parse_date_input(&self.until) {
+                None => return Err("Конец бана — дата вида 01.01.2027 18:20"),
+                Some(until) if until <= now => return Err("Конец бана уже прошёл — выберите «нет» или другую дату"),
+                until => until,
+            },
+        };
+        Ok(Some(Ban { until, reason: String::new(), checked_at: now, manual: true }))
+    }
+}
+
 /// Что окно должно сделать после кадра с формой.
 pub enum FormAction {
     /// Ничего, форма остаётся открытой.
     None,
     /// Закрыть без сохранения (кнопка «Отмена» или Esc).
     Close,
-    /// Отправить команду в фоновый поток и ждать ответа.
-    Submit(Command),
+    /// Отправить команду в фоновый поток и ждать ответа. `Box` — команда большая,
+    /// а остальные варианты пустые.
+    Submit(Box<Command>),
 }
 
 pub struct AccountForm {
@@ -56,6 +99,9 @@ pub struct AccountForm {
     password: String,
     clear_login: bool,
     clear_password: bool,
+    /// Бан — как в форме сейчас и каким был при открытии.
+    ban: BanField,
+    ban_before: BanField,
     /// Команда отправлена, ждём ответа фонового потока.
     busy: bool,
     error: Option<String>,
@@ -78,6 +124,8 @@ impl AccountForm {
             password: String::new(),
             clear_login: false,
             clear_password: false,
+            ban: BanField::new(None),
+            ban_before: BanField::new(None),
             busy: false,
             error: None,
             friend: false,
@@ -95,7 +143,10 @@ impl AccountForm {
 
     /// Форма редактирования: обычные поля заполнены, логин и пароль — нет.
     pub fn edit(account: &Account) -> Self {
+        let ban = BanField::new(ban::active(account.ban.as_ref(), unix_now()));
         Self {
+            ban: ban.clone(),
+            ban_before: ban,
             mode: Mode::Edit {
                 id: account.id,
                 had_login: account.has_login,
@@ -190,7 +241,7 @@ impl AccountForm {
             if (submit.clicked() || (enter_pressed && can_submit))
                 && let Some(command) = self.submit()
             {
-                action = FormAction::Submit(command);
+                action = FormAction::Submit(Box::new(command));
             }
             if ui.add_enabled(!self.busy, Button::outline("Отмена")).clicked() {
                 action = FormAction::Close;
@@ -305,6 +356,36 @@ impl AccountForm {
         ui.add_space(FIELD_GAP);
         ui.label(theme::caps("Пароль"));
         enter_pressed |= secret_field(ui, &mut self.password, &mut self.clear_password, had_password, true);
+        if !self.is_add() {
+            ui.add_space(FIELD_GAP);
+            enter_pressed |= self.ban_fields(ui);
+        }
+        enter_pressed
+    }
+
+    /// Бан: «нет», «до даты», «навсегда». Возвращает true, если в поле даты нажали Enter.
+    fn ban_fields(&mut self, ui: &mut egui::Ui) -> bool {
+        ui.label(theme::caps("Бан"));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (mode, text) in [(BanMode::No, "нет"), (BanMode::Until, "до даты"), (BanMode::Forever, "навсегда")] {
+                let mut selected = self.ban.mode == mode;
+                if widgets::toggle_chip(ui, &mut selected, text).clicked() {
+                    self.ban.mode = mode;
+                }
+            }
+        });
+        let mut enter_pressed = false;
+        if self.ban.mode == BanMode::Until {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.ban.until)
+                    .hint_text("закончится: 01.01.2027 18:20")
+                    .desired_width(f32::INFINITY),
+            );
+            enter_pressed = submitted(ui, &field);
+        }
+        let hint = "Обычно заполняется само, когда вы входите в аккаунт. Впишите дату, если клиент её не сообщил.";
+        ui.add(egui::Label::new(RichText::new(hint).size(11.5).color(theme::TEXT_MUTED)).wrap());
         enter_pressed
     }
 
@@ -315,6 +396,17 @@ impl AccountForm {
             Err(error) => {
                 self.error = Some(error.to_string());
                 return None;
+            }
+        };
+        let ban = if self.ban == self.ban_before {
+            BanChange::Keep
+        } else {
+            match self.ban.read(unix_now()) {
+                Ok(ban) => BanChange::Set(ban),
+                Err(error) => {
+                    self.error = Some(error.into());
+                    return None;
+                }
             }
         };
         let input = AccountInput {
@@ -349,6 +441,7 @@ impl AccountForm {
                 login: secret_change(self.login.trim(), self.clear_login),
                 // Пароль не обрезаем: пробелы по краям могут быть его частью.
                 password: secret_change(&self.password, self.clear_password),
+                ban,
             },
         })
     }
@@ -445,6 +538,22 @@ mod tests {
         assert!(matches!(secret_change("", false), SecretChange::Keep));
         assert!(matches!(secret_change("x", true), SecretChange::Clear));
         assert!(matches!(secret_change(" p ", false), SecretChange::Set(p) if p == " p "));
+    }
+
+    #[test]
+    fn ban_field_reads_what_was_typed() {
+        let now = 1_798_290_000;
+        let field = |mode, until: &str| BanField { mode, until: until.into() };
+        assert_eq!(field(BanMode::No, "мусор").read(now), Ok(None));
+        let forever = field(BanMode::Forever, "").read(now).unwrap().unwrap();
+        assert!(forever.manual && forever.until.is_none());
+        assert_eq!(BanField::new(Some(&forever)), field(BanMode::Forever, ""));
+        // Дата в поле и обратно — та же (с точностью до минуты).
+        let ban = Ban { until: Some(now + 86_400), ..forever };
+        let shown = BanField::new(Some(&ban));
+        assert_eq!(shown.read(now), Ok(Some(ban)));
+        assert!(shown.read(now + 86_400).is_err(), "уже прошла");
+        assert!(field(BanMode::Until, "").read(now).is_err());
     }
 
     #[test]

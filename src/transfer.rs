@@ -146,6 +146,7 @@ mod tests {
             secret_ref: "6f1c2d3e-0000-4000-8000-000000000000".into(),
             has_login: true,
             has_password: true,
+            ban: None,
             friend: false,
             created_at: 0,
             cache: None,
