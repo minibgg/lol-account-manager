@@ -440,11 +440,6 @@ impl LcuClient {
         self.get_json("/lol-champ-select/v1/session").await
     }
 
-    /// Кого клиент сейчас разрешает банить.
-    pub async fn bannable_champions(&self) -> AppResult<Vec<i32>> {
-        Ok(self.get_json("/lol-champ-select/v1/bannable-champion-ids").await?.unwrap_or_default())
-    }
-
     /// Группа: её участники и очередь (`None` — группы нет).
     pub async fn lobby(&self) -> AppResult<Option<LcuLobby>> {
         self.get_json("/lol-lobby/v2/lobby").await

@@ -425,11 +425,9 @@ impl Step {
 
 /// Что известно на этом опросе, кроме самого ответа клиента.
 #[derive(Debug, Clone, Copy)]
-pub struct Tick<'a> {
+pub struct Tick {
     /// Нажали «отменить»: до конца этого выбора чемпионов не баним.
     pub skipped: bool,
-    /// Кого клиент разрешает банить; пусто — неизвестно.
-    pub bannable: &'a [i32],
     pub now: Instant,
     /// Это же время по часам компьютера, мс: по ним клиент ведёт свой таймер.
     pub unix_ms: f64,
@@ -579,7 +577,7 @@ impl Draft {
         let mut instead_of = None;
         let mut free = None;
         for id in &order {
-            match self.why_taken(*id, standing, draft, tick.bannable) {
+            match self.why_taken(*id, standing, draft) {
                 None => {
                     free = Some(*id);
                     break;
@@ -635,8 +633,12 @@ impl Draft {
     }
 
     /// Почему этого чемпиона не забанить; `None` — можно. `standing` — кто сейчас стоит в клиенте
-    /// на месте вашего бана: раз клиент его туда пустил, список разрешённых уже не важен.
-    fn why_taken(&self, id: i32, standing: i32, draft: &LcuDraft, bannable: &[i32]) -> Option<Taken> {
+    /// на месте вашего бана.
+    ///
+    /// Список `bannable-champion-ids` у клиента не спрашиваем: в начале банов нужных чемпионов в
+    /// нём может не быть, и автобан стоял, пока человек сам не щёлкнет по чемпиону (0.6.16–0.6.18).
+    /// Кого банить и правда нельзя, видно по отказам на сам запрос.
+    fn why_taken(&self, id: i32, standing: i32, draft: &LcuDraft) -> Option<Taken> {
         let me = draft.local_player_cell_id;
         let wants = |m: &LcuDraftMember| m.champion_id == id || m.champion_pick_intent == id;
         let banned = draft.actions.iter().flatten().any(|a| a.kind == "ban" && a.completed && a.champion_id == id)
@@ -654,8 +656,6 @@ impl Draft {
             None
         } else if draft.me().is_some_and(wants) {
             Some(Taken::Mine)
-        } else if !bannable.is_empty() && !bannable.contains(&id) {
-            Some(Taken::Refused)
         } else {
             None
         }
@@ -732,7 +732,6 @@ mod tests {
     struct Client {
         draft: LcuDraft,
         settings: DraftSettings,
-        bannable: Vec<i32>,
         skipped: bool,
         /// На этих чемпионов отвечает отказом.
         refuses: Vec<i32>,
@@ -777,7 +776,6 @@ mod tests {
                     ..Default::default()
                 },
                 settings,
-                bannable: Vec::new(),
                 skipped: false,
                 refuses: Vec::new(),
                 deaf: false,
@@ -797,7 +795,7 @@ mod tests {
         fn run(&mut self, until_ms: u64) -> BanStatus {
             while self.next_poll <= until_ms {
                 let (ms, now) = (self.next_poll, self.at(self.next_poll));
-                let tick = Tick { skipped: self.skipped, bannable: &self.bannable, now, unix_ms: EPOCH + ms as f64 };
+                let tick = Tick { skipped: self.skipped, now, unix_ms: EPOCH + ms as f64 };
                 let step = self.brain.step(&self.settings, &self.draft, tick);
                 self.state = step.state;
                 self.next_poll = ms + 1000;
@@ -945,7 +943,7 @@ mod tests {
     #[test]
     fn skips_champions_that_cannot_be_banned() {
         type Setup = fn(&mut Client);
-        let cases: [(Taken, Setup); 8] = [
+        let cases: [(Taken, Setup); 7] = [
             (Taken::Banned, |c| (c.draft.actions[0][7].champion_id, c.draft.actions[0][7].completed) = (DRAVEN, true)),
             (Taken::Banned, |c| c.draft.bans.my_team_bans = vec![0, DRAVEN]),
             (Taken::Banned, |c| c.draft.bans.their_team_bans = vec![DRAVEN]),
@@ -953,7 +951,6 @@ mod tests {
             (Taken::Ally, |c| c.draft.my_team[4].champion_pick_intent = DRAVEN),
             (Taken::Mine, |c| c.me().champion_pick_intent = DRAVEN),
             (Taken::Enemy, |c| c.draft.their_team[0].champion_id = DRAVEN),
-            (Taken::Refused, |c| c.bannable = vec![-1, SAMIRA, YUUMI]),
         ];
         for (why, setup) in cases {
             let mut client = Client::ranked();
@@ -1141,7 +1138,7 @@ mod tests {
         client.settings.ban.enabled = false;
         client.next_poll = 4_000;
         let step = |client: &mut Client, ms| {
-            let tick = Tick { skipped: false, bannable: &[], now: client.at(ms), unix_ms: EPOCH + ms as f64 };
+            let tick = Tick { skipped: false, now: client.at(ms), unix_ms: EPOCH + ms as f64 };
             client.brain.step(&client.settings, &client.draft, tick)
         };
         assert_eq!(step(&mut client, 4_000).state.ban, None);

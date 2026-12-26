@@ -806,17 +806,8 @@ impl Worker {
     /// Идёт выбор чемпионов: показать, что происходит, и попросить клиент о том, что решил
     /// [`Draft`]. Возвращает, через сколько посмотреть снова.
     async fn play_draft(&self, draft: &mut Draft, shown: &mut DraftState, session: &LcuDraft) -> Duration {
-        // Кого можно банить, лучше всех знает клиент. Не ответил — обойдёмся без него.
-        let my_turn = session.own_actions().any(|a| a.kind == "ban" && a.is_in_progress && !a.completed);
-        let bannable = if my_turn && self.draft.settings().ban.enabled {
-            self.lcu.bannable_champions().await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        // Настройки берём в последний момент: пока клиент отвечал, их могли поменять.
         let tick = Tick {
             skipped: self.draft.skipped.load(Ordering::SeqCst),
-            bannable: &bannable,
             now: Instant::now(),
             unix_ms: unix_ms(),
         };
