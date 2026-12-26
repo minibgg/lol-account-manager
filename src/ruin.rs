@@ -1,8 +1,8 @@
-//! Пометка «руина?» в «Подробностях игры»: кто из проигравших сыграл настолько плохо, что
-//! игра, скорее всего, проиграна из-за него.
+//! Пометки «руина?» и «протащили» в «Подробностях игры»: кто сыграл настолько плохо, что
+//! игра, скорее всего, проиграна из-за него («руина?») или выиграна вопреки ему («протащили»).
 //!
-//! Помечаем не больше одного игрока и только в проигравшей команде — будь то союзник,
-//! соперник или сам владелец аккаунта. Признаков два:
+//! Помечаем не больше одного игрока в команде — будь то союзник, соперник или сам владелец
+//! аккаунта. Признаки у обеих команд одни и те же, их два:
 //! - «кормил»: смертей много — и по счёту, и за минуту игры, — а KDA низкий;
 //! - «похоже, вышел»: уровень намного ниже, чем у любого другого в игре.
 //!
@@ -37,58 +37,60 @@ const LOW_PARTICIPATION: f32 = 0.65;
 /// Отставание по золоту от оппонента называем причиной, начиная с этого.
 const LANE_GOLD: u32 = 1_000;
 
-/// Вероятный виновник поражения.
+/// Тот, кто сыграл хуже всех: вероятный виновник поражения или тот, кого протащили.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ruin {
     /// Номер игрока в [`TeamDetails::players`].
     pub player: usize,
+    /// Его команда победила: это «протащили», а не «руина?».
+    pub won: bool,
     /// Почему он — для подсказки, каждая причина отдельной строкой.
     pub reasons: Vec<String>,
 }
 
-/// Вероятный виновник поражения в команде `team`. `None` — такого нет, команда победила
-/// или игру не оцениваем: ремейк, слишком короткая, не 5×5 в Ущелье.
+/// Кого пометить в команде `team`. `None` — такого нет или игру не оцениваем: ремейк,
+/// слишком короткая, не 5×5 в Ущелье, победитель неизвестен.
 pub fn find(team: &TeamDetails, details: &MatchDetails) -> Option<Ruin> {
     let rated = QUEUES.contains(&details.queue_id)
         && !details.remake
         && details.duration_secs >= MIN_DURATION_SECS
         && details.teams.len() == 2
         && details.teams.iter().all(|t| t.players.len() == 5);
-    if team.win || !rated {
+    if !rated {
         return None;
     }
-    let winners = details.teams.iter().find(|t| t.win)?;
+    let rivals = details.teams.iter().find(|t| t.win != team.win)?;
     (0..team.players.len())
-        .map(|index| Suspect::new(index, team, winners, details.duration_secs))
+        .map(|index| Suspect::new(index, team, rivals, details.duration_secs))
         .filter(|suspect| suspect.fed() || suspect.left())
         // Подходят двое — берём того, у кого хуже KDA, а при равном — больше смертей.
         .min_by(|a, b| {
             let (a, b) = (&a.player.stats, &b.player.stats);
             a.kda_ratio().total_cmp(&b.kda_ratio()).then(b.deaths.cmp(&a.deaths))
         })
-        .map(|suspect| Ruin { player: suspect.index, reasons: suspect.reasons() })
+        .map(|suspect| Ruin { player: suspect.index, won: team.win, reasons: suspect.reasons() })
 }
 
-/// Игрок проигравшей команды и те, с кем его сравниваем.
+/// Игрок и те, с кем его сравниваем.
 struct Suspect<'a> {
     /// Номер в своей команде.
     index: usize,
     player: &'a PlayerLine,
     /// Остальные четверо в его команде.
     allies: Vec<&'a PlayerLine>,
-    winners: &'a TeamDetails,
+    rivals: &'a TeamDetails,
     /// Убийства его команды.
     team_kills: u32,
     duration_secs: u32,
 }
 
 impl<'a> Suspect<'a> {
-    fn new(index: usize, team: &'a TeamDetails, winners: &'a TeamDetails, duration_secs: u32) -> Self {
+    fn new(index: usize, team: &'a TeamDetails, rivals: &'a TeamDetails, duration_secs: u32) -> Self {
         Self {
             index,
             player: &team.players[index],
             allies: team.players.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, p)| p).collect(),
-            winners,
+            rivals,
             team_kills: team.kills(),
             duration_secs,
         }
@@ -96,7 +98,7 @@ impl<'a> Suspect<'a> {
 
     /// Остальные девять игроков.
     fn others(&self) -> impl Iterator<Item = &'a PlayerLine> {
-        self.allies.iter().copied().chain(&self.winners.players)
+        self.allies.iter().copied().chain(&self.rivals.players)
     }
 
     /// Сколько смертей в среднем у остальных в команде.
@@ -130,7 +132,7 @@ impl<'a> Suspect<'a> {
         if position.is_empty() || self.allies.iter().any(|p| p.stats.position == *position) {
             return None;
         }
-        let rivals: Vec<&PlayerLine> = self.winners.players.iter().filter(|p| p.stats.position == *position).collect();
+        let rivals: Vec<&PlayerLine> = self.rivals.players.iter().filter(|p| p.stats.position == *position).collect();
         let [rival] = rivals[..] else {
             return None;
         };
@@ -272,16 +274,19 @@ mod tests {
     }
 
     #[test]
-    fn only_the_losing_team_is_judged() {
+    fn same_play_is_ruin_in_a_loss_and_carried_in_a_win() {
         let mut game = game();
         assert_eq!(found(&game, 1), None, "победители");
         // Выиграл владелец аккаунта — виновник у соперников (их команда вторая).
         game.teams.swap(0, 1);
         assert_eq!((found(&game, 0), found(&game, 1)), (None, Some(MID)));
-        // Сыграл так же, но команда победила.
+        let ruin = find(&game.teams[1], &game).unwrap();
+        assert!(!ruin.won);
+        // Сыграл так же, но команда победила: причины те же, а метка другая.
         game.teams[0].win = false;
         game.teams[1].win = true;
-        assert_eq!(found(&game, 1), None);
+        assert_eq!(find(&game.teams[1], &game), Some(Ruin { won: true, ..ruin }));
+        assert_eq!(found(&game, 0), None, "проигравшие сыграли ровно");
     }
 
     /// Каждый порог «кормил» — ровно на границе: шаг дальше, и пометки уже нет.

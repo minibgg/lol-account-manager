@@ -13,7 +13,7 @@ use crate::riot::models::is_arena;
 use crate::riot::{
     MatchDetails, MatchSummary, PlayerLine, PlayerStats, RankedQueues, RankedStats, RiotId, TeamDetails,
 };
-use crate::ruin;
+use crate::ruin::{self, Ruin};
 use crate::storage::AccountId;
 use crate::ui::format;
 use crate::ui::image_store::ImageStore;
@@ -549,23 +549,23 @@ fn team_list(
         }
         let ruin = ruin::find(team, details);
         for (index, player) in team.players.iter().enumerate() {
-            let reasons = ruin.as_ref().filter(|r| r.player == index).map(|r| r.reasons.as_slice());
-            player_row(ui, player, team, details, reasons, max_damage, images, ranks, width);
+            let ruin = ruin.as_ref().filter(|r| r.player == index);
+            player_row(ui, player, team, details, ruin, max_damage, images, ranks, width);
         }
     }
 }
 
 /// Строка игрока: иконка, ник, чемпион и ранг, K/D/A, урон с полоской.
 /// При наведении — остальное: золото, CS, обзор, предметы.
-/// `ruin` — почему игра, вероятно, проиграна из-за него: метка «руина?» после ника,
-/// а причины — в подсказке. `None` — обычный игрок.
+/// `ruin` — сыграл хуже всех: метка «руина?» (а в победившей команде «протащили») после
+/// ника, а причины — в подсказке. `None` — обычный игрок.
 #[allow(clippy::too_many_arguments)]
 fn player_row(
     ui: &mut egui::Ui,
     player: &PlayerLine,
     team: &TeamDetails,
     details: &MatchDetails,
-    ruin: Option<&[String]>,
+    ruin: Option<&Ruin>,
     max_damage: u32,
     images: &ImageStore,
     ranks: Ranks<'_>,
@@ -599,8 +599,12 @@ fn player_row(
         None => RichText::new("Скрытый игрок").italics().color(theme::TEXT_MUTED),
     };
     let name = if player.is_me { name.strong() } else { name };
-    // «руина?» — сразу за ником. Длинный ник обрезаем с запасом на метку, чтобы она осталась.
-    let mark = ruin.map(|_| widgets::text_galley(ui, RichText::new("руина?").size(12.5)));
+    // Метка — сразу за ником. Длинный ник обрезаем с запасом на метку, чтобы она осталась.
+    let (mark, mark_title, mark_color) = match ruin {
+        Some(Ruin { won: true, .. }) => ("протащили", "Команда победила, несмотря на его игру", theme::AMBER_TEXT),
+        _ => ("руина?", "Вероятно, тролль — руина", theme::RED_TEXT),
+    };
+    let mark = ruin.map(|_| widgets::text_galley(ui, RichText::new(mark).size(12.5)));
     let mark_width = mark.as_ref().map_or(0.0, |mark| mark.size().x + MARK_GAP);
     let name = name_ui
         .scope(|ui| {
@@ -609,7 +613,7 @@ fn player_row(
         })
         .inner;
     if let Some(mark) = mark {
-        painter.galley(name.right_top() + vec2(MARK_GAP, 0.0), mark, theme::RED_TEXT);
+        painter.galley(name.right_top() + vec2(MARK_GAP, 0.0), mark, mark_color);
     }
     let mut line = vec![(champion_name(stats), theme::TEXT_MUTED)];
     let queues = player.riot_id.as_ref().and_then(|id| ranks.known.get(id));
@@ -663,9 +667,9 @@ fn player_row(
     let team_kills = team.kills();
     response.on_hover_ui(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        if let Some(reasons) = ruin {
-            ui.label(RichText::new("Вероятно, тролль — руина").size(12.0).semibold().color(theme::RED_TEXT));
-            for reason in reasons {
+        if let Some(ruin) = ruin {
+            ui.label(RichText::new(mark_title).size(12.0).semibold().color(mark_color));
+            for reason in &ruin.reasons {
                 ui.label(RichText::new(reason).size(12.0).color(theme::TEXT));
             }
             ui.separator();
@@ -886,16 +890,21 @@ mod tests {
         }
     }
 
-    /// «руина?» стоит сразу за ником и не задевает K/D/A, даже если ник не помещается,
+    /// Метка стоит сразу за ником и не задевает K/D/A, даже если ник не помещается,
     /// а причины видны только при наведении на строку. У остальных игроков метки нет.
     #[test]
     fn ruin_mark_follows_the_name_and_hover_explains_it() {
-        const TITLE: &str = "Вероятно, тролль — руина";
+        // Третий из проигравших соперников и третий из победивших своих.
+        check_mark(1, "руина?", "Вероятно, тролль — руина");
+        check_mark(0, "протащили", "Команда победила, несмотря на его игру");
+    }
+
+    fn check_mark(team: usize, label: &str, title: &str) {
         const REASON: &str = "12 смертей — больше всех в игре, у остальных в среднем 3.0";
         let long_name = "Ш".repeat(40);
         let mut details = details();
-        // Третий из проигравших соперников: 1/12/2, у остальных по 5/3/7.
-        let ruined = &mut details.teams[1].players[2];
+        // Он сыграл 1/12/2, остальные по 5/3/7.
+        let ruined = &mut details.teams[team].players[2];
         ruined.riot_id = Some(RiotId { game_name: long_name.clone(), tag_line: "RU1".into() });
         (ruined.stats.kills, ruined.stats.deaths, ruined.stats.assists) = (1, 12, 2);
         let mut dialog = dialog();
@@ -910,14 +919,14 @@ mod tests {
             found[0]
         };
         let shown = watch(&ctx, &dialog, &mut time, Vec::new());
-        let (name, mark, kda) = (place(&shown, &long_name), place(&shown, "руина?"), place(&shown, "1/12/2"));
+        let (name, mark, kda) = (place(&shown, &long_name), place(&shown, label), place(&shown, "1/12/2"));
         assert!(name.right() <= mark.left() && mark.right() <= kda.left(), "ник {name:?}, метка {mark:?}, K/D/A {kda:?}");
         assert!(mark.y_range().contains(name.center().y), "метка на строке ника: {name:?}, {mark:?}");
-        assert!(!shown.iter().any(|s| s.text == TITLE), "без наведения причин не видно");
+        assert!(!shown.iter().any(|s| s.text == title), "без наведения причин не видно");
 
         // Мышь встала на метку — через полсекунды появится подсказка.
         let shown = watch(&ctx, &dialog, &mut time, vec![egui::Event::PointerMoved(mark.center())]);
-        place(&shown, TITLE);
+        place(&shown, title);
         place(&shown, REASON);
     }
 
