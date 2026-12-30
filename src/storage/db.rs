@@ -765,7 +765,8 @@ impl Db {
     /// встречались» на вкладке «Лобби». Ищем по Riot ID: в подробностях игр он есть у всех
     /// десяти игроков, а PUUID — нет. Регистр не важен. Ремейки не берём, старые записи
     /// Арены (см. [`teams_known`]) — тоже: «вместе» это было или «против», в них не видно.
-    pub fn meetings(&self, players: &[RiotId]) -> AppResult<Vec<(RiotId, Meeting)>> {
+    /// Игры, начатые раньше `since` (unix-время), тоже не берём.
+    pub fn meetings(&self, players: &[RiotId], since: i64) -> AppResult<Vec<(RiotId, Meeting)>> {
         // Грубый отбор по тегу — в SQL (lower() в SQLite понимает только латиницу, поэтому
         // и здесь to_ascii_lowercase), точное сравнение имени и тега — уже здесь, в Rust.
         let mut tags: Vec<String> = players.iter().map(|p| p.tag_line.to_ascii_lowercase()).collect();
@@ -794,6 +795,7 @@ impl Db {
                AND a.friend = 0
                AND json_extract(m.details_json, '$.remake') = 0
                AND json_extract(p.value, '$.is_me') = 0
+               AND m.played_at >= {since}
                AND lower(json_extract(p.value, '$.riot_id.tag_line')) IN ({})",
             placeholders.join(", ")
         );
@@ -1406,7 +1408,7 @@ mod tests {
         save(&mut db, alt.id, "Alt#EUW", "EUW1_3", false, false, "Other#EUW", "pal#euw");
 
         let pal = RiotId::parse("PAL#euw").unwrap();
-        let mut found = db.meetings(&[pal.clone(), RiotId::parse("Nobody#EUW").unwrap()]).unwrap();
+        let mut found = db.meetings(&[pal.clone(), RiotId::parse("Nobody#EUW").unwrap()], 0).unwrap();
         found.sort_by_key(|(_, m)| m.played_at);
         let seen: Vec<_> = found
             .iter()
@@ -1420,15 +1422,19 @@ mod tests {
                 (pal.clone(), "EUW1_3", "Alt#EUW", false, false, "Зед"),
             ]
         );
+        // Старые игры не берём; начатая ровно на границе ещё подходит.
+        let newest = found.last().unwrap().1.played_at;
+        assert!(db.meetings(std::slice::from_ref(&pal), newest + 1).unwrap().is_empty());
+        assert!(!db.meetings(std::slice::from_ref(&pal), newest).unwrap().is_empty());
         // Владелец архива сам себе не «встреча».
-        assert!(db.meetings(&[RiotId::parse("Main#EUW").unwrap()]).unwrap().is_empty());
-        assert!(db.meetings(&[]).unwrap().is_empty());
+        assert!(db.meetings(&[RiotId::parse("Main#EUW").unwrap()], 0).unwrap().is_empty());
+        assert!(db.meetings(&[], 0).unwrap().is_empty());
 
         // Игры друзей — не наши встречи.
         let friend = db.insert_account(&AccountInput { friend: true, ..input("Friend#EUW", Region::Euw) }).unwrap();
         assert!(friend.friend);
         save(&mut db, friend.id, "Friend#EUW", "EUW1_4", false, true, "Pal#EUW", "Foe#EUW");
-        assert_eq!(db.meetings(std::slice::from_ref(&pal)).unwrap().len(), 2);
+        assert_eq!(db.meetings(std::slice::from_ref(&pal), 0).unwrap().len(), 2);
     }
 
     /// Друг остаётся другом после правки, а свой аккаунт можно перенести в друзья.
@@ -1557,7 +1563,7 @@ mod tests {
         // Проиграли и мы, и «Foe» — но это не наша победа.
         let seen = |name: &str| -> Vec<(String, bool, bool)> {
             let player = RiotId::parse(&format!("{name}#EUW")).unwrap();
-            db.meetings(&[player]).unwrap().into_iter().map(|(_, m)| (m.match_id, m.same_team, m.won)).collect()
+            db.meetings(&[player], 0).unwrap().into_iter().map(|(_, m)| (m.match_id, m.same_team, m.won)).collect()
         };
         assert_eq!(seen("Pal"), [("EUW1_2".to_string(), true, false)]);
         assert_eq!(seen("Foe"), [("EUW1_2".to_string(), false, false)]);

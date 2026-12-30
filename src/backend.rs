@@ -1069,7 +1069,8 @@ impl Worker {
             }
             Job::Meetings(asked) => {
                 let ids: Vec<RiotId> = asked.iter().map(|(_, id)| id.clone()).collect();
-                let found = self.with_storage(move |s| s.meetings(&ids)).await;
+                let since = unix_now() - lobby::MET_DAYS * 86_400;
+                let found = self.with_storage(move |s| s.meetings(&ids, since)).await;
                 let found = found.inspect_err(|e| debug!(error = %e, "прошлые встречи не загрузились"));
                 self.lobby.finish_meetings(&asked, &found, Instant::now());
             }

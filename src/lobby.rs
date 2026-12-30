@@ -358,6 +358,9 @@ pub struct Meeting {
     pub summary: Option<MatchSummary>,
 }
 
+/// Общие игры старше стольких дней не считаем и не показываем.
+pub const MET_DAYS: i64 = 30;
+
 /// Сколько последних общих игр показывать в подсказке и меню строки лобби.
 pub const MET_GAMES_SHOWN: usize = 10;
 
@@ -375,7 +378,7 @@ pub struct MetGame {
     pub summary: MatchSummary,
 }
 
-/// Сколько раз вы уже играли с этим игроком или против него. Ремейки не считаются.
+/// Сколько раз за последние [`MET_DAYS`] дней вы играли с этим игроком или против него. Ремейки не считаются.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Encounters {
     /// Игры, где он был в вашей команде, и ваши победы в них.

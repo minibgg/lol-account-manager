@@ -3635,10 +3635,12 @@ fn result_line<T: AsRef<str>>(ui: &mut egui::Ui, result: Option<&Result<T, AppEr
 /// настоящей игры. `stage`: «solo» и «flex» — выбор чемпионов, иначе — игра.
 fn debug_lobby(stage: &str) -> LobbyState {
     use crate::lobby::Position::{Bottom, Jungle, Middle, Top, Utility};
-    use crate::lobby::{Encounters, Habits, Loaded, LobbyPlayer, PlayHistory, PlayerProfile, Position, Premade, RecentForm};
+    use crate::lobby::{
+        Encounters, Habits, Loaded, LobbyPlayer, MetGame, PlayHistory, PlayerProfile, Position, Premade, RecentForm,
+    };
     use crate::riot::Division::{Four, One, Three, Two};
     use crate::riot::Tier::{Emerald, Platinum};
-    use crate::riot::{Division, RankedQueues, RankedStats, Tier};
+    use crate::riot::{Division, PlayerStats, RankedQueues, RankedStats, Tier};
 
     let rank = |tier: Tier, division: Division, lp: i32, wins: u32, losses: u32| {
         Some(RankedStats { tier, division, lp, wins, losses: Some(losses) })
@@ -3687,6 +3689,25 @@ fn debug_lobby(stage: &str) -> LobbyState {
             last_at: unix_now() - 3 * 86_400,
             last_account: "Тихий Омут#EZ".into(),
             last_champion: "Ари".into(),
+            recent: (0..with.min(10))
+                .map(|i| MetGame {
+                    account_id: 0,
+                    account: "Тихий Омут#EZ".into(),
+                    same_team: true,
+                    won: i < with / 2,
+                    champion: "Ари".into(),
+                    summary: MatchSummary {
+                        id: format!("RU_{i}"),
+                        win: i < with / 2,
+                        remake: false,
+                        queue_id: 420,
+                        played_at: unix_now() - i64::from(i + 1) * 2 * 86_400,
+                        duration_secs: 1800,
+                        stats_version: 0,
+                        me: PlayerStats { champion: "Экко".into(), kills: 7, deaths: 2, assists: 5, ..PlayerStats::default() },
+                    },
+                })
+                .collect(),
             ..Encounters::default()
         })
     };

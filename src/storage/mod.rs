@@ -254,8 +254,8 @@ impl Storage {
         self.db.archived_players(id)
     }
 
-    pub fn meetings(&self, players: &[RiotId]) -> AppResult<Vec<(RiotId, crate::lobby::Meeting)>> {
-        self.db.meetings(players)
+    pub fn meetings(&self, players: &[RiotId], since: i64) -> AppResult<Vec<(RiotId, crate::lobby::Meeting)>> {
+        self.db.meetings(players, since)
     }
 
     pub fn settings_with_prefix(&self, prefix: &str) -> AppResult<Vec<(String, String)>> {
