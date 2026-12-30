@@ -21,6 +21,10 @@ use crate::error::AppResult;
 /// Откуда берём данные (последняя версия, глобальная выгрузка).
 const BASE: &str = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global";
 
+/// Номера чемпионов отсюда и выше — копии для особых режимов («Классическая Энни»). Фоном профиля
+/// их образы не поставить.
+const MODE_COPIES: i64 = 10_000;
+
 /// Так в файлах CommunityDragon начинаются пути к картинкам.
 const ASSET_PREFIX: &str = "/lol-game-data/assets/";
 
@@ -72,15 +76,6 @@ impl Skin {
     }
 }
 
-/// Faker's Ahri Signature: клиент принимает фоном только id 103086, но в каталоге
-/// эти образы лежат под другими id. Перед отправкой подменяем (как в оригинале).
-pub fn remap(skin_id: i64) -> i64 {
-    match skin_id {
-        103061 | 103062 | 103063 | 103087 => 103086,
-        other => other,
-    }
-}
-
 /// Путь из файла CommunityDragon → адрес картинки. На сервере все пути в нижнем регистре.
 fn asset_url(path: &str) -> Option<String> {
     let relative = path.strip_prefix(ASSET_PREFIX)?;
@@ -116,6 +111,15 @@ struct NamedById {
     name: String,
     #[serde(default, rename = "splashPath")]
     splash_path: Option<String>,
+    #[serde(default, rename = "questSkinInfo")]
+    stages: Option<Stages>,
+}
+
+/// Ступени одного образа: «Великая легенда Ари» → «Бессмертная легенда Ари». У каждой свой id.
+#[derive(Debug, Deserialize)]
+struct Stages {
+    #[serde(default)]
+    tiers: Vec<NamedById>,
 }
 
 /// Файл CommunityDragon бывает массивом (чемпионы) или объектом id→элемент (образы).
@@ -128,11 +132,20 @@ enum Listing {
 }
 
 impl Listing {
+    /// Всё одним списком. Старшие ступени образа лежат внутри него — достаём и их.
     fn into_vec(self) -> Vec<NamedById> {
-        match self {
+        let items = match self {
             Self::List(v) => v,
             Self::Map(m) => m.into_values().collect(),
+        };
+        let mut all = Vec::with_capacity(items.len());
+        for mut item in items {
+            // Первая ступень — это сам образ, он в списке и так есть.
+            let stages = item.stages.take().map(|s| s.tiers).unwrap_or_default();
+            all.extend(stages.into_iter().filter(|stage| stage.id != item.id));
+            all.push(item);
         }
+        all
     }
 }
 
@@ -157,7 +170,7 @@ fn build(
     let mut skins: Vec<Skin> = skins_en
         .into_iter()
         // id -1 и прочий мусор без имени пропускаем.
-        .filter(|s| s.id > 0 && !s.name.is_empty())
+        .filter(|s| s.id > 0 && s.id / 1000 < MODE_COPIES && !s.name.is_empty())
         .map(|skin| {
             // id образа = id чемпиона * 1000 + номер образа.
             let champ_id = skin.id / 1000;
@@ -181,12 +194,9 @@ fn build(
         })
         .collect();
 
-    // Два особых образа, которых может не быть в обычной выгрузке (как в оригинале).
-    push_manual(&mut skins, 103087, "Ари", "Signature Immortalized Legend (Faker)", &["ahri", "faker", "фейкер"]);
-    push_manual(&mut skins, 145071, "Кайса", "Signature Immortalized Legend", &["kaisa", "kai'sa"]);
-
     // По чемпиону, внутри — по порядку выхода образов (id растёт).
     skins.sort_by_cached_key(|s| (s.champion.to_lowercase(), s.id));
+    skins.dedup_by_key(|s| s.id);
     skins
 }
 
@@ -194,39 +204,12 @@ fn by_id(items: Vec<NamedById>) -> HashMap<i64, String> {
     items.into_iter().filter(|i| !i.name.is_empty()).map(|i| (i.id, i.name)).collect()
 }
 
-/// Добавить образ вручную, если его ещё нет (по id). Арт берём у образа, на который
-/// он подменяется при установке (см. [`remap`]), если такой есть.
-fn push_manual(skins: &mut Vec<Skin>, id: i64, champion: &str, title: &str, aliases: &[&str]) {
-    if skins.iter().any(|s| s.id == id) {
-        return;
-    }
-    let splash_url = skins.iter().find(|s| s.id == remap(id)).and_then(|s| s.splash_url.clone());
-    let mut search: Vec<String> = aliases.iter().map(|a| a.to_lowercase()).collect();
-    search.push(champion.to_lowercase());
-    search.push(title.to_lowercase());
-    skins.push(Skin {
-        id,
-        title: title.to_string(),
-        champion: champion.to_string(),
-        splash_url,
-        search,
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn named(id: i64, name: &str) -> NamedById {
-        NamedById { id, name: name.to_string(), splash_path: None }
-    }
-
-    #[test]
-    fn remaps_fakers_ahri() {
-        assert_eq!(remap(103087), 103086);
-        assert_eq!(remap(103061), 103086);
-        // Обычный образ остаётся как есть.
-        assert_eq!(remap(103001), 103001);
+        NamedById { id, name: name.to_string(), splash_path: None, stages: None }
     }
 
     #[test]
@@ -245,13 +228,12 @@ mod tests {
         let champs_ru = vec![named(103, "Ари")];
         let mut kda_en = named(103001, "K/DA ALL OUT Ahri");
         kda_en.splash_path = Some("/lol-game-data/assets/ASSETS/X.jpg".into());
-        let skins_en = vec![named(103000, "Ahri"), kda_en, named(-1, "None")];
+        // Мусорный id -1 и образ копии чемпиона для особого режима в каталог не попадают.
+        let skins_en = vec![named(103000, "Ahri"), kda_en, named(-1, "None"), named(60_001_301, "Classic Annie")];
         let skins_ru = vec![named(103001, "K/DA ALL OUT Ари")];
         let skins = build(champs_en, skins_en, champs_ru, skins_ru);
 
-        // Мусорный id -1 отброшен; ручной образ Faker добавлен.
-        assert!(skins.iter().any(|s| s.id == 103087), "ручной образ Faker добавлен");
-        assert!(!skins.iter().any(|s| s.id == -1));
+        assert_eq!(skins.iter().map(|s| s.id).collect::<Vec<_>>(), [103000, 103001]);
 
         let kda = skins.iter().find(|s| s.id == 103001).unwrap();
         // Показываем по-русски.
@@ -274,5 +256,32 @@ mod tests {
         let obj: Listing = serde_json::from_str(r#"{"1":{"id":1,"name":"A","splashPath":"/x.jpg"}}"#).unwrap();
         assert_eq!(arr.into_vec().len(), 1);
         assert_eq!(obj.into_vec()[0].splash_path.as_deref(), Some("/x.jpg"));
+    }
+
+    /// Старшие ступени «легендарных» образов: свои id, названия и арты.
+    #[test]
+    fn stages_of_a_skin_are_separate_skins() {
+        let json = |first: &str, second: &str| {
+            let text = format!(
+                r#"{{"103085": {{"id": 103085, "name": "{first}", "splashPath": "/lol-game-data/assets/A85.jpg",
+                    "questSkinInfo": {{"name": "Hall of Legends", "tiers": [
+                        {{"id": 103085, "name": "{first}", "stage": 1, "splashPath": "/lol-game-data/assets/A85.jpg"}},
+                        {{"id": 103086, "name": "{second}", "stage": 2, "splashPath": "/lol-game-data/assets/A86.jpg"}}
+                    ]}}}},
+                    "103000": {{"id": 103000, "name": "{first}", "questSkinInfo": null}}}}"#
+            );
+            serde_json::from_str::<Listing>(&text).unwrap().into_vec()
+        };
+        let skins = build(
+            vec![named(103, "Ahri")],
+            json("Risen Legend Ahri", "Immortalized Legend Ahri"),
+            vec![named(103, "Ари")],
+            json("Великая легенда Ари", "Бессмертная легенда Ари"),
+        );
+        assert_eq!(skins.iter().map(|s| s.id).collect::<Vec<_>>(), [103000, 103085, 103086]);
+        let top = &skins[2];
+        assert_eq!((top.title.as_str(), top.champion.as_str()), ("Бессмертная легенда Ари", "Ари"));
+        assert!(top.splash_url.as_deref().is_some_and(|url| url.ends_with("/a86.jpg")));
+        assert!(top.matches("immortalized"));
     }
 }

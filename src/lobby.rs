@@ -22,6 +22,7 @@ use crate::profile::{self, ChampionSort};
 use crate::riot::models::is_arena;
 use crate::riot::{MatchSummary, RankedQueues, RankedStats, Region, RiotId};
 use crate::storage::AccountId;
+use crate::ui::format::days_ago;
 
 /// Этап, на котором сейчас игрок.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -372,15 +373,6 @@ pub struct MetGame {
     pub champion: String,
     /// Игра глазами вашего аккаунта.
     pub summary: MatchSummary,
-}
-
-/// «сегодня», «вчера», «5 дн. назад».
-pub fn days_ago(at: i64, now: i64) -> String {
-    match (now - at).max(0) / 86_400 {
-        0 => "сегодня".to_string(),
-        1 => "вчера".to_string(),
-        n => format!("{n} дн. назад"),
-    }
 }
 
 /// Сколько раз вы уже играли с этим игроком или против него. Ремейки не считаются.
@@ -1363,7 +1355,6 @@ mod tests {
         assert_eq!(ids[..3], ["RU_14", "RU_13", "RU_12"]);
         let first = &met.recent[0];
         assert!(first.same_team && first.won && first.champion == "чемп 114", "{first:?}");
-        assert_eq!(days_ago(first.summary.played_at, 114 + 86_400 * 2), "2 дн. назад");
     }
 
     #[test]

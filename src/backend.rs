@@ -24,11 +24,12 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
-use crate::ban::{self, BanChange, LoginInfo};
+use crate::ban::{self, Ban, BanChange, LoginInfo};
 use crate::clash::{self, ClashHistory, ClashPhase, ClashPlayer, ClashState, ClashTeam, HistoryRequest};
 use crate::clipboard::{self, Clearing, SecretClipboard};
 use crate::draft::{Draft, DraftSettings, DraftState, Request, SETTLE, Tick};
 use crate::error::{AppError, AppResult};
+use crate::guest::{GUEST_ID, Guests};
 use crate::hello;
 use crate::history::Queue;
 use crate::images::{self, ImageCache};
@@ -44,7 +45,7 @@ use crate::riot::{
     RiotId,
 };
 use crate::riot::client::HISTORY_PAGE;
-use crate::riot::models::CurrentGameDto;
+use crate::riot::models::{CurrentGameDto, has_assigned_roles};
 use crate::storage::{
     Account, AccountId, AccountInput, Credentials, SecretChange, Storage, same_riot_id, unix_now,
 };
@@ -85,13 +86,41 @@ const KNOWN_MATCHES: usize = 100;
 /// Сколько подробностей игр догружать в архив из клиента League за одно обновление.
 const DETAILS_PER_REFRESH: usize = 20;
 
+/// После такого перерыва игр могло набраться больше двадцати, которые отдаёт обычный запрос.
+const LONG_BREAK: i64 = 6 * 3600;
+
 /// Через сколько после конца игры пробуем обновить аккаунт (каждая следующая попытка —
-/// только если предыдущая ничего нового не принесла).
-const AFTER_GAME_RETRIES: [Duration; 3] = [
+/// только если предыдущая ничего нового не принесла). Последняя — на случай, если список игр
+/// спрашивали незадолго до конца игры: клиент помнит его минут пять.
+const AFTER_GAME_RETRIES: [Duration; 4] = [
     Duration::from_secs(3),
     Duration::from_secs(12),
     Duration::from_secs(40),
+    Duration::from_secs(300),
 ];
+/// Сколько после конца игры ждём с обновлением остальных игроков лобби: к этому времени клиент
+/// знает новые LP, даже если саму игру ещё не записал.
+const LOBBY_EXPIRE_WAIT: Duration = Duration::from_secs(75);
+
+/// Аккаунт не из списка только что вошёл в клиент: когда спрашивать его ранг. Клиент сразу
+/// после входа может ещё не отвечать, а без ранга до первой игры сессию не посчитать.
+const GUEST_RETRIES: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(40),
+];
+
+/// Сколько лобби ждёт русские названия чемпионов, прежде чем взять их у клиента League.
+const CHAMPION_NAMES_WAIT: Duration = Duration::from_secs(3);
+
+/// Отметка (в настройках), что игры, сохранённые прежними версиями, уже поправлены
+/// (см. `Worker::repair_archive`).
+const ARCHIVE_REPAIRED_SETTING: &str = "archive_repaired";
+/// Сколько игр архива править за один раз и сколько отдыхать между разами: база в это время
+/// занята, а она нужна и остальным.
+const REPAIR_BATCH: usize = 200;
+const REPAIR_PAUSE: Duration = Duration::from_millis(20);
 
 /// Настройка (в SQLite) с папкой игры, если она не находится сама.
 pub const LEAGUE_DIR_SETTING: &str = "league_dir";
@@ -396,6 +425,8 @@ struct Worker {
     loading_history: Arc<Mutex<HashSet<AccountId>>>,
     /// Аккаунты, которые сейчас обновляются или ждут очереди.
     refreshing: Arc<Mutex<HashSet<AccountId>>>,
+    /// Аккаунты из клиента, которых нет в списке.
+    guests: Arc<Mutex<Guests>>,
     /// Семафор — «N пропусков»: задача берёт пропуск перед обновлением и
     /// возвращает после. Когда пропуска кончились, следующие ждут.
     refresh_slots: Arc<Semaphore>,
@@ -410,6 +441,8 @@ struct Worker {
     hello_lock: Arc<AtomicBool>,
     /// Принимать ли найденную игру автоматически (см. `watch_ready_check`).
     auto_accept: Arc<AtomicBool>,
+    /// Проверять ли обновления самим (см. `watch_updates`).
+    update_check: Arc<AtomicBool>,
     /// Автобан и клавиши заклинаний (см. `watch_draft`).
     draft: Arc<DraftControl>,
     /// До какого момента действует последняя успешная проверка Windows Hello.
@@ -474,6 +507,7 @@ impl Worker {
             clipboard,
             clipboard_clear_after,
             refreshing: Arc::default(),
+            guests: Arc::default(),
             loading_history: Arc::default(),
             refresh_slots: Arc::new(Semaphore::new(PARALLEL_REFRESHES)),
             positions: Arc::default(),
@@ -481,6 +515,7 @@ impl Worker {
             lobby_slots: Arc::new(Semaphore::new(PARALLEL_LOBBY_REQUESTS)),
             hello_lock: Arc::new(AtomicBool::new(hello_lock)),
             auto_accept: Arc::new(AtomicBool::new(auto_accept)),
+            update_check: Arc::new(AtomicBool::new(update_check)),
             draft: Arc::new(DraftControl::new(draft.clone())),
             hello_ok_until: Arc::default(),
             updater: Updater::new(update_dir)?,
@@ -521,6 +556,7 @@ impl Worker {
         tokio::spawn(worker.clone().watch_draft());
         tokio::spawn(worker.clone().watch_live_games());
         tokio::spawn(worker.clone().watch_clash());
+        tokio::spawn(worker.clone().repair_archive());
         if auto_update_check {
             tokio::spawn(worker.clone().watch_updates());
         }
@@ -536,8 +572,7 @@ impl Worker {
         self.updater.clean().await;
         tokio::time::sleep(UPDATE_FIRST_CHECK).await;
         loop {
-            let setting = self.with_storage(|s| s.setting(UPDATE_CHECK_SETTING)).await;
-            if update_check_enabled(setting.ok().flatten()) {
+            if self.update_check.load(Ordering::SeqCst) {
                 self.check_update(false).await;
             }
             tokio::time::sleep(UPDATE_CHECK_INTERVAL).await;
@@ -608,30 +643,20 @@ impl Worker {
         }
     }
 
-    async fn set_update_check(&self, enabled: bool) {
+    /// Записать в базу галочку настроек. Действует она уже сейчас: её принял [`Self::handle`].
+    /// Пишем нынешнее значение, а не то, с которым пришла команда: пока до неё дошла очередь,
+    /// его могли поменять ещё раз.
+    async fn save_flag(&self, key: &'static str, flag: &Arc<AtomicBool>) {
+        let flag = Arc::clone(flag);
         let saved = self
-            .with_storage(move |s| s.set_setting(UPDATE_CHECK_SETTING, if enabled { "1" } else { "0" }))
+            .with_storage(move |s| s.set_setting(key, if flag.load(Ordering::SeqCst) { "1" } else { "0" }))
             .await;
         if let Err(error) = saved {
             self.events.send(Event::Warning(error));
         }
     }
 
-    /// Включить или выключить автопринятие игры. Флажок меняется сразу, в базу — следом.
-    async fn set_auto_accept(&self, enabled: bool) {
-        self.auto_accept.store(enabled, Ordering::SeqCst);
-        info!(enabled, "автопринятие игры");
-        let saved = self
-            .with_storage(move |s| s.set_setting(AUTO_ACCEPT_SETTING, if enabled { "1" } else { "0" }))
-            .await;
-        if let Err(error) = saved {
-            self.events.send(Event::Warning(error));
-        }
-    }
-
-    /// Записать в базу настройки автобана и клавиш. Действуют они уже сейчас: их принял
-    /// [`Self::handle`]. Пишем нынешние, а не те, с которыми пришла команда: пока до неё дошла
-    /// очередь, их могли поменять ещё раз.
+    /// То же для автобана и клавиш заклинаний.
     async fn save_draft(&self) {
         let control = Arc::clone(&self.draft);
         let saved = self.with_storage(move |s| s.set_setting(DRAFT_SETTING, &control.settings().to_json())).await;
@@ -732,9 +757,14 @@ impl Worker {
                 info!("игра закончилась — обновляю аккаунт из клиента");
                 let worker = self.clone();
                 tokio::spawn(async move {
-                    worker.refresh_after_game().await;
+                    // pin! закрепляет задачу на месте: её можно подождать, отвлечься и ждать дальше.
+                    let mut refresh = std::pin::pin!(worker.refresh_after_game());
+                    let done = tokio::time::timeout(LOBBY_EXPIRE_WAIT, &mut refresh).await.is_ok();
                     // Теперь клиент знает новые LP — пора обновить и тех, кто остался в лобби.
                     worker.lobby.expire();
+                    if !done {
+                        refresh.await;
+                    }
                 });
             }
             for job in cache.jobs(self.riot.has_api_key(), Instant::now()) {
@@ -900,7 +930,7 @@ impl Worker {
                 .iter()
                 .find(|p| p.puuid.as_deref() == Some(puuid.as_str()))
                 .map_or(0, |p| p.champion_id);
-            let champion = match self.images.champion_names().await {
+            let champion = match self.champion_names().await {
                 Ok(names) => names.get(&champion_id).cloned().unwrap_or_default(),
                 Err(_) => String::new(),
             };
@@ -946,10 +976,8 @@ impl Worker {
         if cache.my_puuid.is_none() {
             cache.my_puuid = self.lcu.current_summoner().await.ok().map(|s| s.puuid);
         }
-        if cache.champions.is_empty()
-            && let Ok(names) = self.lcu.champion_names().await
-        {
-            cache.champions = names;
+        if cache.champions.is_empty() {
+            cache.champions = self.champion_names_soon().await;
         }
         match cache.phase {
             LobbyPhase::Party | LobbyPhase::Queue => {
@@ -1143,16 +1171,10 @@ impl Worker {
         // проверено на живом клиенте) — «вы в команде» только там, где команда есть.
         cache.registered = summaries
             .iter()
-            .filter(|s| s.roster_id.parse::<i64>().is_ok_and(|id| id > 0))
+            .filter(|s| s.roster().is_some())
             .map(|s| s.tournament_id)
             .collect();
-        // Обычно турнир один; если их несколько — тот, где уже есть сетка.
-        let Some(summary) = summaries
-            .iter()
-            .find(|s| s.bracket_id > 0)
-            .or(summaries.first())
-            .cloned()
-        else {
+        let Some(summary) = clash::current_tournament(&summaries).cloned() else {
             cache.players.clear();
             cache.scouted.clear();
             return ClashState {
@@ -1171,10 +1193,8 @@ impl Worker {
         if cache.my_puuid.is_none() {
             cache.my_puuid = self.lcu.current_summoner().await.ok().map(|s| s.puuid);
         }
-        if cache.champions.is_empty()
-            && let Ok(names) = self.lcu.champion_names().await
-        {
-            cache.champions = names;
+        if cache.champions.is_empty() {
+            cache.champions = self.champion_names_soon().await;
         }
         // Линии чемпионов — чтобы угадать роли соперника (у него в Clash все «любая»).
         if cache.positions.is_empty()
@@ -1187,7 +1207,7 @@ impl Worker {
             phase: ClashPhase::from_lcu(&summary.state),
             ..ClashState::default()
         };
-        let my_roster: i64 = summary.roster_id.parse().unwrap_or(0);
+        let my_roster = summary.roster().unwrap_or(0);
         if my_roster > 0 {
             match self.clash_team(my_roster, cache).await {
                 Ok(team) => state.team = team,
@@ -1285,12 +1305,13 @@ impl Worker {
         }))
     }
 
-    /// Прошлые игры игрока в Clash из трёх источников сразу (см. [`ClashHistory`]):
-    /// Riot API — старые игры, история клиента League — свежие, итоги команды —
-    /// сегодняшние раунды. Игроки Clash — с сервера клиента, поэтому сервер берём у него.
+    /// Прошлые игры игрока в Clash из четырёх источников сразу (см. [`ClashHistory`]):
+    /// Riot API — старые игры, история клиента League — свежие, итоги команды — сегодняшние
+    /// раунды, архив программы — всё, что она видела у аккаунтов списка. Игроки Clash — с
+    /// сервера клиента, поэтому сервер берём у него.
     async fn clash_history(&self, request: &HistoryRequest) -> AppResult<ClashHistory> {
         let region = self.lcu.region().await?;
-        // Три запроса независимы — идут одновременно.
+        // Четыре запроса независимы — идут одновременно.
         let via_api = async {
             if !self.riot.has_api_key() {
                 return None;
@@ -1318,7 +1339,20 @@ impl Worker {
                 }
             }
         };
-        let (api, client, today) = tokio::join!(via_api, via_client, today);
+        let archived = async {
+            let (riot_id, puuid) = (request.riot_id.clone(), request.puuid.clone());
+            let games = self.with_storage(move |s| {
+                let accounts = s.list_accounts()?;
+                let account = accounts.iter().filter(|a| a.region == region).find(|a| {
+                    a.lcu_puuid.as_ref() == Some(&puuid) || same_riot_id(&a.riot_id, &riot_id)
+                });
+                account.map_or(Ok(Vec::new()), |a| s.archived_matches(a.id, None))
+            });
+            let mut games = games.await.unwrap_or_default();
+            games.retain(|g| clash::CLASH_QUEUES.contains(&g.queue_id));
+            games
+        };
+        let (api, client, today, archived) = tokio::join!(via_api, via_client, today, archived);
 
         let (api_games, api_problem) = match api {
             Some(Ok(games)) => (Some(games), None),
@@ -1327,8 +1361,10 @@ impl Worker {
         };
         let client_games = match client {
             Ok(games) => games,
-            // Ни API, ни клиент не ответили — показывать нечего, кроме ошибки.
-            Err(e) if api_games.is_none() && today.is_empty() => return Err(api_problem.unwrap_or(e)),
+            // Ни API, ни клиент не ответили, и своих записей нет — показывать нечего, кроме ошибки.
+            Err(e) if api_games.is_none() && today.is_empty() && archived.is_empty() => {
+                return Err(api_problem.unwrap_or(e));
+            }
             Err(e) => {
                 debug!(error = %e, "история клиента для Clash не загрузилась");
                 Vec::new()
@@ -1337,7 +1373,7 @@ impl Worker {
         let from_api = api_games.is_some();
         // Подробные источники первыми: при совпадении игры остаётся их запись.
         let mut games = clash::merge_history(
-            vec![api_games.unwrap_or_default(), client_games, today],
+            vec![api_games.unwrap_or_default(), client_games, archived, today],
             clash::HISTORY_SHOWN,
         );
         self.fill_champion_names(games.iter_mut().map(|m| &mut m.me)).await;
@@ -1416,7 +1452,8 @@ impl Worker {
             }
             self.events.send(Event::LcuStatus(status.clone()));
             if let LcuStatus::Connected { region, riot_id, puuid } = &status {
-                self.refresh_current_account(*region, riot_id, puuid).await;
+                // Отдельной задачей: обновление может ждать своей очереди, а за клиентом надо следить.
+                tokio::spawn(self.clone().refresh_current_account(*region, riot_id.clone(), puuid.clone()));
             }
             last = Some(status);
         }
@@ -1477,18 +1514,63 @@ impl Worker {
         }
     }
 
-    /// Аккаунт, в который вошли в клиенте, есть в списке? Тогда обновляем его.
-    async fn refresh_current_account(&self, region: Region, riot_id: &RiotId, puuid: &str) {
-        let Ok(accounts) = self.with_storage(|s| s.list_accounts()).await else {
-            return;
-        };
-        if let Some(account) = accounts
-            .iter()
-            .find(|a| is_same_account(a, region, riot_id, puuid))
-        {
-            self.refresh(vec![account.id]).await;
-            self.send_inventory(account.id).await;
+    /// Запись списка об аккаунте, который открыт в клиенте; `None` — его в списке нет.
+    async fn listed(&self, region: Region, riot_id: &RiotId, puuid: &str) -> AppResult<Option<Account>> {
+        let accounts = self.with_storage(|s| s.list_accounts()).await?;
+        Ok(accounts.into_iter().find(|a| is_same_account(a, region, riot_id, puuid)))
+    }
+
+    /// Аккаунт, в который вошли в клиенте, есть в списке? Тогда обновляем его. Нет — просто
+    /// запоминаем его ранг, чтобы считать сессию.
+    async fn refresh_current_account(self, region: Region, riot_id: RiotId, puuid: String) {
+        let listed = self.listed(region, &riot_id, &puuid).await;
+        match listed {
+            Ok(Some(account)) => {
+                self.refresh(vec![account.id]).await;
+                self.send_inventory(account.id).await;
+            }
+            Ok(None) => self.meet_guest().await,
+            Err(e) => warn!(error = %e, "не удалось узнать, есть ли аккаунт из клиента в списке"),
         }
+    }
+
+    /// Первые данные аккаунта из клиента, которого нет в списке.
+    async fn meet_guest(self) {
+        for pause in GUEST_RETRIES {
+            tokio::time::sleep(pause).await;
+            // За время паузы могли выйти, сменить аккаунт или добавить его в список.
+            let LcuStatus::Connected { region, riot_id, puuid } = self.lcu.status().await else {
+                return;
+            };
+            if !matches!(self.listed(region, &riot_id, &puuid).await, Ok(None)) {
+                return;
+            }
+            match self.refresh_guest(region, &riot_id, &puuid).await {
+                Ok(_) => return,
+                Err(e) => debug!(error = %e, "аккаунт не из списка: данные не загрузились"),
+            }
+        }
+    }
+
+    /// Обновляет аккаунт из клиента, которого нет в списке. В базу ничего не пишет.
+    async fn refresh_guest(&self, region: Region, riot_id: &RiotId, puuid: &str) -> AppResult<Account> {
+        let target = Target {
+            riot_id,
+            region,
+            puuid: None,
+            lcu_puuid: Some(puuid),
+            known_matches: &[],
+            old_level: None,
+        };
+        let mut snapshot = self.fetch_via_lcu(&target).await?;
+        self.name_champions(&mut snapshot).await;
+        let account = self
+            .guests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(snapshot, unix_now());
+        self.events.send(Event::GuestRefreshed(account.clone()));
+        Ok(account)
     }
 
     /// Свежий инвентарь аккаунта из клиента (он же сохраняется в базе) — в окно:
@@ -1512,6 +1594,16 @@ impl Worker {
             .collect()
     }
 
+    /// Обновляет аккаунт, который открыт в клиенте: из списка — как обычно, не из списка — только
+    /// в памяти. Возвращает его свежие данные.
+    async fn refresh_in_client(&self, region: Region, riot_id: &RiotId, puuid: &str) -> AppResult<Account> {
+        let Some(account) = self.listed(region, riot_id, puuid).await? else {
+            return self.refresh_guest(region, riot_id, puuid).await;
+        };
+        self.refresh(vec![account.id]).await;
+        self.with_storage(move |s| s.get_account(account.id)).await
+    }
+
     /// После игры обновляет аккаунт, в который выполнен вход: окно покажет новые LP и игру.
     /// Клиенту нужно несколько секунд, чтобы получить LP и записать игру в историю, поэтому
     /// пробуем несколько раз, пока что-нибудь не изменится.
@@ -1519,31 +1611,31 @@ impl Worker {
         let LcuStatus::Connected { region, riot_id, puuid } = self.lcu.status().await else {
             return;
         };
-        let Ok(accounts) = self.with_storage(|s| s.list_accounts()).await else {
-            return;
-        };
-        let Some(id) = accounts
-            .iter()
-            .find(|a| is_same_account(a, region, &riot_id, &puuid))
-            .map(|a| a.id)
-        else {
-            return; // этого аккаунта нет в списке
-        };
-        let Ok(initial) = self.with_storage(move |s| s.get_account(id)).await else {
-            return;
+        let before = match self.listed(region, &riot_id, &puuid).await {
+            Ok(Some(account)) => Some(account),
+            Ok(None) => self.guests.lock().unwrap_or_else(PoisonError::into_inner).get(&puuid).cloned(),
+            Err(_) => return,
         };
         for delay in AFTER_GAME_RETRIES {
             tokio::time::sleep(delay).await;
-            self.refresh(vec![id]).await;
-            let Ok(after) = self.with_storage(move |s| s.get_account(id)).await else {
-                return;
-            };
-            if game_recorded(&initial, &after) {
-                // После игры меняются и валюта, и ограничения — обновим и инвентарь.
-                self.send_inventory(id).await;
-                return;
+            // За время паузы могли войти в другой аккаунт, а этот — добавить в список или удалить.
+            match self.lcu.status().await {
+                LcuStatus::Connected { puuid: now, .. } if now != puuid => return,
+                LcuStatus::Connected { .. } => {}
+                // Клиент перезапускается — посмотрим ещё раз позже.
+                LcuStatus::NotRunning | LcuStatus::Loading => continue,
             }
-            debug!(id, "клиент ещё не записал игру или новые LP — попробую ещё раз");
+            match self.refresh_in_client(region, &riot_id, &puuid).await {
+                Ok(after) if before.as_ref().is_none_or(|before| game_recorded(before, &after)) => {
+                    // После игры меняются и валюта, и ограничения — обновим и инвентарь.
+                    if after.id != GUEST_ID {
+                        self.send_inventory(after.id).await;
+                    }
+                    return;
+                }
+                Ok(_) => debug!("клиент ещё не записал игру или новые LP — попробую ещё раз"),
+                Err(e) => debug!(error = %e, "после игры аккаунт не обновился"),
+            }
         }
     }
 
@@ -1567,11 +1659,16 @@ impl Worker {
     /// Каждая команда выполняется отдельной задачей: долгое «Обновить все»
     /// не задерживает, например, копирование пароля.
     fn handle(&self, command: Command) {
-        // Автобан настраивают быстрыми щелчками, а задачи могут обогнать друг друга. Поэтому
-        // его команды выполняем сразу, по порядку; в базу настройки запишет задача.
+        // Настройки меняют быстрыми щелчками, а задачи могут обогнать друг друга. Поэтому такие
+        // команды выполняем сразу, по порядку; в базу настройки запишет задача.
         match &command {
             Command::SetDraft(settings) => self.draft.set(DraftSettings::clone(settings)),
             Command::SkipBan(skipped) => self.draft.skip(*skipped),
+            Command::SetAutoAccept(enabled) => {
+                info!(enabled, "автопринятие игры");
+                self.auto_accept.store(*enabled, Ordering::SeqCst);
+            }
+            Command::SetUpdateCheck(enabled) => self.update_check.store(*enabled, Ordering::SeqCst),
             _ => {}
         }
         // Задача может жить дольше этого вызова, поэтому ей нужна СВОЯ копия
@@ -1647,7 +1744,7 @@ impl Worker {
                 }
                 Command::LoadHistory(account) => worker.load_history(account).await,
                 Command::StopHistory(account) => {
-                    worker.loading_history.lock().unwrap_or_else(PoisonError::into_inner).remove(&account);
+                    worker.stop_history(account);
                 }
                 Command::LoadInventory(account) => worker.send_inventory(account).await,
                 Command::LoadInventories => {
@@ -1673,9 +1770,9 @@ impl Worker {
                 }
                 Command::CheckUpdate => worker.check_update(true).await,
                 Command::InstallUpdate(info) => worker.install_update(info).await,
-                Command::SetUpdateCheck(enabled) => worker.set_update_check(enabled).await,
+                Command::SetUpdateCheck(_) => worker.save_flag(UPDATE_CHECK_SETTING, &worker.update_check).await,
                 Command::DismissWhatsNew => worker.dismiss_whats_new().await,
-                Command::SetAutoAccept(enabled) => worker.set_auto_accept(enabled).await,
+                Command::SetAutoAccept(_) => worker.save_flag(AUTO_ACCEPT_SETTING, &worker.auto_accept).await,
                 Command::SetDraft(_) => worker.save_draft().await,
                 Command::SkipBan(_) => {} // уже выполнена
                 Command::LoadChampions => {
@@ -1701,9 +1798,7 @@ impl Worker {
                     worker.events.send(Event::SkinsLoaded(result));
                 }
                 Command::SetBackground { skin_id } => {
-                    // Faker's Ahri и т.п. — подменяем id перед отправкой (см. wallpapers::remap).
-                    let id = crate::wallpapers::remap(skin_id);
-                    let result = worker.lcu.set_background_skin(id).await;
+                    let result = worker.lcu.set_background_skin(skin_id).await;
                     worker.events.send(Event::BackgroundSet(result));
                 }
             }
@@ -1755,8 +1850,8 @@ impl Worker {
                 let plan = vault::open(&bytes, password.expose())?;
                 let (mut added, mut duplicates) = (Vec::new(), 0);
                 for entry in plan.entries {
-                    match s.add_account(&entry.input, entry.credentials) {
-                        Ok(account) => added.push(account.id),
+                    match add_imported(s, &entry.input, entry.credentials, entry.ban) {
+                        Ok(id) => added.push(id),
                         Err(AppError::DuplicateAccount) => duplicates += 1,
                         Err(e) => return Err(e),
                     }
@@ -1798,9 +1893,9 @@ impl Worker {
             let (added, duplicates) = self
                 .with_storage(move |s| {
                     let (mut added, mut duplicates) = (Vec::new(), 0);
-                    for input in plan.accounts {
-                        match s.add_account(&input, Credentials::default()) {
-                            Ok(account) => added.push(account.id),
+                    for entry in plan.accounts {
+                        match add_imported(s, &entry.input, Credentials::default(), entry.ban) {
+                            Ok(id) => added.push(id),
                             Err(AppError::DuplicateAccount) => duplicates += 1,
                             Err(e) => return Err(e),
                         }
@@ -1869,6 +1964,7 @@ impl Worker {
             puuid: None,
             lcu_puuid: None,
             known_matches: &[],
+            old_level: None,
         };
         let (snapshot, fetch_error) = match self.fetch_snapshot(&target, None).await {
             Ok(mut snapshot) => {
@@ -1883,11 +1979,25 @@ impl Worker {
             Err(e) => (None, Some(e)),
         };
 
+        // Аккаунт уже был в клиенте, пока его не было в списке, — сессия продолжится.
+        let seen = match &snapshot {
+            Some(s) if s.source == DataSource::Lcu => {
+                let guests = self.guests.lock().unwrap_or_else(PoisonError::into_inner);
+                guests.get(&s.puuid).map(|g| g.history.clone()).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+
         // 2. Сохраняем. Все шаги под одним замком: никто не вклинится между ними.
         let account = self
             .with_storage(move |s| {
                 let account = s.add_account(&input, credentials)?;
                 if let Some(snapshot) = snapshot {
+                    // До снимка: он допишет точку, только если ранг с тех пор изменился.
+                    if let Err(e) = s.add_history(account.id, &seen) {
+                        let _ = s.delete_account(account.id);
+                        return Err(e);
+                    }
                     // Например, этот же аккаунт уже есть под старым Riot ID (тот же PUUID).
                     // Тогда откатываем добавление вместе с логином и паролем.
                     if let Err(e) = s.save_snapshot(account.id, &snapshot) {
@@ -1972,10 +2082,24 @@ impl Worker {
     }
 
     async fn delete_account(&self, id: AccountId) {
-        match self.with_storage(move |s| s.delete_account(id)).await {
-            Ok(()) => {
+        // Его история игр больше не нужна: останавливаем загрузку, пока есть куда записывать.
+        self.stop_history(id);
+        let deleted = self
+            .with_storage(move |s| {
+                let account = s.get_account(id)?;
+                s.delete_account(id)?;
+                Ok(account)
+            })
+            .await;
+        match deleted {
+            Ok(account) => {
                 info!(id, "аккаунт удалён");
+                if let Some(puuid) = &account.lcu_puuid {
+                    self.guests.lock().unwrap_or_else(PoisonError::into_inner).forget(puuid);
+                }
                 self.events.send(Event::AccountDeleted(id));
+                // Удалили аккаунт, который открыт в клиенте, — дальше он «не из списка».
+                tokio::spawn(self.clone().meet_guest());
             }
             Err(error) => self.events.send(Event::DeleteFailed { id, error }),
         }
@@ -2071,6 +2195,7 @@ impl Worker {
             puuid: before.puuid.as_deref(),
             lcu_puuid: before.lcu_puuid.as_deref(),
             known_matches: &known,
+            old_level: level_before_break(&before, unix_now()),
         };
         let mut snapshot = self.fetch_snapshot(&target, api_failed).await?;
         self.name_champions(&mut snapshot).await;
@@ -2139,14 +2264,23 @@ impl Worker {
             return; // уже загружается
         }
         let mut progress = HistoryProgress::default();
-        let error = self.history_pages(id, &mut progress).await.err();
-        // Убрали из списка раньше нас — значит, пользователь нажал «стоп».
-        progress.stopped = !self.loading_history.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        let mut error = self.history_pages(id, &mut progress).await.err();
+        // Убрали из списка раньше нас — значит, нажали «стоп» или удалили аккаунт. Последняя
+        // игра тогда могла и не записаться, но это уже не ошибка.
+        progress.stopped = !self.stop_history(id);
+        if progress.stopped {
+            error = None;
+        }
         match &error {
             Some(e) => warn!(id, error = %e, saved = progress.saved, "загрузка истории прервалась"),
             None => info!(id, scanned = progress.scanned, saved = progress.saved, "история игр загружена"),
         }
         self.events.send(Event::HistoryDone { account: id, progress, error });
+    }
+
+    /// Прекратить загрузку истории аккаунта. `false` — она и не идёт.
+    fn stop_history(&self, id: AccountId) -> bool {
+        self.loading_history.lock().unwrap_or_else(PoisonError::into_inner).remove(&id)
     }
 
     fn history_stopped(&self, id: AccountId) -> bool {
@@ -2264,9 +2398,11 @@ impl Worker {
                 Err(e) => debug!(error = %e, "поражения из Riot API не загрузились"),
             }
         }
-        // Позиции, которые мы запомнили во время игры (в истории игр клиент их часто не отдаёт).
+        // Позиции, которые мы запомнили во время игры: в истории клиент их часто не отдаёт или
+        // путает. Где роли раздаёт сам подбор, верим истории — там они взяты по месту в команде.
         let positions = self.positions.lock().unwrap_or_else(PoisonError::into_inner);
-        for game in snapshot.matches.iter_mut().flatten().filter(|g| g.me.position.is_empty()) {
+        let games = snapshot.matches.iter_mut().flatten();
+        for game in games.filter(|g| g.me.position.is_empty() || !has_assigned_roles(g.queue_id)) {
             if let Some(position) = MatchSummary::game_id(&game.id).and_then(|id| positions.get(&id)) {
                 game.me.position.clone_from(position);
             }
@@ -2278,12 +2414,12 @@ impl Worker {
     async fn lcu_snapshot(&self, target: &Target<'_>) -> AppResult<AccountSnapshot> {
         if let Some(puuid) = target.lcu_puuid {
             // По PUUID находим игрока, даже если он сменил Riot ID.
-            match self.lcu.fetch_by_puuid(puuid, target.riot_id, target.region).await {
+            match self.lcu.fetch_by_puuid(puuid, target.riot_id, target.region, target.old_level).await {
                 Err(AppError::AccountNotFound) => {} // ниже попробуем по Riot ID
                 other => return other,
             }
         }
-        self.lcu.fetch_by_riot_id(target.riot_id, target.region).await
+        self.lcu.fetch_by_riot_id(target.riot_id, target.region, target.old_level).await
     }
 
     /// Только ранги — через Riot API (PUUID API известен — 1 запрос, иначе 2).
@@ -2316,38 +2452,119 @@ impl Worker {
         self.riot.fetch_by_riot_id(target.riot_id, target.region).await
     }
 
-    /// Русские названия чемпионов в последних играх (для подсказок на строке аккаунта).
-    /// Не получилось с CommunityDragon — берём из клиента League (на его языке);
-    /// нет и его — названия останутся пустыми, на строке будет «чемпион #id».
-    async fn name_champions(&self, snapshot: &mut AccountSnapshot) {
-        let Some(matches) = &mut snapshot.matches else {
-            return;
-        };
-        self.fill_champion_names(matches.iter_mut().map(|m| &mut m.me)).await;
+    /// Русские названия чемпионов. Не получилось с CommunityDragon — берём из клиента League
+    /// (на его языке).
+    async fn champion_names(&self) -> AppResult<Arc<HashMap<i32, String>>> {
+        match self.images.champion_names().await {
+            Ok(names) => Ok(names),
+            Err(e) => match self.lcu.champion_names().await {
+                Ok(names) if !names.is_empty() => Ok(Arc::new(names)),
+                _ => Err(e),
+            },
+        }
     }
 
-    /// Подставляет названия чемпионов туда, где их ещё нет.
+    /// То же для лобби и Clash: там важна каждая секунда, и сайт с названиями долго не ждём.
+    /// Пусто — пока не узнали.
+    async fn champion_names_soon(&self) -> HashMap<i32, String> {
+        // Отдельной задачей: не дождались — загрузка всё равно дойдёт до конца, а не начнётся
+        // заново при следующем опросе.
+        let images = self.images.clone();
+        let loading = tokio::spawn(async move { images.champion_names().await });
+        match tokio::time::timeout(CHAMPION_NAMES_WAIT, loading).await {
+            Ok(Ok(Ok(names))) => HashMap::clone(&names),
+            _ => self.lcu.champion_names().await.unwrap_or_default(),
+        }
+    }
+
+    /// Русские названия чемпионов в загруженных играх: и у самого аккаунта, и у всех игроков,
+    /// если игры пришли с подробностями. Негде узнать — названия останутся пустыми, на строке
+    /// будет «чемпион #id».
+    async fn name_champions(&self, snapshot: &mut AccountSnapshot) {
+        // Ссылки собираем заранее: задаче, которая ждёт сеть, перебор с замыканиями не передать.
+        let mut players: Vec<&mut PlayerStats> = Vec::new();
+        for game in snapshot.matches.iter_mut().flatten() {
+            players.push(&mut game.me);
+        }
+        for details in &mut snapshot.details {
+            players.extend(details.players_mut().map(|p| &mut p.stats));
+        }
+        self.fill_champion_names(players.into_iter()).await;
+    }
+
+    /// Подставляет названия чемпионов туда, где их ещё нет. `true` — что-то подставили.
     /// `impl Iterator<Item = &mut PlayerStats>` — любой перебор изменяемых ссылок:
     /// и игры одного аккаунта, и десять игроков из подробностей игры.
-    async fn fill_champion_names<'a>(&self, players: impl Iterator<Item = &'a mut PlayerStats>) {
-        let mut missing: Vec<&mut PlayerStats> = players.filter(|p| p.champion.is_empty()).collect();
+    async fn fill_champion_names<'a>(&self, players: impl Iterator<Item = &'a mut PlayerStats>) -> bool {
+        let missing: Vec<&mut PlayerStats> = players.filter(|p| p.champion.is_empty()).collect();
         if missing.is_empty() {
+            return false;
+        }
+        let names = match self.champion_names().await {
+            Ok(names) => names,
+            Err(e) => {
+                debug!(error = %e, "названия чемпионов не загрузились");
+                return false;
+            }
+        };
+        let mut named = false;
+        for player in missing {
+            named |= player.name_champion(&names);
+        }
+        named
+    }
+
+    /// Один раз правит игры, сохранённые прежними версиями: роли (клиент League часто угадывал
+    /// их неверно) и пустые названия чемпионов. Сами игры заново не загружает.
+    async fn repair_archive(self) {
+        let waiting = self
+            .with_storage(|s| {
+                if s.setting(ARCHIVE_REPAIRED_SETTING)?.is_some() {
+                    return Ok(false);
+                }
+                let has_games = s.list_accounts()?.iter().any(|a| a.archived_games > 0);
+                if !has_games {
+                    s.set_setting(ARCHIVE_REPAIRED_SETTING, "1")?; // чинить нечего
+                }
+                Ok(has_games)
+            })
+            .await;
+        if waiting != Ok(true) {
             return;
         }
-        let names = match self.images.champion_names().await {
-            Ok(names) => names,
-            Err(e) => match self.lcu.champion_names().await {
-                Ok(names) => Arc::new(names),
-                Err(_) => {
-                    debug!(error = %e, "названия чемпионов не загрузились");
-                    return;
+        // Названий нет (ни сети, ни клиента) — роли поправим сейчас, а названия — в другой запуск.
+        let names = self.champion_names().await.ok();
+        let known = names.is_some();
+        let names = names.unwrap_or_default();
+        let (mut after, mut fixed) = (0, 0);
+        let result = loop {
+            let names = Arc::clone(&names);
+            match self.with_storage(move |s| s.repair_games(after, REPAIR_BATCH, &names)).await {
+                Ok((Some(last), count)) => {
+                    after = last;
+                    fixed += count;
                 }
-            },
-        };
-        for player in &mut missing {
-            if let Some(name) = names.get(&player.champion_id) {
-                player.champion = name.clone();
+                Ok((None, _)) => {
+                    break self
+                        .with_storage(move |s| {
+                            s.repair_cached_games()?;
+                            if known {
+                                s.set_setting(ARCHIVE_REPAIRED_SETTING, "1")?;
+                            }
+                            Ok(())
+                        })
+                        .await;
+                }
+                Err(e) => break Err(e),
             }
+            tokio::time::sleep(REPAIR_PAUSE).await;
+        };
+        match result {
+            Ok(()) => info!(fixed, "игры, сохранённые прежними версиями, поправлены"),
+            Err(e) => warn!(error = %e, fixed, "игры, сохранённые прежними версиями, поправлены не все"),
+        }
+        if fixed > 0 {
+            self.reload_accounts().await;
         }
     }
 
@@ -2356,17 +2573,21 @@ impl Worker {
     /// Обе команды одной игры: из архива, если она там уже есть; иначе из клиента League
     /// (если он на сервере этой игры) или через Riot API — и в архив.
     ///
-    /// В старых записях Арены (см. [`MatchDetails::teams_known`]) не хватает состава команд:
-    /// их показываем сразу, а полные подробности берём заново. Не вышло — остаётся запись.
+    /// В старых записях кое-чего не хватает (см. [`MatchDetails::is_outdated`]): их показываем
+    /// сразу, а полные подробности берём заново. Не вышло — остаётся запись.
     async fn load_match(&self, account_id: AccountId, match_id: &str) -> AppResult<MatchDetails> {
         let key = match_id.to_string();
         let archived = self.with_storage(move |s| s.archived_details(account_id, &key)).await.ok().flatten();
-        let Some(old) = archived else {
+        let Some(mut old) = archived else {
             let details = self.fetch_match(account_id, match_id).await?;
             self.save_match(account_id, &details).await;
             return Ok(details);
         };
-        if old.teams_known() {
+        // Названия чемпионов могли не загрузиться, когда игру сохраняли.
+        if self.fill_champion_names(old.players_mut().map(|p| &mut p.stats)).await {
+            self.save_match(account_id, &old).await;
+        }
+        if !old.is_outdated() {
             return Ok(old);
         }
         self.events.send(Event::MatchLoaded { match_id: match_id.to_string(), result: Ok(old.clone()) });
@@ -2397,6 +2618,7 @@ impl Worker {
                 game.details(account.puuid.as_deref())
             }
         };
+        details.mark_me(&account.riot_id);
         self.fill_champion_names(details.players_mut().map(|p| &mut p.stats)).await;
         Ok(details)
     }
@@ -2620,6 +2842,20 @@ fn rename_verdict(new: &RiotId, known: &[RiotId]) -> AppResult<()> {
     }
 }
 
+/// Аккаунт из файла — в список, вместе с баном, если тот ещё действует.
+fn add_imported(
+    storage: &mut Storage,
+    input: &AccountInput,
+    credentials: Credentials,
+    ban: Option<Ban>,
+) -> AppResult<AccountId> {
+    let id = storage.add_account(input, credentials)?.id;
+    if let Some(ban) = ban.filter(|ban| ban.is_active(unix_now())) {
+        storage.set_ban(id, Some(&ban))?;
+    }
+    Ok(id)
+}
+
 /// Записать файл целиком или не трогать прежний: пишем рядом во временный файл и
 /// переименовываем его поверх. Сбой посреди записи не испортит старую копию.
 async fn write_replacing(path: &Path, data: &[u8]) -> AppResult<()> {
@@ -2703,6 +2939,15 @@ struct Target<'a> {
     lcu_puuid: Option<&'a str>,
     /// Последние игры из кэша: через Riot API их заново не загружаем.
     known_matches: &'a [MatchSummary],
+    /// Уровень при прошлом обновлении, если оно было давно (см. [`level_before_break`]).
+    old_level: Option<i64>,
+}
+
+/// Уровень аккаунта при прошлом обновлении, если с тех пор прошло больше [`LONG_BREAK`]. Уровень с
+/// тех пор вырос — значит, игр могло набраться больше, чем приходит за обычный запрос.
+fn level_before_break(account: &Account, now: i64) -> Option<i64> {
+    let cache = account.cache.as_ref().filter(|c| now - c.fetched_at > LONG_BREAK)?;
+    Some(cache.summoner_level)
 }
 
 /// Клиент уже записал игру: в истории появилась новая, а если она рейтинговая —
@@ -2944,6 +3189,16 @@ mod tests {
         assert!(game_recorded(&before, &account_after(59, ("RU_2", 420))));
         // ARAM: ранг не меняется — хватает самой игры.
         assert!(game_recorded(&before, &account_after(40, ("RU_2", 450))));
+    }
+
+    /// Прошлый уровень нужен только после долгого перерыва.
+    #[test]
+    fn long_history_is_asked_only_after_a_break() {
+        let account = account_after(40, ("RU_1", 420)); // обновлён в момент 0
+        assert_eq!(level_before_break(&account, LONG_BREAK), None);
+        assert_eq!(level_before_break(&account, LONG_BREAK + 1), Some(30));
+        let new = Account { cache: None, ..account };
+        assert_eq!(level_before_break(&new, LONG_BREAK + 1), None, "ещё не обновлялся");
     }
 
     /// Опрос «в игре» с выдуманным Riot API: номер (PUUID) игрока — «ник/ключ», номер с другим

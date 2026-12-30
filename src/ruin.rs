@@ -225,6 +225,7 @@ mod tests {
             played_at: 0,
             duration_secs: 1694,
             remake: false,
+            version: 0,
             teams: vec![
                 team(false, [
                     ("top", 4, 7, 3, 15, 10_900),

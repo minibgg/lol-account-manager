@@ -454,15 +454,8 @@ impl ProfileView {
             .max_height(height)
             .min_scrolled_height(view_height)
             .auto_shrink([false, true]);
-        // Курсор ушёл за край видимой части — прокручиваем к нему (как в «Всех играх»).
         if std::mem::take(&mut self.scroll_to_cursor) {
-            let top = self.cursor as f32 * ROW_HEIGHT;
-            if top < self.offset {
-                self.offset = top;
-            } else if top + ROW_HEIGHT > self.offset + view_height {
-                self.offset = top + ROW_HEIGHT - view_height;
-            }
-            area = area.vertical_scroll_offset(self.offset);
+            area = area.vertical_scroll_offset(terminal::offset_to_cursor(self.cursor, self.offset, view_height));
         }
         let output = area.show_rows(ui, ROW_HEIGHT, count, |ui, range| {
             for index in range {
@@ -592,13 +585,14 @@ fn inventory_line(ui: &mut egui::Ui, inventory: Option<&Option<Inventory>>) {
                 standing.push((honor.to_string(), color));
             }
             let now = crate::storage::unix_now();
-            for restriction in &inventory.restrictions {
+            let restrictions: Vec<_> = inventory.restrictions.iter().filter(|r| r.is_active(now)).collect();
+            for restriction in &restrictions {
                 if !standing.is_empty() {
                     standing.push((" · ".into(), k));
                 }
                 standing.push((restriction.label(now), theme::RED_TEXT));
             }
-            if inventory.honor_level.is_some() && inventory.restrictions.is_empty() {
+            if inventory.honor_level.is_some() && restrictions.is_empty() {
                 standing.push((" · ограничений нет".into(), k));
             }
             if !standing.is_empty() {
@@ -810,6 +804,7 @@ fn partner_row(ui: &egui::Ui, rect: Rect, partner: &PartnerStats, is_cursor: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::RankedGame;
     use crate::riot::{Division, PlayerStats, RankedQueues, RankedStats, Region, RiotId, Tier};
     use crate::storage::CachedProfile;
 
@@ -869,7 +864,12 @@ mod tests {
             }),
             history: vec![],
             archived_games: 0,
-            ranked_games: vec![(Queue::Solo, now - 27 * DAY)],
+            ranked_games: vec![RankedGame {
+                queue: Queue::Solo,
+                started_at: now - 27 * DAY,
+                ended_at: now - 27 * DAY + 1800,
+                win: true,
+            }],
         }
     }
 

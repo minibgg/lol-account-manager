@@ -437,6 +437,9 @@ pub struct Tick {
 #[derive(Debug, Default)]
 pub struct Draft {
     turn: Option<Turn>,
+    /// Номер вашего бана. После банов с союзником меняются местами, и по месту его уже не найти:
+    /// там числится чужой.
+    own_ban: Option<i64>,
     /// Пара заклинаний (по возрастанию номеров) и отказы клиента, пока стоит она.
     pair: [u64; 2],
     spell_refusals: u32,
@@ -547,7 +550,11 @@ impl Draft {
         }
         let bans = || draft.own_actions().filter(|a| a.kind == "ban");
         let action = bans().find(|a| !a.completed && (a.is_in_progress || !draft.is_past(a.id)));
-        match (action, bans().last()) {
+        if let Some(action) = action {
+            self.own_ban = Some(action.id);
+        }
+        let known = self.own_ban.and_then(|id| draft.actions.iter().flatten().find(|a| a.id == id));
+        match (action, known.or_else(|| bans().last())) {
             (None, Some(last)) => {
                 let ours = self.turn.as_ref().filter(|t| t.action_id == last.id && t.champion == last.champion_id);
                 return BanStatus::Done {
@@ -1114,6 +1121,26 @@ mod tests {
         client.draft.actions[1][0].is_in_progress = true;
         assert_eq!(client.run(1_000), BanStatus::Done { champion: None, instead_of: None });
         assert_eq!(client.bans(), []);
+    }
+
+    /// После банов поменялись местами с союзником: ваш бан — по-прежнему ваш, а не его.
+    #[test]
+    fn keeps_the_ban_after_swapping_places() {
+        for skipped in [false, true] {
+            let mut client = Client::ranked();
+            client.skipped = skipped;
+            client.run(5_800);
+            for action in &mut client.draft.actions[0] {
+                (action.is_in_progress, action.completed) = (false, true);
+                if action.actor_cell_id != ME {
+                    action.champion_id = ZED;
+                }
+            }
+            client.draft.actions[1][0].is_in_progress = true;
+            client.draft.local_player_cell_id = 1;
+            let done = BanStatus::Done { champion: (!skipped).then_some(DRAVEN), instead_of: None };
+            assert_eq!(client.run(10_000), done);
+        }
     }
 
     /// Каждый ваш бан — отдельно: у второго свои номер, чемпион и пауза.

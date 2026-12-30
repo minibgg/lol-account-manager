@@ -253,35 +253,36 @@ impl RiotClient {
     /// Игры, которые уже есть в `known` (архив), заново не загружаем: обычно новых 0–2,
     /// и обновление стоит 1–3 запроса. Новых больше [`API_NEW_MATCHES_PER_REFRESH`] —
     /// остальные загрузятся при следующих обновлениях (их не будет в списке).
+    ///
+    /// После перерыва новых бывает и больше двадцати: пропущенные между ними и архивом тоже
+    /// загружаем и отдаём вместе с остальными (см. [`history_depth`]).
     pub async fn recent_matches(
         &self,
         puuid: &str,
         region: Region,
         known: &[MatchSummary],
     ) -> AppResult<(Vec<MatchSummary>, Vec<MatchDetails>)> {
+        let ids = self.match_ids(puuid, region, 0).await?;
         // match-v5 живёт на региональных кластерах (europe, americas, asia, sea).
         let host = region.regional().host();
-        let path = format!(
-            "/lol/match/v5/matches/by-puuid/{}/ids?start=0&count={FETCH_MATCHES}",
-            encode_segment(puuid)
-        );
-        let ids: Vec<String> = self.get_json(host, &path).await?.unwrap_or_default();
-
-        let mut matches = Vec::with_capacity(ids.len());
+        let mut matches = Vec::new();
         let mut details = Vec::new();
         let mut budget = API_NEW_MATCHES_PER_REFRESH;
-        for id in ids {
+        for (place, id) in ids.iter().take(history_depth(&ids, known)).enumerate() {
             // Из архива — только записи со всеми показателями (старые без урона и предметов
             // загрузим заново).
-            if let Some(cached) = known.iter().find(|m| m.id == id && m.has_full_stats()) {
-                matches.push(cached.clone());
+            if let Some(cached) = known.iter().find(|m| m.id == *id && m.has_full_stats()) {
+                // Глубже двадцати нужны только пропущенные игры, а эта уже на месте.
+                if place < FETCH_MATCHES {
+                    matches.push(cached.clone());
+                }
                 continue;
             }
             if budget == 0 {
                 continue; // дождётся следующего обновления
             }
             budget -= 1;
-            let path = format!("/lol/match/v5/matches/{}", encode_segment(&id));
+            let path = format!("/lol/match/v5/matches/{}", encode_segment(id));
             // 404 — игру не отдают (бывает у очень старых или служебных) — пропускаем.
             if let Some(game) = self.get_json::<MatchDto>(host, &path).await?
                 && let Some(summary) = game.summary_for(puuid)
@@ -404,9 +405,9 @@ impl RiotClient {
 
     // ----- Data Dragon (статика, без ключа) ---------------------------------
 
-    /// Актуальная версия Data Dragon (первая в versions.json).
+    /// Версии Data Dragon, новые первыми (список не бывает пустым).
     /// Ключ сюда НЕ отправляем: X-Riot-Token уходит только на *.api.riotgames.com.
-    pub async fn ddragon_latest_version(&self) -> AppResult<String> {
+    pub async fn ddragon_versions(&self) -> AppResult<Vec<String>> {
         let versions: Vec<String> = self
             .http
             .get(DDRAGON_VERSIONS_URL)
@@ -415,10 +416,15 @@ impl RiotClient {
             .error_for_status()?
             .json()
             .await?;
-        versions
-            .into_iter()
-            .next()
-            .ok_or_else(|| AppError::Decode("versions.json пустой".into()))
+        if versions.is_empty() {
+            return Err(AppError::Decode("versions.json пустой".into()));
+        }
+        Ok(versions)
+    }
+
+    /// Актуальная версия Data Dragon.
+    pub async fn ddragon_latest_version(&self) -> AppResult<String> {
+        Ok(self.ddragon_versions().await?.swap_remove(0))
     }
 
     /// URL иконки предмета (64×64). Обычная функция без `self`: вызывается как
@@ -518,6 +524,14 @@ fn retry_after(response: &reqwest::Response) -> Option<Duration> {
     Some(Duration::from_secs(secs))
 }
 
+/// Сколько последних номеров игр проверить при обновлении: обычные двадцать, а если известные игры
+/// есть и глубже — до самой старой из них. После перерыва новых бывает больше двадцати, и без
+/// этого между ними и архивом осталась бы дыра.
+fn history_depth(ids: &[String], known: &[MatchSummary]) -> usize {
+    let deepest = ids.iter().rposition(|id| known.iter().any(|m| m.id == *id));
+    deepest.map_or(0, |place| place + 1).max(FETCH_MATCHES)
+}
+
 /// Кодирование сегмента пути URL: всё, кроме `A–Z a–z 0–9 - . _ ~`, превращается в `%XX`
 /// (UTF-8 байты). Пробел → `%20`, «Ё» → `%D0%81`, `#` → `%23`, `/` → `%2F`.
 const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -542,6 +556,27 @@ mod tests {
         assert_eq!(encode_segment("a/b#c?d%"), "a%2Fb%23c%3Fd%25");
         assert_eq!(encode_segment("KR1"), "KR1");
         assert_eq!(encode_segment("x-y_z.~"), "x-y_z.~");
+    }
+
+    /// После перерыва смотрим все игры до уже известных, а не только последние двадцать.
+    #[test]
+    fn looks_as_deep_as_the_known_games() {
+        let ids: Vec<String> = (0..100).rev().map(|n| format!("RU_{n}")).collect();
+        let game = |id: &str| MatchSummary {
+            id: id.into(),
+            win: true,
+            remake: false,
+            queue_id: 420,
+            played_at: 0,
+            duration_secs: 1800,
+            stats_version: 1,
+            me: Default::default(),
+        };
+        assert_eq!(history_depth(&ids, &[]), FETCH_MATCHES, "архива нет — как обычно");
+        assert_eq!(history_depth(&ids, &[game("RU_99")]), FETCH_MATCHES, "всё уже известно");
+        // Сыграно 35 игр: старые известные начинаются с 36-й по счёту.
+        assert_eq!(history_depth(&ids, &[game("RU_64"), game("RU_63")]), 37);
+        assert_eq!(history_depth(&ids, &[game("RU_-5")]), FETCH_MATCHES, "архив слишком старый");
     }
 
     #[test]

@@ -9,6 +9,8 @@ pub mod secrets;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use zeroize::Zeroize;
+
 pub use db::{Account, AccountId, AccountInput, ArchivedPlayer, CachedProfile, Db, normalize_tags, unix_now};
 pub(crate) use db::same_riot_id;
 pub use secrets::{Credentials, Secrets};
@@ -49,11 +51,25 @@ pub enum SecretChange {
 }
 
 impl SecretChange {
-    fn apply(self, slot: &mut Option<String>) {
-        match self {
+    /// Прежнее значение затирается в памяти, а не просто освобождается.
+    fn apply(mut self, slot: &mut Option<String>) {
+        match &mut self {
             Self::Keep => {}
-            Self::Clear => *slot = None,
-            Self::Set(value) => *slot = Some(value),
+            Self::Clear => slot.zeroize(),
+            Self::Set(value) => {
+                slot.zeroize();
+                // take() — забрать строку: у SecretChange есть Drop, просто вынуть её нельзя.
+                *slot = Some(std::mem::take(value));
+            }
+        }
+    }
+}
+
+/// Новый логин или пароль затирается вместе с командой (см. `Secret` в messages.rs).
+impl Drop for SecretChange {
+    fn drop(&mut self) {
+        if let Self::Set(value) = self {
+            value.zeroize();
         }
     }
 }
@@ -191,6 +207,10 @@ impl Storage {
         self.db.save_snapshot(id, snapshot, unix_now())
     }
 
+    pub fn add_history(&mut self, id: AccountId, points: &[crate::history::RankPoint]) -> AppResult<()> {
+        self.db.add_history(id, points)
+    }
+
     // ----- Архив игр (см. Db) -----------------------------------------------
 
     pub fn archived_matches(&self, id: AccountId, limit: Option<usize>) -> AppResult<Vec<MatchSummary>> {
@@ -215,6 +235,19 @@ impl Storage {
 
     pub fn archive_game(&mut self, id: AccountId, game: &MatchSummary, details: &MatchDetails) -> AppResult<()> {
         self.db.archive_game(id, game, details)
+    }
+
+    pub fn repair_games(
+        &mut self,
+        after: i64,
+        limit: usize,
+        names: &std::collections::HashMap<i32, String>,
+    ) -> AppResult<(Option<i64>, usize)> {
+        self.db.repair_games(after, limit, names)
+    }
+
+    pub fn repair_cached_games(&mut self) -> AppResult<()> {
+        self.db.repair_cached_games()
     }
 
     pub fn archived_players(&self, id: AccountId) -> AppResult<std::collections::HashMap<String, Vec<ArchivedPlayer>>> {

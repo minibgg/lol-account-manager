@@ -96,10 +96,11 @@ impl ListView {
     }
 }
 
-/// Все теги для фильтра: стандартные и свои теги аккаунтов, без повторов.
-pub fn all_tags(accounts: &[Account]) -> Vec<String> {
+/// Все теги для фильтра: стандартные и теги этого списка (друзей или своих аккаунтов), без
+/// повторов.
+pub fn all_tags(accounts: &[Account], friends: bool) -> Vec<String> {
     let mut tags: Vec<String> = STANDARD_TAGS.iter().map(|t| t.to_string()).collect();
-    for tag in accounts.iter().flat_map(|a| &a.tags) {
+    for tag in accounts.iter().filter(|a| a.friend == friends).flat_map(|a| &a.tags) {
         if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
             tags.push(tag.clone());
         }
@@ -231,7 +232,7 @@ mod tests {
         let mut smurf = account(2, "Осёл#RU2", None, 1);
         smurf.tags = vec!["Smurf".into(), "aram".into()];
         smurf.note = "Для ARAM".into();
-        let accounts = vec![main, smurf];
+        let mut accounts = vec![main, smurf];
 
         let search = |text: &str| ListView { search: text.into(), ..Default::default() };
         assert_eq!(names(&search("шрек").apply(&accounts)), ["Шрек"], "без учёта регистра, кириллица");
@@ -243,7 +244,11 @@ mod tests {
         let tag = ListView { tag: Some("smurf".into()), ..Default::default() };
         assert_eq!(names(&tag.apply(&accounts)), ["Осёл"]);
 
-        assert_eq!(all_tags(&accounts), ["main", "smurf", "other", "aram"]);
+        assert_eq!(all_tags(&accounts, false), ["main", "smurf", "other", "aram"]);
+        // Теги друзей — только на «Друзьях».
+        accounts[1].friend = true;
+        assert_eq!(all_tags(&accounts, false), STANDARD_TAGS);
+        assert_eq!(all_tags(&accounts, true).last().map(String::as_str), Some("aram"));
     }
 
     #[test]

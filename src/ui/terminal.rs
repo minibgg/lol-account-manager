@@ -130,7 +130,20 @@ fn short_error(error: &AppError) -> String {
     }
 }
 
+/// До какого места прокрутить список строк, чтобы курсор был виден: ушёл выше видимой части — она
+/// поднимается, ниже — опускается. Нужно спискам на `show_rows`: он рисует только видимые строки,
+/// и к остальным сам прокрутить не может.
+pub fn offset_to_cursor(cursor: usize, offset: f32, view_height: f32) -> f32 {
+    let top = cursor as f32 * ROW_HEIGHT;
+    offset.min(top).max(top + ROW_HEIGHT - view_height)
+}
+
 // ----- Таблица ------------------------------------------------------------------
+
+/// Заголовок таблицы с отступами до первой строки.
+const HEAD_HEIGHT: f32 = 32.0;
+/// Меньше трёх строк таблица не показывает.
+const MIN_ROWS: f32 = ROW_HEIGHT * 3.0;
 
 /// Что нужно таблице, кроме самих аккаунтов.
 pub struct Table<'a> {
@@ -145,13 +158,18 @@ pub struct Table<'a> {
     pub errors: &'a HashMap<AccountId, AppError>,
     /// Курсор сдвинули с клавиатуры — прокрутить к нему.
     pub scroll_to_cursor: bool,
+    /// Сколько места ей можно занять вместе с заголовком. Меньше [`Table::MIN_HEIGHT`] не займёт.
     pub max_height: f32,
 }
 
 impl Table<'_> {
+    /// Заголовок и три строки.
+    pub const MIN_HEIGHT: f32 = HEAD_HEIGHT + MIN_ROWS;
+
     /// Рисует таблицу. Возвращает аккаунт, по строке которого щёлкнули.
     pub fn show(&self, ui: &mut Ui) -> Option<AccountId> {
         let font = font();
+        let top = ui.cursor().top();
         // Заголовок колонок.
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
         let painter = ui.painter();
@@ -169,7 +187,7 @@ impl Table<'_> {
         let mut clicked = None;
         egui::ScrollArea::vertical()
             .id_salt("accounts_table")
-            .max_height(self.max_height)
+            .max_height((top + self.max_height - ui.cursor().top()).max(MIN_ROWS))
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -286,6 +304,88 @@ impl Table<'_> {
             x += COLUMNS.get(index).copied().unwrap_or(0.0);
         }
     }
+}
+
+// ----- Аккаунт из клиента, которого нет в списке -----------------------------------
+
+/// Итог сессии: «сессия 3W 2L +17 LP». Две очереди — у каждого числа подписано, где это.
+/// Где LP неизвестны, их и не пишем.
+pub fn session_job(session: &history::Session, font: &FontId) -> LayoutJob {
+    let record = format!("{}W {}L", session.wins(), session.losses());
+    let mut out = job(&[("сессия ", theme::TEXT_HINT), (&record, theme::TEXT)], font);
+    for result in &session.queues {
+        let Some(lp) = result.lp else { continue };
+        let text = if session.queues.len() > 1 {
+            format!(" {} {}", result.queue.label().to_lowercase(), history::signed_lp(lp))
+        } else {
+            format!(" {}", history::signed_lp(lp))
+        };
+        out.append(&text, 0.0, TextFormat::simple(font.clone(), lp_color(lp)));
+    }
+    out
+}
+
+/// Строка «сейчас в клиенте» над таблицей; колонки — те же, что в ней.
+/// `adding` — аккаунт уже добавляется. Возвращает true, если нажали «в список».
+pub fn guest_strip(ui: &mut Ui, account: &Account, session: Option<&history::Session>, adding: bool) -> bool {
+    let font = font();
+    let mut add = false;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
+    ui.painter()
+        .rect(rect, 0, theme::CARD, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+
+    let top = Rect::from_min_max(pos2(rect.left() + COLUMNS[0], rect.top() + 6.0), pos2(rect.right() - 12.0, rect.top() + 26.0));
+    // Не `scope_builder`: он вернул бы курсор разметки внутрь рамки, и таблица легла бы на неё.
+    ui.new_child(egui::UiBuilder::new().max_rect(top)).horizontal_centered(|ui| {
+        ui.label(job(&[("сейчас в клиенте", theme::GREEN_TEXT), ("  нет в списке", theme::TEXT_MUTED)], &theme::mono(11.5)));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let label = if adding { "добавляю…" } else { "в список" };
+            add = key_button(ui, "+", label, false).clicked() && !adding;
+        });
+    });
+
+    let ranked = account.cache.as_ref().map(|c| &c.ranked);
+    let (solo, solo_color) = rank_cell(ranked.map(|r| r.solo.as_ref()));
+    let (flex, flex_color) = rank_cell(ranked.map(|r| r.flex.as_ref()));
+    let mut games = Vec::new();
+    for game in account.cache.as_ref().and_then(CachedProfile::recent_games).unwrap_or_default() {
+        if !games.is_empty() {
+            games.push((" ", theme::TEXT_HINT));
+        }
+        games.push(game_letter(game));
+    }
+    let cells = [
+        job(&[("●", theme::GREEN_TEXT)], &font),
+        job(
+            &[
+                (&account.riot_id.game_name, theme::TEXT),
+                (&format!("#{}", account.riot_id.tag_line), theme::TEXT_MUTED),
+            ],
+            &font,
+        ),
+        job(&[(account.region.label(), theme::TEXT_MUTED)], &font),
+        job(&[(&solo, solo_color)], &font),
+        job(&[(&flex, flex_color)], &font),
+        job(&[("", theme::TEXT_HINT)], &font),
+        job(&games, &font),
+        match session {
+            Some(session) => session_job(session, &font),
+            None => job(&[("сессия — ранговых пока нет", theme::TEXT_HINT)], &font),
+        },
+    ];
+    let painter = ui.painter_at(rect);
+    let middle = rect.top() + 41.0;
+    let mut x = rect.left();
+    for (index, mut cell) in cells.into_iter().enumerate() {
+        // Точка у самой рамки сливалась бы с ней — чуть отступаем.
+        let left = if index == 0 { x + 5.0 } else { x };
+        let width = COLUMNS.get(index).copied().unwrap_or(rect.right() - x) - 8.0;
+        cell.wrap = egui::text::TextWrapping::truncate_at_width(width.max(8.0));
+        let galley = painter.layout_job(cell);
+        painter.galley(pos2(left, middle - galley.size().y / 2.0), galley, theme::TEXT);
+        x += COLUMNS.get(index).copied().unwrap_or(0.0);
+    }
+    add
 }
 
 // ----- Панель выбранного аккаунта ------------------------------------------------
@@ -843,6 +943,51 @@ mod tests {
     use super::*;
     use crate::riot::{Division, PlayerStats, Region, RiotId, Tier};
 
+    fn account() -> Account {
+    Account {
+        id: 1,
+        riot_id: RiotId::parse("Name#RU1").unwrap(),
+        region: Region::Ru,
+        puuid: None,
+        lcu_puuid: None,
+        note: String::new(),
+        tags: vec![],
+        secret_ref: String::new(),
+        has_login: false,
+        has_password: false,
+        ban: None,
+        friend: false,
+        created_at: 0,
+        cache: None,
+        history: vec![],
+        archived_games: 0,
+        ranked_games: vec![],
+    }
+    }
+
+    /// Таблица идёт под рамкой «сейчас в клиенте», а не поверх неё.
+    #[test]
+    fn table_starts_below_the_guest_strip() {
+        let (mut top, mut after) = (0.0, 0.0);
+        egui::Context::default()
+            .run_ui(egui::RawInput::default(), |ui| {
+                top = ui.cursor().top();
+                guest_strip(ui, &account(), None, false);
+                after = ui.cursor().top();
+            })
+            .drop_without_applying_deltas();
+        assert!(after >= top + 58.0, "рамка с {top}, дальше с {after}");
+    }
+
+    #[test]
+    fn list_scrolls_to_the_cursor() {
+        let view = ROW_HEIGHT * 5.0;
+        assert_eq!(offset_to_cursor(2, 0.0, view), 0.0, "и так видно");
+        assert_eq!(offset_to_cursor(5, 0.0, view), ROW_HEIGHT, "на строку ниже");
+        assert_eq!(offset_to_cursor(1, ROW_HEIGHT * 3.0, view), ROW_HEIGHT, "наверх");
+        assert_eq!(offset_to_cursor(0, 0.0, ROW_HEIGHT), 0.0);
+    }
+
     /// «7 дней» в панели — та же очередь и то же число, что в колонке «7д».
     #[test]
     fn week_in_the_panel_matches_the_table() {
@@ -851,25 +996,7 @@ mod tests {
             taken_at: unix_now() - days_ago * DAY,
             stats: RankedStats { tier: Tier::Gold, division: Division::Two, lp, wins, losses: Some(3) },
         };
-        let mut account = Account {
-            id: 1,
-            riot_id: RiotId::parse("Name#RU1").unwrap(),
-            region: Region::Ru,
-            puuid: None,
-            lcu_puuid: None,
-            note: String::new(),
-            tags: vec![],
-            secret_ref: String::new(),
-            has_login: false,
-            has_password: false,
-            ban: None,
-            friend: false,
-            created_at: 0,
-            cache: None,
-            history: vec![],
-            archived_games: 0,
-            ranked_games: vec![],
-        };
+        let mut account = account();
         // Ячейка таблицы, текст панели и цвет LP в ней.
         let mut week = |history: Vec<history::RankPoint>| {
             account.history = history;

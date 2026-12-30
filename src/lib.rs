@@ -16,6 +16,7 @@ pub mod clipboard;
 pub mod decay;
 pub mod draft;
 pub mod error;
+pub mod guest;
 pub mod hello;
 pub mod history;
 pub mod hotkey;

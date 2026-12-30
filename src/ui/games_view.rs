@@ -535,16 +535,8 @@ impl GamesView {
             .max_height(height)
             .min_scrolled_height(view_height)
             .auto_shrink([false, true]);
-        // show_rows рисует только видимые строки, поэтому к курсору прокручиваем сами:
-        // ушёл выше видимой части — она поднимается, ниже — опускается.
         if std::mem::take(&mut self.scroll_to_cursor) {
-            let top = self.cursor as f32 * ROW_HEIGHT;
-            if top < self.offset {
-                self.offset = top;
-            } else if top + ROW_HEIGHT > self.offset + view_height {
-                self.offset = top + ROW_HEIGHT - view_height;
-            }
-            area = area.vertical_scroll_offset(self.offset);
+            area = area.vertical_scroll_offset(terminal::offset_to_cursor(self.cursor, self.offset, view_height));
         }
         let mut clicked = None;
         let output = area.show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {

@@ -100,6 +100,8 @@ pub enum Action {
     // Список целиком
     RefreshAll,
     Add,
+    /// Добавить в список аккаунт, который сейчас в клиенте League.
+    AddFromClient,
     NextTag,
     PrevTag,
     NextSort,
@@ -275,6 +277,7 @@ pub fn for_text(text: &str) -> Option<Action> {
         ":" => Some(Action::CommandLine),
         "/" => Some(Action::Search),
         "?" => Some(Action::Help),
+        "+" => Some(Action::AddFromClient),
         _ => None,
     }
 }
@@ -297,6 +300,7 @@ pub const HELP: &[HelpSection] = &[
             ("/  Ctrl+F", "поиск по нику, заметке, региону"),
             ("t  Shift+T", "следующий / предыдущий тег"),
             ("s", "сортировка: ранг → уровень → имя → дата"),
+            ("+", "добавить аккаунт, который сейчас в клиенте (если его нет в списке)"),
             ("d", "сводка: LP, победы и поражения по всем аккаунтам за период"),
             ("b", "коллекция: на каком аккаунте есть образ; валюта, честь, ограничения"),
             ("Space  Ctrl+A", "отметить аккаунт / все; дальше r, Delete или «: метка тег» — сразу для отмеченных"),
@@ -323,9 +327,9 @@ pub const HELP: &[HelpSection] = &[
     HelpSection {
         title: "лобби",
         rows: &[
-            ("c", "скопировать ники всех игроков (во время Clash — соперника)"),
+            ("c", "скопировать ники игроков лобби, а когда игра началась — соперников"),
             ("↺3  смурф?", "уже играли с ним 3 раза · низкий уровень и много побед в solo/duo (наведите на строку)"),
-            ("o", "мультипоиск op.gg (во время Clash — по сопернику)"),
+            ("o", "мультипоиск op.gg — по тем же игрокам"),
         ],
     },
     HelpSection {
@@ -372,6 +376,7 @@ mod tests {
         assert_eq!(for_text(":"), Some(Action::CommandLine));
         assert_eq!(for_text("/"), Some(Action::Search));
         assert_eq!(for_text("?"), Some(Action::Help));
+        assert_eq!(for_text("+"), Some(Action::AddFromClient));
         assert_eq!(for_text("j"), None);
     }
 

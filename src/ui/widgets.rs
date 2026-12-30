@@ -202,6 +202,15 @@ impl Widget for IconButton {
     }
 }
 
+/// Забыть прежний текст поля. Поле ввода хранит его, чтобы работал Ctrl+Z, а для пароля или
+/// ключа это лишние копии в памяти.
+pub fn forget_typed(ui: &Ui, field: &Response) {
+    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field.id) {
+        state.clear_undoer();
+        state.store(ui.ctx(), field.id);
+    }
+}
+
 /// Плашка-переключатель (тег в форме): выбрана — янтарная, нет — тёмная.
 pub fn toggle_chip(ui: &mut Ui, selected: &mut bool, text: &str) -> Response {
     let galley = text_galley(ui, RichText::new(text).size(11.5).medium());

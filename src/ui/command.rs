@@ -123,6 +123,7 @@ const COMMANDS: &[Spec] = &[
     Spec { kind: Kind::Go(Screen::Accounts), names: &["аккаунты", "accounts"], hint: "экран аккаунтов" },
     Spec { kind: Kind::Go(Screen::Lobby), names: &["лобби", "lobby"], hint: "экран лобби" },
     Spec { kind: Kind::Go(Screen::Friends), names: &["друзья", "friends"], hint: "экран друзей" },
+    Spec { kind: Kind::Go(Screen::Wallpapers), names: &["обои", "wallpapers", "фон"], hint: "экран обоев" },
     Spec { kind: Kind::Go(Screen::Settings), names: &["настройки", "settings"], hint: "экран настроек" },
     Spec { kind: Kind::Overview, names: &["сводка", "overview", "итоги"], hint: "все аккаунты за период" },
     Spec { kind: Kind::Collection, names: &["коллекция", "collection", "чемпион", "образ", "скин"], hint: "на каком аккаунте есть образ" },
@@ -499,7 +500,10 @@ mod tests {
         assert_eq!(first("тег все"), Some(Invocation::new(Action::Tag(None))));
         assert_eq!(first("сортировка им"), Some(Invocation::new(Action::Sort(SortOrder::Name))));
         assert_eq!(first("sort level"), Some(Invocation::new(Action::Sort(SortOrder::Level))));
-        assert_eq!(first("лобби"), Some(Invocation::new(Action::Screen(Screen::Lobby))));
+        // У каждого экрана есть команда.
+        for screen in Screen::ALL {
+            assert_eq!(first(screen.label()), Some(Invocation::new(Action::Screen(screen))));
+        }
         assert_eq!(first("help"), Some(Invocation::new(Action::Help)));
         // Коллекция — с текстом поиска и без него, в том числе синонимами.
         assert_eq!(first("коллекция ари"), Some(Invocation::new(Action::Collection("ари".into()))));

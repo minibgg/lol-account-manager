@@ -23,6 +23,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::ban::{self, Ban};
 use crate::error::{AppError, AppResult};
 use crate::riot::{Region, RiotId};
 use crate::storage::{Account, AccountInput, Credentials};
@@ -74,6 +75,9 @@ struct VaultAccount {
     /// Друг (вкладка «Друзья»). В старых копиях поля нет — свой аккаунт.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     friend: bool,
+    /// Действующий бан (см. transfer.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ban: Option<Ban>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     login: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +99,7 @@ impl Drop for VaultAccount {
 pub struct VaultEntry {
     pub input: AccountInput,
     pub credentials: Credentials,
+    pub ban: Option<Ban>,
 }
 
 /// Что получилось прочитать из копии.
@@ -145,6 +150,7 @@ fn seal_with(
             tags: account.tags.clone(),
             note: account.note.clone(),
             friend: account.friend,
+            ban: ban::active(account.ban.as_ref(), exported_at).cloned(),
             login: credentials.login.clone(),
             password: credentials.password.clone(),
         })
@@ -214,6 +220,7 @@ pub fn open(bytes: &[u8], password: &str) -> AppResult<VaultPlan> {
                 },
                 // take() — забрать из записи (у неё есть Drop, поля просто так не вынуть).
                 credentials: Credentials::new(entry.login.take(), entry.password.take()),
+                ban: entry.ban.take(),
             }),
             _ => invalid += 1,
         }
@@ -254,9 +261,11 @@ mod tests {
 
     /// Лёгкие параметры Argon2 — тест идёт миллисекунды, а не секунды.
     fn sealed(password: &str) -> String {
+        let ban = Ban { until: None, reason: String::new(), checked_at: 100, manual: true };
+        let banned = Account { ban: Some(ban), ..account("Второй#RU1", Region::Ru) };
         let accounts = [
             (account("Name#EUW", Region::Euw), Credentials::new(Some("my-login".into()), Some(" p@ss word ".into()))),
-            (account("Второй#RU1", Region::Ru), Credentials::default()),
+            (banned, Credentials::default()),
         ];
         seal_with(&accounts, password, 123, 64, 1).unwrap()
     }
@@ -273,6 +282,8 @@ mod tests {
         assert_eq!(first.credentials.login.as_deref(), Some("my-login"));
         assert_eq!(first.credentials.password.as_deref(), Some(" p@ss word "), "пробелы пароля сохранились");
         assert!(plan.entries[1].credentials.is_empty());
+        assert_eq!(first.ban, None);
+        assert_eq!(plan.entries[1].ban.as_ref().map(|b| b.until), Some(None), "вечный бан не потерялся");
     }
 
     #[test]

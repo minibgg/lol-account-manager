@@ -6,7 +6,7 @@ use eframe::egui::{self, Align, Color32, Layout, Margin, Rect, RichText, Sense, 
 
 use crate::clash::{self, ClashHistory};
 use crate::error::AppError;
-use crate::lcu::client::LCU_CLASH_DEPTH;
+use crate::lcu::client::LCU_LONG_HISTORY;
 use crate::lobby::{self, Position};
 use crate::riot::models::MatchSummary;
 use crate::riot::{Region, RiotId};
@@ -102,7 +102,7 @@ fn body(ui: &mut egui::Ui, history: &ClashHistory, height: f32) {
         let text = if history.from_api {
             "игр в clash не нашлось".to_string()
         } else {
-            format!("в последних {LCU_CLASH_DEPTH} играх из клиента League игр clash нет")
+            format!("в последних {LCU_LONG_HISTORY} играх из клиента League игр clash нет")
         };
         ui.label(job(&[(&text, theme::TEXT_MUTED)], &font));
     } else {

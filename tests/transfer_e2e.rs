@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use lol_account_manager::backend::{Backend, BackendConfig};
+use lol_account_manager::ban::Ban;
 use lol_account_manager::messages::{Command, Event, ImportReport};
 use lol_account_manager::riot::{Region, RiotId};
 use lol_account_manager::storage::{AccountInput, Credentials, Secrets, Storage};
@@ -65,15 +66,17 @@ fn export_then_import_into_another_database() {
     std::fs::create_dir_all(&dir.0).unwrap();
     let secrets = Secrets::with_service(&format!("lol-account-manager-transfer-{tag}"));
 
-    // 1. Исходная база с двумя аккаунтами (без логинов и паролей).
+    // 1. Исходная база с двумя аккаунтами (без логинов и паролей), один забанен.
+    let forever = Ban { until: None, reason: String::new(), checked_at: 1, manual: true };
     {
         let mut storage = Storage::open(&dir.0.join("a.db"), secrets.clone()).unwrap();
         storage
             .add_account(&input("Шрек#RU1", Region::Ru, &["main"], "Основной"), Credentials::default())
             .unwrap();
-        storage
+        let second = storage
             .add_account(&input("TransferTest#EUW", Region::Euw, &[], ""), Credentials::default())
             .unwrap();
+        storage.set_ban(second.id, Some(&forever)).unwrap();
     }
 
     // 2. Экспорт.
@@ -87,7 +90,7 @@ fn export_then_import_into_another_database() {
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("Шрек#RU1") && !text.contains("secret_ref"), "{text}");
 
-    // 3. Импорт в пустую базу: оба аккаунта добавлены, теги и заметка на месте.
+    // 3. Импорт в пустую базу: оба аккаунта добавлены, теги, заметка и бан на месте.
     let mut b = start(&dir.0, "b.db", &secrets);
     wait_for(&mut b, "Ready", |e| matches!(e, Event::Ready { .. }));
     b.send(Command::ImportAccounts(file.clone()));
@@ -97,6 +100,7 @@ fn export_then_import_into_another_database() {
     assert_eq!(names, ["Шрек#RU1", "TransferTest#EUW"]);
     assert_eq!(accounts[0].tags, ["main"]);
     assert_eq!(accounts[0].note, "Основной");
+    assert_eq!((&accounts[0].ban, &accounts[1].ban), (&None, &Some(forever)));
     assert!(!accounts[0].has_login && !accounts[0].has_password, "логины и пароли не переносятся");
     let imported = wait_for(&mut b, "Imported", |e| matches!(e, Event::Imported(_)));
     let expected = ImportReport { added: 2, duplicates: 0, invalid: 0 };

@@ -12,9 +12,9 @@ use tracing::{info, warn};
 
 use crate::ban::Ban;
 use crate::error::{AppError, AppResult};
-use crate::history::{self, DAY, HISTORY_DAYS, Queue, RankPoint};
+use crate::history::{self, DAY, HISTORY_DAYS, Queue, RankPoint, RankedGame};
 use crate::lobby::Meeting;
-use crate::riot::models::{RECENT_MATCHES, teams_known};
+use crate::riot::models::{FETCH_MATCHES, RECENT_MATCHES, has_assigned_roles, has_lanes, teams_known};
 use crate::riot::{
     AccountSnapshot, DataSource, Division, MatchDetails, MatchSummary, RankedQueues, RankedStats, Region,
     RiotId, Tier,
@@ -176,9 +176,18 @@ pub struct Account {
     pub history: Vec<RankPoint>,
     /// Сколько игр в архиве (сами игры — `Db::archived_matches`, по запросу).
     pub archived_games: usize,
-    /// Когда игрались ранговые игры за последние [`RANKED_GAMES_DAYS`] дней (очередь
-    /// и unix-время, от старых к новым) — по ним оценивается сгорание ранга (decay.rs).
-    pub ranked_games: Vec<(Queue, i64)>,
+    /// Ранговые игры за последние [`RANKED_GAMES_DAYS`] дней, от старых к новым: по ним
+    /// считается сессия (history.rs) и оценивается сгорание ранга (decay.rs).
+    pub ranked_games: Vec<RankedGame>,
+}
+
+impl Account {
+    /// Текущая игровая сессия, см. [`history::session`].
+    pub fn session(&self, now: i64) -> Option<history::Session> {
+        // Ранг могли увидеть в клиенте раньше, чем аккаунт добавили в список (см. guest.rs).
+        let since = self.history.first().map_or(self.created_at, |p| p.taken_at.min(self.created_at));
+        history::session(&self.history, &self.ranked_games, since, now)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -271,24 +280,29 @@ impl Db {
 
     /// Игры из кэша последних (`account_cache.matches_json`) — в архив.
     fn archive_cached_matches(&mut self) -> AppResult<()> {
-        let cached: Vec<(AccountId, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT account_id, matches_json FROM account_cache WHERE matches_json IS NOT NULL")?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?
-        };
+        let cached = self.cached_matches()?;
         let tx = self.conn.transaction()?;
-        for (account_id, json) in cached {
-            let Ok(games) = serde_json::from_str::<Vec<MatchSummary>>(&json) else {
-                continue; // испорченный кэш — пропускаем
-            };
+        for (account_id, games) in cached {
             for game in &games {
                 archive_summary(&tx, account_id, game)?;
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Последние игры из кэша всех аккаунтов. Испорченные записи пропускаются.
+    fn cached_matches(&self) -> AppResult<Vec<(AccountId, Vec<MatchSummary>)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT account_id, matches_json FROM account_cache WHERE matches_json IS NOT NULL")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<(AccountId, String)>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, json)| Some((id, serde_json::from_str(&json).ok()?)))
+            .collect())
     }
 
     // ----- Аккаунты ---------------------------------------------------------
@@ -322,13 +336,15 @@ impl Db {
         Ok(account)
     }
 
-    /// Время недавних ранговых игр из архива по аккаунтам (одного или всех — `None`).
-    /// Очередь и признак ремейка лежат внутри JSON игры — их достаёт сам SQLite
-    /// (`json_extract`). Ремейки не считаются: такая игра ранг не «продлевает».
-    fn ranked_games(&self, account: Option<AccountId>) -> AppResult<HashMap<AccountId, Vec<(Queue, i64)>>> {
+    /// Недавние ранговые игры из архива по аккаунтам (одного или всех — `None`).
+    /// Очередь, итог и признак ремейка лежат внутри JSON игры — их достаёт сам SQLite
+    /// (`json_extract`). Ремейки не считаются: такая игра ранг не меняет и не «продлевает».
+    fn ranked_games(&self, account: Option<AccountId>) -> AppResult<HashMap<AccountId, Vec<RankedGame>>> {
         let since = unix_now() - RANKED_GAMES_DAYS * DAY;
         let mut stmt = self.conn.prepare(
-            "SELECT account_id, played_at, json_extract(summary_json, '$.queue_id') AS queue_id
+            "SELECT account_id, played_at, json_extract(summary_json, '$.queue_id') AS queue_id,
+                    COALESCE(json_extract(summary_json, '$.duration_secs'), 0) AS duration_secs,
+                    COALESCE(json_extract(summary_json, '$.win'), 0) AS win
              FROM matches
              WHERE played_at >= ?1 AND (?2 IS NULL OR account_id = ?2)
                AND json_extract(summary_json, '$.queue_id') IN (420, 440)
@@ -336,11 +352,13 @@ impl Db {
              ORDER BY played_at",
         )?;
         let mut rows = stmt.query(params![since, account])?;
-        let mut out: HashMap<AccountId, Vec<(Queue, i64)>> = HashMap::new();
+        let mut out: HashMap<AccountId, Vec<RankedGame>> = HashMap::new();
         while let Some(row) = rows.next()? {
             let account_id: AccountId = row.get("account_id")?;
             if let Some(queue) = Queue::from_queue_id(row.get("queue_id")?) {
-                out.entry(account_id).or_default().push((queue, row.get("played_at")?));
+                let started_at: i64 = row.get("played_at")?;
+                let ended_at = started_at + row.get::<_, i64>("duration_secs")?;
+                out.entry(account_id).or_default().push(RankedGame { queue, started_at, ended_at, win: row.get("win")? });
             }
         }
         Ok(out)
@@ -481,10 +499,6 @@ impl Db {
         }
 
         let ranked_json = to_json(&snapshot.ranked)?;
-        // None — игры не загрузились: в UPSERT ниже COALESCE оставит прежние.
-        // `transpose`: Option<Result<T>> → Result<Option<T>>, чтобы сработал `?`.
-        let matches_json = snapshot.matches.as_ref().map(to_json).transpose()?;
-
         let tx = self.conn.transaction()?;
         let updated = tx.execute(
             &format!("UPDATE accounts SET {column} = ?1, game_name = ?2, tag_line = ?3 WHERE id = ?4"),
@@ -498,6 +512,21 @@ impl Db {
         if updated == 0 {
             return Err(AppError::AccountMissing); // tx откатится при выходе из функции
         }
+        // Архив: все пришедшие игры (без ограничения количества) и их подробности.
+        for game in snapshot.matches.iter().flatten() {
+            archive_summary(&tx, id, game)?;
+        }
+        for details in &snapshot.details {
+            archive_details(&tx, id, details)?;
+        }
+        // В кэш — только последние. None — игры не загрузились: в UPSERT ниже COALESCE оставит
+        // прежние. `transpose`: Option<Result<T>> → Result<Option<T>>, чтобы сработал `?`.
+        let recent = snapshot
+            .matches
+            .as_ref()
+            .map(|games| as_archived(&tx, id, &games[..games.len().min(FETCH_MATCHES)]))
+            .transpose()?;
+        let matches_json = recent.as_ref().map(to_json).transpose()?;
         // UPSERT: вставить строку кэша или обновить существующую.
         // COALESCE(a, b) — первое не-NULL значение: новых игр нет → остаются старые.
         tx.execute(
@@ -528,12 +557,15 @@ impl Db {
                 insert_point(&tx, id, queue, stats, fetched_at)?;
             }
         }
-        // Архив: все пришедшие игры (без ограничения количества) и их подробности.
-        for game in snapshot.matches.iter().flatten() {
-            archive_summary(&tx, id, game)?;
-        }
-        for details in &snapshot.details {
-            archive_details(&tx, id, details)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Точки истории, накопленные до того, как аккаунт добавили (см. guest.rs).
+    pub fn add_history(&mut self, id: AccountId, points: &[history::RankPoint]) -> AppResult<()> {
+        let tx = self.conn.transaction()?;
+        for point in points {
+            insert_point(&tx, id, point.queue, &point.stats, point.taken_at)?;
         }
         tx.commit()?;
         Ok(())
@@ -617,6 +649,70 @@ impl Db {
             .query_map(params![id, limit as i64], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         Ok(ids)
+    }
+
+    /// Чинит записи архива, сохранённые до версии 0.6.20: роли там такие, как их угадал клиент
+    /// League, а у игр из клиента могло не быть названий чемпионов. Просматривает до `limit`
+    /// записей после записи `after` (0 — с начала). Возвращает номер последней (`None` — записи
+    /// кончились) и сколько исправлено. Исправленную запись второй раз не меняет.
+    pub fn repair_games(
+        &mut self,
+        after: i64,
+        limit: usize,
+        names: &HashMap<i32, String>,
+    ) -> AppResult<(Option<i64>, usize)> {
+        let rows: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT rowid, summary_json, details_json FROM matches WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            stmt.query_map(params![after, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let last = rows.last().map(|(rowid, ..)| *rowid);
+        let mut fixed = 0;
+        let tx = self.conn.transaction()?;
+        for (rowid, summary_json, details_json) in rows {
+            let details = details_json.and_then(|json| serde_json::from_str::<MatchDetails>(&json).ok());
+            let new_details = details.map(|mut details| {
+                let mut changed = details.repair_roles();
+                for player in details.players_mut() {
+                    changed |= player.stats.name_champion(names);
+                }
+                (details, changed)
+            });
+            if let Some((details, true)) = &new_details {
+                tx.execute("UPDATE matches SET details_json = ?2 WHERE rowid = ?1", params![rowid, to_json(details)?])?;
+            }
+            // Испорченную запись не трогаем.
+            let Ok(old) = serde_json::from_str::<MatchSummary>(&summary_json) else {
+                continue;
+            };
+            let mut summary = old.clone();
+            if let Some(role) = new_details.as_ref().and_then(|(details, _)| own_role(details)) {
+                summary.me.position = role.to_string();
+            } else if !has_lanes(summary.queue_id) {
+                summary.me.position.clear();
+            }
+            summary.me.name_champion(names);
+            if summary != old {
+                tx.execute("UPDATE matches SET summary_json = ?2 WHERE rowid = ?1", params![rowid, to_json(&summary)?])?;
+            }
+            fixed += usize::from(summary != old || new_details.is_some_and(|(_, changed)| changed));
+        }
+        tx.commit()?;
+        Ok((last, fixed))
+    }
+
+    /// Последние игры в кэше — такими, какие они в архиве (после [`Self::repair_games`]).
+    pub fn repair_cached_games(&mut self) -> AppResult<()> {
+        let cached = self.cached_matches()?;
+        let tx = self.conn.transaction()?;
+        for (id, games) in cached {
+            let json = to_json(&as_archived(&tx, id, &games)?)?;
+            tx.execute("UPDATE account_cache SET matches_json = ?2 WHERE account_id = ?1", params![id, json])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Другие игроки в играх аккаунта (кроме него самого) — для «напарников» в окне
@@ -877,11 +973,12 @@ fn archive_summary(conn: &Connection, id: AccountId, game: &MatchSummary) -> App
         "INSERT INTO matches (account_id, match_id, played_at, summary_json) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(account_id, match_id) DO UPDATE SET
              played_at    = excluded.played_at,
-             -- Позицию игрока иногда знаем только мы (запомнили во время игры), а в новой
-             -- записи от клиента её нет: тогда переносим её из старой записи.
+             -- Роль из старой записи остаётся, если в новой её нет (её иногда знаем только мы:
+             -- запомнили во время игры) или если она уже сверена с подробностями игры.
              summary_json = CASE
-                 WHEN COALESCE(json_extract(excluded.summary_json, '$.position'), '') = ''
-                  AND COALESCE(json_extract(matches.summary_json, '$.position'), '') <> ''
+                 WHEN COALESCE(json_extract(matches.summary_json, '$.position'), '') <> ''
+                  AND (COALESCE(json_extract(excluded.summary_json, '$.position'), '') = ''
+                       OR matches.details_json IS NOT NULL)
                  THEN json_set(excluded.summary_json, '$.position', json_extract(matches.summary_json, '$.position'))
                  ELSE excluded.summary_json
              END",
@@ -890,13 +987,36 @@ fn archive_summary(conn: &Connection, id: AccountId, game: &MatchSummary) -> App
     Ok(())
 }
 
-/// Подробности игры — к её записи в архиве (если записи нет, ничего не делаем).
+/// Подробности игры — к её записи в архиве (если записи нет, ничего не делаем). Своя роль
+/// в них точнее, чем в списке игр, поэтому она идёт и в итог игры.
 fn archive_details(conn: &Connection, id: AccountId, details: &MatchDetails) -> AppResult<()> {
     conn.execute(
-        "UPDATE matches SET details_json = ?3 WHERE account_id = ?1 AND match_id = ?2",
-        params![id, details.id, to_json(details)?],
+        "UPDATE matches
+         SET details_json = ?3,
+             summary_json = CASE WHEN ?4 IS NULL THEN summary_json ELSE json_set(summary_json, '$.position', ?4) END
+         WHERE account_id = ?1 AND match_id = ?2",
+        params![id, details.id, to_json(details)?, own_role(details)],
     )?;
     Ok(())
+}
+
+/// Своя роль по подробностям игры. Только там, где роли раздаёт подбор игроков: в остальных
+/// режимах клиент League её угадывает.
+fn own_role(details: &MatchDetails) -> Option<&str> {
+    let me = details.me().filter(|_| has_assigned_roles(details.queue_id))?;
+    Some(me.stats.position.as_str()).filter(|role| !role.is_empty())
+}
+
+/// Эти игры в том виде, в каком они лежат в архиве.
+fn as_archived(conn: &Connection, id: AccountId, games: &[MatchSummary]) -> AppResult<Vec<MatchSummary>> {
+    let mut stmt = conn.prepare("SELECT summary_json FROM matches WHERE account_id = ?1 AND match_id = ?2")?;
+    games
+        .iter()
+        .map(|game| {
+            let saved: Option<String> = stmt.query_row(params![id, game.id], |r| r.get(0)).optional()?;
+            Ok(saved.and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_else(|| game.clone()))
+        })
+        .collect()
 }
 
 /// Последняя записанная точка истории очереди (только ранг).
@@ -1151,6 +1271,25 @@ mod tests {
         assert_eq!(db.get_account(a.id).unwrap().cache.unwrap().matches, Some(vec![]), "игр нет — но загружены");
     }
 
+    /// Аккаунт добавили посреди игры: счёт сессии продолжается, а не начинается заново.
+    #[test]
+    fn added_history_continues_the_session() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.insert_account(&input("Name#EUW", Region::Euw)).unwrap();
+        let now = unix_now();
+        let fresh = snapshot("p", "Name#EUW");
+        let after = fresh.ranked.solo.clone().unwrap();
+        let before = RankedStats { lp: after.lp - 19, wins: after.wins - 1, ..after.clone() };
+        let points = [(now - 3000, before), (now - 100, after)]
+            .map(|(taken_at, stats)| history::RankPoint { queue: Queue::Solo, taken_at, stats });
+        db.add_history(a.id, &points).unwrap();
+        db.save_snapshot(a.id, &fresh, now).unwrap();
+        let saved = db.get_account(a.id).unwrap();
+        assert_eq!(saved.history, points, "тот же ранг второй раз не записан");
+        let session = saved.session(now).unwrap();
+        assert_eq!((session.wins(), session.queues[0].lp), (1, Some(19)));
+    }
+
     #[test]
     fn rank_history_records_only_changes() {
         let mut db = Db::open_in_memory().unwrap();
@@ -1211,6 +1350,7 @@ mod tests {
             played_at: 1000,
             duration_secs: 1800,
             remake: false,
+            version: crate::riot::models::MATCH_DETAILS_VERSION,
             teams: vec![crate::riot::TeamDetails {
                 win: true,
                 towers: 9,
@@ -1472,9 +1612,98 @@ mod tests {
         let saved = &db.archived_matches(a.id, None).unwrap()[0];
         assert_eq!(saved.me.position, "middle");
         assert!(!saved.win, "остальное обновилось");
+        assert_eq!(db.get_account(a.id).unwrap().cache.unwrap().matches.unwrap()[0].me.position, "middle", "и в кэше");
     }
 
-    /// Время ранговых игр (для оценки сгорания ранга): только 420 и 440, без ремейков
+    /// Команда из пяти игроков с такими ролями. Первым стоит игрок `me`.
+    fn five(id: &str, roles: [&str; 5], me: usize) -> MatchDetails {
+        let mut details = details(id);
+        let line = details.teams[0].players[0].clone();
+        details.teams[0].players = roles
+            .iter()
+            .enumerate()
+            .map(|(i, role)| {
+                let stats = crate::riot::PlayerStats { position: role.to_string(), ..line.stats.clone() };
+                crate::riot::PlayerLine { is_me: i == me, stats, ..line.clone() }
+            })
+            .collect();
+        details
+    }
+
+    fn with_position(game: MatchSummary, position: &str) -> MatchSummary {
+        MatchSummary { me: crate::riot::PlayerStats { position: position.into(), ..game.me.clone() }, ..game }
+    }
+
+    /// Роль из подробностей точнее догадки клиента: она попадает в итог игры и там остаётся.
+    #[test]
+    fn role_from_details_wins() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.insert_account(&input("Name#EUW", Region::Euw)).unwrap();
+        let mut snap = snapshot("p", "Name#EUW");
+        snap.matches = Some(vec![with_position(game("EUW1_1", true), "jungle")]);
+        let position = |db: &Db| {
+            let archived = db.archived_matches(a.id, None).unwrap()[0].me.position.clone();
+            let cached = db.get_account(a.id).unwrap().cache.unwrap().matches.unwrap()[0].me.position.clone();
+            (archived, cached)
+        };
+        db.save_snapshot(a.id, &snap, 1).unwrap();
+        assert_eq!(position(&db).0, "jungle");
+        db.save_details(a.id, &five("EUW1_1", crate::riot::models::TEAM_ROLES, 3)).unwrap();
+        assert_eq!(position(&db).0, "bottom");
+        db.save_snapshot(a.id, &snap, 2).unwrap();
+        assert_eq!(position(&db), ("bottom".into(), "bottom".into()), "догадка клиента роль не портит");
+    }
+
+    /// В кэше — только последние игры, а в архиве все.
+    #[test]
+    fn cache_holds_only_recent_games() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.insert_account(&input("Name#EUW", Region::Euw)).unwrap();
+        let mut snap = snapshot("p", "Name#EUW");
+        snap.matches = Some((1..=30).rev().map(|n| game(&format!("EUW1_{n}"), true)).collect());
+        db.save_snapshot(a.id, &snap, 1).unwrap();
+        let account = db.get_account(a.id).unwrap();
+        assert_eq!((account.cache.unwrap().matches.unwrap().len(), account.archived_games), (FETCH_MATCHES, 30));
+    }
+
+    /// Старые записи: роли — по местам в команде, пустые имена чемпионов — из списка. Второй
+    /// раз чинить уже нечего.
+    #[test]
+    fn old_games_are_repaired() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.insert_account(&input("Name#EUW", Region::Euw)).unwrap();
+        let mut broken = five("EUW1_1", ["jungle", "jungle", "middle", "", "utility"], 0);
+        broken.teams[0].players[1].stats.champion.clear();
+        let aram = MatchSummary { queue_id: 450, ..with_position(game("EUW1_2", true), "middle") };
+        let fine = with_position(game("EUW1_3", true), "top");
+        // Пишем мимо save_details: прежние версии роль из подробностей в итог не переносили.
+        let mut snap = snapshot("p", "Name#EUW");
+        snap.matches = Some(vec![fine.clone(), aram, with_position(game("EUW1_1", true), "jungle")]);
+        db.save_snapshot(a.id, &snap, 1).unwrap();
+        let json = to_json(&broken).unwrap();
+        db.conn.execute("UPDATE matches SET details_json = ?1 WHERE match_id = 'EUW1_1'", [json]).unwrap();
+
+        let names = HashMap::from([(42, "Корки".to_string())]);
+        let run = |db: &mut Db| {
+            let (mut after, mut fixed) = (0, 0);
+            while let (Some(last), n) = db.repair_games(after, 2, &names).unwrap() {
+                (after, fixed) = (last, fixed + n);
+            }
+            db.repair_cached_games().unwrap();
+            fixed
+        };
+        assert_eq!(run(&mut db), 2);
+        assert_eq!(run(&mut db), 0);
+        let details = db.archived_details(a.id, "EUW1_1").unwrap().unwrap();
+        let lines: Vec<_> = details.teams[0].players.iter().map(|p| p.stats.position.as_str()).collect();
+        assert_eq!(lines, crate::riot::models::TEAM_ROLES);
+        assert_eq!(details.teams[0].players[1].stats.champion, "Корки");
+        let roles = |games: Vec<MatchSummary>| games.into_iter().map(|g| g.me.position).collect::<Vec<_>>();
+        assert_eq!(roles(db.archived_matches(a.id, None).unwrap()), ["top", "", "top"]);
+        assert_eq!(roles(db.get_account(a.id).unwrap().cache.unwrap().matches.unwrap()), ["top", "", "top"]);
+    }
+
+    /// Ранговые игры (для сессии и оценки сгорания ранга): только 420 и 440, без ремейков
     /// и без давних игр, от старых к новым.
     #[test]
     fn ranked_games_come_from_the_archive() {
@@ -1497,7 +1726,10 @@ mod tests {
             played("EUW1_6", 420, RANKED_GAMES_DAYS + 5, false), // слишком давно
         ]);
         db.save_snapshot(a.id, &snap, now).unwrap();
-        let expected = vec![(Queue::Solo, now - 5 * DAY), (Queue::Flex, now - 3 * DAY), (Queue::Solo, now - DAY)];
+        let expected: Vec<RankedGame> = snap.matches.iter().flatten().rev().filter_map(RankedGame::from_summary).skip(1).collect();
+        let started: Vec<_> = expected.iter().map(|g| (g.queue, g.started_at)).collect();
+        assert_eq!(started, [(Queue::Solo, now - 5 * DAY), (Queue::Flex, now - 3 * DAY), (Queue::Solo, now - DAY)]);
+        assert!(expected[0].win && expected[0].ended_at > expected[0].started_at);
         assert_eq!(db.get_account(a.id).unwrap().ranked_games, expected);
         assert_eq!(db.list_accounts().unwrap()[0].ranked_games, expected);
     }
@@ -1740,7 +1972,15 @@ mod bench {
                 stats_version: crate::riot::models::MATCH_STATS_VERSION,
                 me: stats(0),
             };
-            let details = MatchDetails { id, queue_id: 420, played_at: i as i64, duration_secs: 1800, remake: false, teams: vec![team(0, true), team(5, false)] };
+            let details = MatchDetails {
+                id,
+                queue_id: 420,
+                played_at: i as i64,
+                duration_secs: 1800,
+                remake: false,
+                version: crate::riot::models::MATCH_DETAILS_VERSION,
+                teams: vec![team(0, true), team(5, false)],
+            };
             db.archive_game(a.id, &summary, &details).unwrap();
         }
         for _ in 0..2 {

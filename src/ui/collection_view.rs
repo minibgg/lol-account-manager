@@ -290,7 +290,7 @@ fn accounts_table(ui: &mut egui::Ui, accounts: &[Account], inventories: Option<&
                             if inv.honor_level.is_some_and(|h| h < 2) { theme::RED_TEXT } else { theme::TEXT_MUTED },
                         )]);
                         let mut last = Vec::new();
-                        for restriction in &inv.restrictions {
+                        for restriction in inv.restrictions.iter().filter(|r| r.is_active(now)) {
                             last.push((restriction.label(now), theme::RED_TEXT));
                             last.push((" · ".into(), theme::TEXT_HINT));
                         }

@@ -9,6 +9,7 @@
 //! а пустое поле значит «не менять». Так секрет из хранилища вообще не попадает в окно.
 
 use eframe::egui::{self, RichText};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::ban::{self, Ban, BanChange};
 use crate::error::AppError;
@@ -95,8 +96,9 @@ pub struct AccountForm {
     /// Тег и выбран ли он. Вектор пар, а не HashMap: так сохраняется порядок.
     tags: Vec<(String, bool)>,
     note: String,
-    login: String,
-    password: String,
+    /// Zeroizing — введённое затрётся в памяти, как только форму закроют.
+    login: Zeroizing<String>,
+    password: Zeroizing<String>,
     clear_login: bool,
     clear_password: bool,
     /// Бан — как в форме сейчас и каким был при открытии.
@@ -120,8 +122,8 @@ impl AccountForm {
             region,
             tags: tag_list(&[]),
             note: String::new(),
-            login: String::new(),
-            password: String::new(),
+            login: Zeroizing::default(),
+            password: Zeroizing::default(),
             clear_login: false,
             clear_password: false,
             ban: BanField::new(None),
@@ -432,7 +434,7 @@ impl AccountForm {
                 credentials: if self.friend {
                     Credentials::default()
                 } else {
-                    Credentials::new(Some(self.login.clone()), Some(self.password.clone()))
+                    Credentials::new(Some(String::clone(&self.login)), Some(String::clone(&self.password)))
                 },
             },
             Mode::Edit { id, .. } => Command::UpdateAccount {
@@ -472,13 +474,14 @@ fn secret_field(
                 .desired_width(width),
         );
         enter_pressed = submitted(ui, &field);
+        widgets::forget_typed(ui, &field);
         if saved
             && ui
                 .checkbox(clear, RichText::new("стереть").size(12.0).color(theme::TEXT_MUTED))
                 .changed()
             && *clear
         {
-            value.clear();
+            value.zeroize();
         }
     });
     enter_pressed
@@ -537,7 +540,7 @@ mod tests {
     fn secret_change_rules() {
         assert!(matches!(secret_change("", false), SecretChange::Keep));
         assert!(matches!(secret_change("x", true), SecretChange::Clear));
-        assert!(matches!(secret_change(" p ", false), SecretChange::Set(p) if p == " p "));
+        assert!(matches!(&secret_change(" p ", false), SecretChange::Set(p) if p == " p "));
     }
 
     #[test]
@@ -560,8 +563,8 @@ mod tests {
     fn submit_builds_commands() {
         let mut form = AccountForm::add(Region::Ru);
         form.riot_id = "  Имя#RU1 ".into();
-        form.login = " login ".into();
-        form.password = " pass ".into();
+        form.login.push_str(" login ");
+        form.password.push_str(" pass ");
         form.tags[1].1 = true; // smurf
         let Some(Command::AddAccount { input, credentials }) = form.submit() else {
             panic!("ожидалась команда AddAccount");

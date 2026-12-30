@@ -56,7 +56,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         None => me,
     };
     let started = Instant::now();
-    let snapshot = lcu.fetch_by_riot_id(&target, region).await?;
+    let snapshot = lcu.fetch_by_riot_id(&target, region, None).await?;
     println!("\nИгрок:     {}", snapshot.riot_id);
     println!("Уровень:   {}", snapshot.summoner_level);
     println!("Иконка:    {}", snapshot.profile_icon_id);

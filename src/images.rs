@@ -9,14 +9,14 @@
 //! (Windows: `%LOCALAPPDATA%\lol-account-manager\images`). API-ключ туда не уходит:
 //! это обычные публичные файлы.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
-use reqwest::StatusCode;
-use tokio::sync::{OnceCell, Semaphore};
+use reqwest::{Response, StatusCode};
+use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 
 use crate::draft::Champion;
@@ -49,6 +49,16 @@ const CHAMPION_ICON_SIZE: u32 = 64;
 
 /// Сколько картинок скачивается одновременно.
 const PARALLEL_DOWNLOADS: usize = 4;
+
+/// Сколько верим загруженному списку чемпионов и версиям Data Dragon. Программа в трее работает
+/// неделями, а за это время выходят новые чемпионы и предметы.
+const FRESH_FOR: Duration = Duration::from_secs(6 * 3600);
+/// Сети не было, и список чемпионов взят с диска, — новый пробуем загрузить гораздо раньше.
+const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// Иконки предмета, который убрали из игры, в новых версиях Data Dragon уже нет. Ищем её на
+/// столько версий назад (версия — это патч, за год их двадцать с лишним).
+const ITEM_VERSIONS_BACK: [usize; 7] = [0, 2, 5, 9, 14, 20, 28];
 
 /// Арт образа в сетке вкладки «Обои» — ~200 px (400 px на экране с масштабом 200%).
 /// Оригинал 1280×720 уменьшаем до 400×225 и храним в кэше JPG-файлом (~25 КБ).
@@ -155,19 +165,62 @@ pub fn default_cache_dir() -> PathBuf {
     }
 }
 
+/// Загруженное из сети и до какого момента оно свежее.
+struct Aging<T> {
+    value: Arc<T>,
+    until: Instant,
+}
+
+impl<T> Aging<T> {
+    fn new(value: T, fresh_for: Duration) -> Self {
+        Self { value: Arc::new(value), until: Instant::now() + fresh_for }
+    }
+}
+
+/// Ячейка для такого значения. Замок tokio можно держать, пока ждёшь сеть: остальные дождутся
+/// этой же загрузки, а не начнут свою.
+type Slot<T> = Arc<tokio::sync::Mutex<Option<Aging<T>>>>;
+
+/// Значение из ячейки. Пустую заполняем (не вышло — следующий попробует снова). Устаревшее
+/// отдаём сразу, а новое загружаем в фоне: ждать ради него сеть незачем.
+async fn fresh<T, F>(slot: &Slot<T>, load: impl FnOnce() -> F) -> AppResult<Arc<T>>
+where
+    T: Send + Sync + 'static,
+    F: Future<Output = AppResult<Aging<T>>> + Send + 'static,
+{
+    let mut known = slot.lock().await;
+    let Some(old) = known.as_mut() else {
+        let loaded = load().await?;
+        let value = Arc::clone(&loaded.value);
+        *known = Some(loaded);
+        return Ok(value);
+    };
+    let value = Arc::clone(&old.value);
+    if Instant::now() >= old.until {
+        old.until = Instant::now() + RETRY_AFTER; // пока идёт эта загрузка, вторую не начинаем
+        let (slot, loading) = (Arc::clone(slot), load());
+        tokio::spawn(async move {
+            if let Ok(loaded) = loading.await {
+                *slot.lock().await = Some(loaded);
+            }
+        });
+    }
+    Ok(value)
+}
+
 /// Скачивание и кэш картинок. Клонирование дешёвое: внутри указатели.
 #[derive(Clone)]
 pub struct ImageCache {
     dir: PathBuf,
     http: reqwest::Client,
-    /// Нужен только для версии Data Dragon (без ключа).
+    /// Нужен только для версий Data Dragon (без ключа).
     riot: RiotClient,
-    /// Версию Data Dragon узнаём один раз за запуск. `OnceCell` из tokio —
-    /// ячейка, которую можно заполнить асинхронно; если запрос не удался,
-    /// она остаётся пустой и следующая картинка попробует снова.
-    ddragon_version: Arc<OnceCell<String>>,
-    /// Список чемпионов — тоже один раз за запуск (см. [`Self::champion_names`]).
-    champions: Arc<OnceCell<ChampionList>>,
+    /// Версии Data Dragon, новые первыми.
+    versions: Slot<Vec<String>>,
+    /// Список чемпионов (см. [`Self::champion_names`]).
+    champions: Slot<ChampionList>,
+    /// Предметы, чьих иконок нет ни в одной из версий, где мы искали: первый адрес каждого.
+    missing_items: Arc<Mutex<HashSet<String>>>,
     /// Адреса артов образов по id — заполняются, когда загрузился каталог «Обоев».
     skin_urls: Arc<RwLock<HashMap<i64, String>>>,
     slots: Arc<Semaphore>,
@@ -185,8 +238,9 @@ impl ImageCache {
             dir,
             http,
             riot,
-            ddragon_version: Arc::default(),
+            versions: Arc::default(),
             champions: Arc::default(),
+            missing_items: Arc::default(),
             skin_urls: Arc::default(),
             slots: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
         })
@@ -216,13 +270,13 @@ impl ImageCache {
         Ok(self.champion_list().await?.champions.clone())
     }
 
-    /// Свежий список берём из сети (появляются новые чемпионы) и кладём копию на диск; без
-    /// сети — читаем копию.
-    async fn champion_list(&self) -> AppResult<&ChampionList> {
-        self.champions.get_or_try_init(|| self.load_champions()).await
+    async fn champion_list(&self) -> AppResult<Arc<ChampionList>> {
+        fresh(&self.champions, || self.clone().load_champions()).await
     }
 
-    async fn load_champions(&self) -> AppResult<ChampionList> {
+    /// Свежий список берём из сети (появляются новые чемпионы) и кладём копию на диск; без
+    /// сети — читаем копию.
+    async fn load_champions(self) -> AppResult<Aging<ChampionList>> {
         let path = self.dir.join(CHAMPIONS_FILE);
         let downloaded = async {
             let bytes = self.http.get(CHAMPIONS_URL).send().await?.error_for_status()?.bytes().await?;
@@ -238,13 +292,44 @@ impl ImageCache {
         }
         .await;
         match downloaded {
-            Ok(list) => Ok(list),
+            Ok(list) => Ok(Aging::new(list, FRESH_FOR)),
             Err(e) => {
                 debug!(error = %e, "список чемпионов не скачался — берём копию с диска");
                 let bytes = tokio::fs::read(&path).await.map_err(|_| e)?;
-                parse_champions(&bytes)
+                Ok(Aging::new(parse_champions(&bytes)?, RETRY_AFTER))
             }
         }
+    }
+
+    /// Где искать иконку предмета: сначала в новой версии Data Dragon, потом в прежних.
+    async fn item_urls(&self, id: i32) -> AppResult<Vec<String>> {
+        let versions = fresh(&self.versions, || {
+            let riot = self.riot.clone();
+            async move { Ok(Aging::new(riot.ddragon_versions().await?, FRESH_FOR)) }
+        })
+        .await?;
+        Ok(ITEM_VERSIONS_BACK
+            .iter()
+            .filter_map(|back| versions.get(*back))
+            .map(|version| ImageKey::Item(id).url(Some(version)))
+            .collect())
+    }
+
+    /// Первый адрес, по которому картинка есть. Чего нет, на то CommunityDragon отвечает 404, а
+    /// Data Dragon — 403.
+    async fn first_found(&self, urls: &[String]) -> AppResult<Option<Response>> {
+        for url in urls {
+            debug!(%url, "скачиваем картинку");
+            let response = self.http.get(url).send().await?;
+            if !matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) {
+                return Ok(Some(response));
+            }
+        }
+        Ok(None)
+    }
+
+    fn missing_items(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.missing_items.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Байты картинки (PNG, у артов образов — JPG): из кэша, а если там нет —
@@ -261,22 +346,22 @@ impl ImageCache {
 
         // 2. Скачать. Пропуск семафора держим до конца функции (`_slot`).
         let _slot = self.slots.acquire().await.ok();
-        let url = match key {
-            ImageKey::Item(_) => {
-                let version = self
-                    .ddragon_version
-                    .get_or_try_init(|| self.riot.ddragon_latest_version())
-                    .await?;
-                key.url(Some(version))
-            }
-            ImageKey::Emblem(_) | ImageKey::Champion(_) => key.url(None),
-            ImageKey::SkinThumb(id) | ImageKey::SkinSplash(id) => self.skin_url(id)?,
+        let urls = match key {
+            ImageKey::Item(id) => self.item_urls(id).await?,
+            ImageKey::Emblem(_) | ImageKey::Champion(_) => vec![key.url(None)],
+            ImageKey::SkinThumb(id) | ImageKey::SkinSplash(id) => vec![self.skin_url(id)?],
         };
-        debug!(%url, "скачиваем картинку");
-        let response = self.http.get(&url).send().await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Err(AppError::Image("её нет на сервере".into()));
+        let missing = || AppError::Image("её нет на сервере".into());
+        // Окно просит картинку раз в минуту. Искали и не нашли — до новой версии не ищем.
+        if urls.first().is_some_and(|url| self.missing_items().contains(url)) {
+            return Err(missing());
         }
+        let Some(response) = self.first_found(&urls).await? else {
+            if matches!(key, ImageKey::Item(_)) {
+                self.missing_items().extend(urls.into_iter().take(1));
+            }
+            return Err(missing());
+        };
         let bytes = response.error_for_status()?.bytes().await?;
         if bytes.len() > MAX_DOWNLOAD || !key.looks_valid(&bytes) {
             return Err(AppError::Image("сервер прислал не картинку".into()));
@@ -482,6 +567,27 @@ mod tests {
         assert!(ImageKey::Champion(42).url(None).ends_with("/v1/champion-icons/42.png"));
     }
 
+    /// Устаревшее значение отдаём сразу, а новое подгружается в фоне. Не загрузилось — остаётся
+    /// прежнее.
+    #[tokio::test]
+    async fn stale_values_are_refreshed_in_the_background() {
+        let slot: Slot<u32> = Arc::default();
+        let loaded = |value| async move { Ok(Aging::new(value, FRESH_FOR)) };
+        let failed = || async { Err(AppError::Image("нет сети".into())) };
+        assert!(fresh(&slot, failed).await.is_err());
+        assert_eq!(*fresh(&slot, || loaded(1)).await.unwrap(), 1, "после неудачи пробуем снова");
+        assert_eq!(*fresh(&slot, || loaded(2)).await.unwrap(), 1, "свежее не перезагружаем");
+
+        let expire = async || slot.lock().await.as_mut().unwrap().until = Instant::now();
+        expire().await;
+        assert_eq!(*fresh(&slot, failed).await.unwrap(), 1);
+        tokio::task::yield_now().await;
+        expire().await;
+        assert_eq!(*fresh(&slot, || loaded(3)).await.unwrap(), 1);
+        tokio::task::yield_now().await;
+        assert_eq!(*fresh(&slot, || loaded(4)).await.unwrap(), 3);
+    }
+
     #[test]
     fn parses_champions() {
         let json = r#"[{"id": -1, "name": "Нет", "alias": "None"},
@@ -576,7 +682,8 @@ mod tests {
     async fn downloads_icon_and_emblem_live() {
         let dir = std::env::temp_dir().join(format!("lolam-images-{}", uuid::Uuid::new_v4().simple()));
         let cache = ImageCache::new(dir.clone(), RiotClient::new().unwrap()).unwrap();
-        for key in [ImageKey::Item(3031), ImageKey::Emblem(Some(Tier::Gold)), ImageKey::Emblem(None)] {
+        // 3097 из игры убрали: его иконка есть только в прежних версиях Data Dragon.
+        for key in [ImageKey::Item(3031), ImageKey::Item(3097), ImageKey::Emblem(Some(Tier::Gold)), ImageKey::Emblem(None)] {
             let bytes = cache.load(key).await.unwrap();
             assert!(bytes.0.starts_with(PNG_SIGNATURE), "{key:?}");
             assert!(dir.join(key.file_name()).is_file(), "{key:?} в кэше");

@@ -24,10 +24,11 @@ pub fn is_supported() -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use std::sync::mpsc::{self, Receiver};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Mutex, Once, PoisonError};
 
     use eframe::egui;
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
     use super::TrayAction;
@@ -40,6 +41,55 @@ mod imp {
         /// Пока это значение живо, значок виден. Удалили (drop) — значок исчез.
         _icon: TrayIcon,
         actions: Receiver<TrayAction>,
+    }
+
+    /// Кому сообщать о нажатиях: канал и пункты меню нынешнего значка.
+    struct Listener {
+        show: MenuId,
+        quit: MenuId,
+        actions: Sender<TrayAction>,
+        ctx: egui::Context,
+    }
+
+    /// Обработчики событий `tray-icon` принимает только один раз за время работы программы, а
+    /// значок можно выключить и включить снова. Поэтому обработчики — общие, а слушатель меняется.
+    static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
+    static HANDLERS: Once = Once::new();
+
+    /// Сообщить нынешнему значку и разбудить окно, даже если оно спрятано.
+    fn tell(action: impl FnOnce(&Listener) -> Option<TrayAction>) {
+        let listener = LISTENER.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(listener) = listener.as_ref()
+            && let Some(action) = action(listener)
+        {
+            let _ = listener.actions.send(action);
+            listener.ctx.request_repaint();
+        }
+    }
+
+    fn install_handlers() {
+        MenuEvent::set_event_handler(Some(|event: MenuEvent| {
+            tell(|listener| {
+                if event.id == listener.show {
+                    Some(TrayAction::Show)
+                } else if event.id == listener.quit {
+                    Some(TrayAction::Quit)
+                } else {
+                    None
+                }
+            });
+        }));
+        TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
+            // Отпустили левую кнопку на значке.
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                tell(|_| Some(TrayAction::Show));
+            }
+        }));
     }
 
     fn tray_error(e: impl std::fmt::Display) -> AppError {
@@ -63,7 +113,6 @@ mod imp {
             let menu = Menu::new();
             menu.append_items(&[&show, &PredefinedMenuItem::separator(), &quit])
                 .map_err(tray_error)?;
-            let (show_id, quit_id) = (show.id().clone(), quit.id().clone());
 
             let tray = TrayIconBuilder::new()
                 .with_tooltip("LoL Account Manager")
@@ -75,31 +124,10 @@ mod imp {
                 .map_err(tray_error)?;
 
             // Канал: обработчики событий кладут действия, приложение их забирает.
-            let (tx, actions) = mpsc::channel();
-            let (menu_tx, menu_ctx) = (tx.clone(), ctx.clone());
-            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-                let action = if event.id == show_id {
-                    TrayAction::Show
-                } else if event.id == quit_id {
-                    TrayAction::Quit
-                } else {
-                    return;
-                };
-                let _ = menu_tx.send(action);
-                menu_ctx.request_repaint(); // разбудить окно, даже если оно спрятано
-            }));
-            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-                // Отпустили левую кнопку на значке.
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = event
-                {
-                    let _ = tx.send(TrayAction::Show);
-                    ctx.request_repaint();
-                }
-            }));
+            let (sender, actions) = mpsc::channel();
+            let listener = Listener { show: show.id().clone(), quit: quit.id().clone(), actions: sender, ctx };
+            *LISTENER.lock().unwrap_or_else(PoisonError::into_inner) = Some(listener);
+            HANDLERS.call_once(install_handlers);
             Ok(Self { _icon: tray, actions })
         }
 

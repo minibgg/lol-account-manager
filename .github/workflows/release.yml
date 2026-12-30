@@ -2,7 +2,8 @@
 #
 # Когда запускается:
 #   • сам — когда в GitHub приходит тег вида v1.0.0 (git push origin v1.0.0):
-#     прогоняет тесты, собирает программу и установщик и публикует их в Releases;
+#     прогоняет тесты, собирает программу и установщик и публикует их в Releases —
+#     но только если прошла и обычная проверка (тесты и clippy, ci.yml);
 #   • вручную — вкладка Actions → Release → Run workflow: всё то же самое, но
 #     БЕЗ публикации — готовые файлы появятся внизу страницы запуска (Artifacts).
 #     Удобно, чтобы проверить сборку, не выпуская версию;
@@ -13,6 +14,9 @@
 #
 # Версия в Cargo.toml должна совпадать с тегом (тег v1.2.3 ↔ version = "1.2.3"),
 # иначе сборка сразу остановится и напишет, что поправить.
+#
+# Чужие действия (uses) закреплены на точных коммитах: тег вроде v7 их автор может
+# передвинуть, коммит — нет. Обновлять — вместе с номером версии в комментарии рядом.
 
 name: Release
 
@@ -28,14 +32,21 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
-# Право создавать релиз и загружать в него файлы (токен выдаётся только на время запуска).
+# Сборке хватает чтения. Право создавать релиз есть только у задания publish, а в нём
+# не запускаются ни чужие библиотеки, ни их сборочные скрипты.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Та же проверка, что и на каждый пуш в master: красная — версия не выйдет.
+  check:
+    name: Проверка
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/ci.yml
+
   windows:
     name: Сборка под Windows
     runs-on: windows-latest
@@ -43,10 +54,15 @@ jobs:
     defaults:
       run:
         shell: pwsh
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      changes: ${{ steps.changes.outputs.changes }}
 
     steps:
       - name: Скачать код
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Установить Rust (stable)
         run: |
@@ -57,7 +73,7 @@ jobs:
       # Кэш собранных библиотек: без него выпуск — минут двадцать. Сохраняется только из
       # master (см. начало файла), а теги и ручные запуски его берут.
       - name: Кэш сборки
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release
           save-if: ${{ github.ref == 'refs/heads/master' }}
@@ -83,6 +99,7 @@ jobs:
       # Что нового — раздел «## X.Y.Z» из CHANGELOG.md, он идёт в начало описания релиза.
       # Нет раздела — выпуск останавливается сразу, ещё до долгой сборки.
       - name: Что нового
+        id: changes
         if: github.ref_type == 'tag'
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -96,7 +113,8 @@ jobs:
             exit 1
           }
           $changes = $match.Groups[1].Value.Trim()
-          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'changes.md') -Encoding utf8 -Value $changes
+          # Несколько строк передаются заданию publish так: имя<<граница, текст, граница.
+          "changes<<END_OF_CHANGES`n$changes`nEND_OF_CHANGES" >> $env:GITHUB_OUTPUT
           $changes
 
       # Те же быстрые тесты, что и `cargo test` локально (без сети и хранилища паролей).
@@ -193,22 +211,42 @@ jobs:
             Set-Content dist\SHA256SUMS.txt -Encoding ascii
           Get-ChildItem dist | Format-Table Name, Length
 
-      # Ручной запуск: файлы прикрепляются к странице запуска (раздел Artifacts), релиз не создаётся.
+      # Файлы прикрепляются к странице запуска (раздел Artifacts). Для тега их дальше берёт
+      # задание publish; при ручном запуске на этом всё — релиз не создаётся.
       - name: Прикрепить файлы к запуску
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: LoL-Account-Manager-${{ steps.version.outputs.version }}
           path: dist/
           if-no-files-found: error
 
+  publish:
+    name: Публикация
+    if: github.ref_type == 'tag'
+    needs: [check, windows]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Взять собранные файлы
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: LoL-Account-Manager-${{ needs.windows.outputs.version }}
+          path: dist
+
       - name: Опубликовать релиз
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.windows.outputs.version }}
+          CHANGES: ${{ needs.windows.outputs.changes }}
         run: |
           # Код возврата gh проверяем сами, а не через исключения PowerShell.
           $PSNativeCommandUseErrorActionPreference = $false
@@ -232,9 +270,8 @@ jobs:
           > «Система Windows защитила ваш компьютер». Нажмите «Подробнее» → «Выполнить в любом случае».
           '@).Replace('{VERSION}', $env:VERSION)
           # Сверху — что нового в этой версии (из CHANGELOG.md, см. шаг «Что нового»).
-          $changes = Get-Content (Join-Path $env:RUNNER_TEMP 'changes.md') -Raw -Encoding utf8
           $download = Get-Content $notes -Raw -Encoding utf8
-          Set-Content -Path $notes -Encoding utf8 -Value ("## Что нового`n`n" + $changes.Trim() + "`n`n" + $download)
+          Set-Content -Path $notes -Encoding utf8 -Value ("## Что нового`n`n" + $env:CHANGES.Trim() + "`n`n" + $download)
 
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {

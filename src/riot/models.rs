@@ -5,7 +5,7 @@
 //! - доменные типы (`Tier`, `RankedStats`, ...) — удобные для приложения: с порядком
 //!   для сортировки, русскими названиями, винрейтом.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -201,7 +201,7 @@ impl RankedStats {
     /// Винрейт в процентах; `None`, если игр не было или поражения неизвестны.
     pub fn winrate(&self) -> Option<f32> {
         let games = self.games()?;
-        (games > 0).then(|| self.wins as f32 * 100.0 / games as f32)
+        (games > 0).then_some(self.wins as f32 * 100.0 / games as f32)
     }
 
     /// «Золото II» или «Мастер».
@@ -295,6 +295,14 @@ pub const API_NEW_MATCHES_PER_REFRESH: usize = 10;
 /// (без урона, золота, предметов) загружаем заново, а не берём из кэша.
 pub const MATCH_STATS_VERSION: u8 = 1;
 
+/// Версия набора данных в [`MatchDetails`]: 1 — есть предмет из ячейки роли (ботинки стрелка).
+/// Записи с меньшей версией показываем сразу, а полные загружаем заново (см. `backend::load_match`).
+pub const MATCH_DETAILS_VERSION: u8 = 1;
+
+/// С этого дня (8 января 2026, начало сезона) у роли есть своя ячейка предмета. До неё ботинки
+/// лежали среди остальных предметов.
+const ROLE_ITEMS_SINCE: i64 = 1_767_830_400;
+
 /// Показатели одного игрока в одной игре — и для сводки на строке аккаунта,
 /// и для подробностей по всем десяти игрокам.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +325,9 @@ pub struct PlayerStats {
     pub vision: u32,
     /// Предметы: 6 слотов и тринкет; 0 — пустой слот.
     pub items: Vec<i32>,
+    /// Предмет из отдельной ячейки роли (см. [`role_item`]); 0 — её нет, она пуста или
+    /// запись старая.
+    pub role_item: i32,
     /// Лучшая серия убийств подряд: 2 — двойное … 5 — пентакилл.
     pub largest_multi_kill: u32,
     /// Позиция: «top», «jungle», «middle», «bottom», «utility» (как в `lobby::Position`).
@@ -324,7 +335,56 @@ pub struct PlayerStats {
     pub position: String,
 }
 
+/// Роли в том порядке, в каком игроки команды стоят в ответах клиента League и Riot API.
+pub const TEAM_ROLES: [&str; 5] = ["top", "jungle", "middle", "bottom", "utility"];
+
+/// Режимы, где роли раздаёт сам подбор игроков. Место игрока в команде там и есть его роль:
+/// на 3100 командах из архива так вышло в 99,9 % случаев.
+pub fn has_assigned_roles(queue_id: i32) -> bool {
+    matches!(queue_id, 400 | 420 | 440 | 700 | 701 | 710)
+}
+
+/// Режимы, где игроки расходятся по линиям. В остальных (ARAM, Арена…) ролей нет, что бы ни
+/// написал клиент.
+pub fn has_lanes(queue_id: i32) -> bool {
+    has_assigned_roles(queue_id) || matches!(queue_id, 430 | 480 | 490)
+}
+
+/// Роль по месту в команде (с нуля). `None` — в этом режиме место о роли не говорит.
+///
+/// Роль есть в ответах и отдельным полем, но клиент League угадывает её по ходу игры и с ноября
+/// 2026-го часто ошибается: топ у него «JUNGLE», а у стрелка линии нет вовсе.
+pub fn role_by_place(queue_id: i32, place: usize) -> Option<&'static str> {
+    TEAM_ROLES.get(place).copied().filter(|_| has_assigned_roles(queue_id))
+}
+
+/// Предмет из ячейки роли: у стрелка там ботинки, у поддержки — контрольный тотем. У остальных
+/// в ней отметка о задании роли (1200–1299): это не предмет, в магазине его нет.
+pub fn role_item(id: i32) -> i32 {
+    if matches!(id, 1200..=1299) { 0 } else { id.max(0) }
+}
+
 impl PlayerStats {
+    /// Все предметы, включая ячейку роли (она — перед тринкетом); 0 — пустой слот.
+    pub fn all_items(&self) -> Vec<i32> {
+        let mut items = self.items.clone();
+        if self.role_item > 0 {
+            items.insert(items.len().min(6), self.role_item);
+        }
+        items
+    }
+
+    /// Дописывает название чемпиона, если его не было. `true` — дописали.
+    pub fn name_champion(&mut self, names: &HashMap<i32, String>) -> bool {
+        match names.get(&self.champion_id) {
+            Some(name) if self.champion.is_empty() => {
+                self.champion.clone_from(name);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// «15/11/9».
     pub fn kda(&self) -> String {
         format!("{}/{}/{}", self.kills, self.deaths, self.assists)
@@ -418,6 +478,9 @@ pub struct MatchDetails {
     pub played_at: i64,
     pub duration_secs: u32,
     pub remake: bool,
+    /// См. [`MATCH_DETAILS_VERSION`]; у записей, сохранённых до появления версии, — 0.
+    #[serde(default)]
+    pub version: u8,
     /// Своя команда первой.
     pub teams: Vec<TeamDetails>,
 }
@@ -439,6 +502,28 @@ impl TeamDetails {
     /// Есть ли в команде игрок, для которого открыли подробности.
     pub fn is_mine(&self) -> bool {
         self.players.iter().any(|p| p.is_me)
+    }
+
+    /// Все пять ролей названы, и ни одна не повторяется.
+    fn has_all_roles(&self) -> bool {
+        TEAM_ROLES.iter().all(|role| self.players.iter().any(|p| p.stats.position == *role))
+    }
+
+    /// Роли по местам в команде (см. [`role_by_place`]). `true` — что-то поменялось.
+    fn set_roles_by_place(&mut self, queue_id: i32) -> bool {
+        if self.players.len() != TEAM_ROLES.len() {
+            return false;
+        }
+        let mut changed = false;
+        for (place, player) in self.players.iter_mut().enumerate() {
+            if let Some(role) = role_by_place(queue_id, place)
+                && player.stats.position != role
+            {
+                player.stats.position = role.to_string();
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -464,10 +549,74 @@ impl MatchDetails {
         teams_known(self.queue_id, self.teams.len())
     }
 
-    /// Стоит ли заменить этими подробностями старую запись Арены: здесь известны и команды,
-    /// и кто из игроков — мы сами.
+    /// Записи чего-то не хватает, и загрузить игру заново может помочь: это старая запись
+    /// Арены (см. [`teams_known`]) или игра после появления ячейки роли, а предмета из неё нет.
+    pub fn is_outdated(&self) -> bool {
+        let no_role_items =
+            self.version < MATCH_DETAILS_VERSION && has_lanes(self.queue_id) && self.played_at >= ROLE_ITEMS_SINCE;
+        !self.teams_known() || no_role_items
+    }
+
+    /// Стоит ли заменить этими подробностями прежнюю запись: в ней чего-то не хватает, а здесь
+    /// всё на месте — и команды, и кто из игроков мы сами.
     pub fn is_better_than(&self, old: &Self) -> bool {
-        !old.teams_known() && self.teams_known() && self.teams.iter().any(TeamDetails::is_mine)
+        old.is_outdated() && !self.is_outdated() && self.me().is_some()
+    }
+
+    /// Строка игрока, для которого открыли подробности.
+    pub fn me(&self) -> Option<&PlayerLine> {
+        self.teams.iter().flat_map(|t| &t.players).find(|p| p.is_me)
+    }
+
+    /// Отмечает свою строку по нику, если по PUUID её не нашли: он ещё неизвестен или получен
+    /// с прежним API-ключом.
+    pub fn mark_me(&mut self, riot_id: &RiotId) {
+        if self.me().is_some() {
+            return;
+        }
+        let key = |id: &RiotId| id.to_string().to_lowercase();
+        let mine = self.players_mut().find(|p| p.riot_id.as_ref().is_some_and(|id| key(id) == key(riot_id)));
+        if let Some(line) = mine {
+            line.is_me = true;
+        }
+        self.put_my_team_first();
+    }
+
+    /// Роли из ответа клиента League: по местам в команде, а не как он их угадал.
+    pub fn trust_places(&mut self) {
+        for team in &mut self.teams {
+            team.set_roles_by_place(self.queue_id);
+        }
+    }
+
+    /// Роли из ответа Riot API. Он называет их сам и по-настоящему: игрок мог уйти не на свою
+    /// линию. Места нужны, только если назвал не все.
+    pub fn fill_roles(&mut self) {
+        for team in self.teams.iter_mut().filter(|t| !t.has_all_roles()) {
+            team.set_roles_by_place(self.queue_id);
+        }
+    }
+
+    /// Чинит роли в записи архива, сохранённой до 0.6.20: там они такие, как их угадал клиент
+    /// League. `true` — запись изменилась.
+    ///
+    /// Кто дал запись, клиент или Riot API, по ней не видно. В обычной игре с выбором люди чаще
+    /// меняются линиями, поэтому пять разных ролей там не трогаем.
+    pub fn repair_roles(&mut self) -> bool {
+        let mut changed = false;
+        if !has_lanes(self.queue_id) {
+            for player in self.players_mut().filter(|p| !p.stats.position.is_empty()) {
+                player.stats.position.clear();
+                changed = true;
+            }
+            return changed;
+        }
+        for team in &mut self.teams {
+            if self.queue_id != 400 || !team.has_all_roles() {
+                changed |= team.set_roles_by_place(self.queue_id);
+            }
+        }
+        changed
     }
 
     /// Своя команда — первой (порядок остальных не меняется).
@@ -493,12 +642,21 @@ pub fn queue_label(queue_id: i32) -> &'static str {
         480 | 490 => "Быстрая игра",
         450 => "ARAM",
         2400..=2499 => "ARAM: Хаос",
-        700 | 720 => "Clash",
+        700 | 701 => "Clash",
+        720 | 721 => "ARAM Clash",
+        740 | 741 => "URF Clash",
         900 | 1010 | 1900 => "URF",
+        1020 => "Все за одного",
+        1300 => "Штурм нексуса",
+        1400 => "Книга абсолютных умений",
         1750 => "Арена 3×6",
         id if is_arena(id) => "Арена",
+        1810..=1849 => "Нашествие",
+        2000..=2029 => "Обучение",
         2300..=2399 => "Битва",
-        830 | 840 | 850 | 870 | 880 | 890 => "Против ИИ",
+        830..=890 => "Против ИИ",
+        4210..=4269 => "Кошмарные боты",
+        4310 | 4320 => "Classic",
         3140 => "Тренировка",
         id if is_custom(id) => "Своя игра",
         _ => "Другой режим",
@@ -612,6 +770,8 @@ pub struct MatchParticipantDto {
     pub item4: i32,
     pub item5: i32,
     pub item6: i32,
+    /// Ячейка роли (см. [`role_item`]).
+    pub role_bound_item: i32,
     pub win: bool,
     pub game_ended_in_early_surrender: bool,
 }
@@ -652,6 +812,7 @@ impl MatchParticipantDto {
             damage: self.total_damage_dealt_to_champions,
             vision: self.vision_score,
             items: vec![self.item0, self.item1, self.item2, self.item3, self.item4, self.item5, self.item6],
+            role_item: role_item(self.role_bound_item),
             largest_multi_kill: self.largest_multi_kill,
             position: self.team_position.to_lowercase(),
         }
@@ -671,6 +832,11 @@ impl MatchDto {
     /// Итог игры для игрока `puuid`. `None` — его нет среди участников.
     pub fn summary_for(&self, puuid: &str) -> Option<MatchSummary> {
         let me = self.info.participants.iter().find(|p| p.puuid == puuid)?;
+        let mut stats = me.stats();
+        if stats.position.is_empty() {
+            let place = self.info.participants.iter().filter(|p| p.team_id == me.team_id).position(|p| p.puuid == puuid);
+            stats.position = place.and_then(|place| role_by_place(self.info.queue_id, place)).unwrap_or_default().into();
+        }
         Some(MatchSummary {
             id: self.metadata.match_id.clone(),
             win: me.win,
@@ -679,7 +845,7 @@ impl MatchDto {
             played_at: self.info.game_creation / 1000,
             duration_secs: self.duration_secs(),
             stats_version: MATCH_STATS_VERSION,
-            me: me.stats(),
+            me: stats,
         })
     }
 
@@ -741,8 +907,10 @@ impl MatchDto {
             played_at: self.info.game_creation / 1000,
             duration_secs: self.duration_secs(),
             remake: self.info.participants.iter().any(|p| p.game_ended_in_early_surrender),
+            version: MATCH_DETAILS_VERSION,
             teams,
         };
+        details.fill_roles();
         details.put_my_team_first();
         details
     }
@@ -820,6 +988,12 @@ pub enum RestrictionKind {
 }
 
 impl Restriction {
+    /// Действует ли ещё. О снятии ограничения с аккаунта, в который давно не входили, мы не
+    /// знаем, но срок у него есть — по нему и судим.
+    pub fn is_active(&self, now: i64) -> bool {
+        self.games_left > 0 || self.until == 0 || self.until > now
+    }
+
     /// «чат ограничен · ещё 5 игр».
     pub fn label(&self, now: i64) -> String {
         let what = match self.kind {
@@ -887,6 +1061,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restriction_ends_with_its_term() {
+        let limit = |games_left, until| Restriction { kind: RestrictionKind::Chat, games_left, until };
+        assert!(limit(3, 0).is_active(1_000));
+        assert!(limit(0, 1_001).is_active(1_000));
+        assert!(limit(0, 0).is_active(1_000), "срок неизвестен — считаем, что действует");
+        assert!(!limit(0, 1_000).is_active(1_000));
+    }
+
+    #[test]
     fn parses_match_v5() {
         // Форма ответа match-v5 (лишние поля serde пропускает).
         let json = r#"{
@@ -932,6 +1115,9 @@ mod tests {
             (1750, "Арена 3×6"),
             (2400, "ARAM: Хаос"),
             (2300, "Битва"),
+            (700, "Clash"),
+            (721, "ARAM Clash"),
+            (740, "URF Clash"),
             (3140, "Тренировка"),
             (3200, "Своя игра"),
             (0, "Своя игра"),
@@ -1008,6 +1194,107 @@ mod tests {
         assert!(!old.has_full_stats());
         assert_eq!(MatchSummary::game_id("RU_573082534"), Some(573_082_534));
         assert_eq!(MatchSummary::game_id("EUW1_7"), Some(7));
+    }
+
+    /// Запись игры: роли своей команды по местам (первый игрок — мы).
+    fn with_roles(queue_id: i32, roles: &[&str]) -> MatchDetails {
+        let players = roles.iter().enumerate().map(|(i, role)| PlayerLine {
+            riot_id: None,
+            is_me: i == 0,
+            stats: PlayerStats { position: role.to_string(), ..PlayerStats::default() },
+        });
+        MatchDetails {
+            id: "RU_7".into(),
+            queue_id,
+            played_at: ROLE_ITEMS_SINCE,
+            duration_secs: 1800,
+            remake: false,
+            version: 0,
+            teams: vec![TeamDetails { win: true, towers: 0, dragons: 0, barons: 0, players: players.collect() }],
+        }
+    }
+
+    fn roles(details: &MatchDetails) -> Vec<&str> {
+        details.teams[0].players.iter().map(|p| p.stats.position.as_str()).collect()
+    }
+
+    /// В старых записях роли такие, как их угадал клиент League. Чиним их по местам в команде.
+    #[test]
+    fn old_roles_are_repaired_by_place() {
+        // Топ записан лесником, стрелок — без роли.
+        let mut game = with_roles(420, &["jungle", "jungle", "middle", "", "utility"]);
+        assert!(game.repair_roles());
+        assert_eq!(roles(&game), TEAM_ROLES);
+        assert!(!game.repair_roles(), "второй раз чинить нечего");
+        // Пять разных ролей: в ранговой они всё равно по местам, а в обычной игре люди могли
+        // поменяться линиями, и об этом сказал сам Riot.
+        let swapped = ["jungle", "top", "middle", "bottom", "utility"];
+        let mut ranked = with_roles(440, &swapped);
+        assert!(ranked.repair_roles());
+        assert_eq!(roles(&ranked), TEAM_ROLES);
+        let mut normal = with_roles(400, &swapped);
+        assert!(!normal.repair_roles());
+        assert_eq!(roles(&normal), swapped);
+        // Быстрая игра: место о роли не говорит. ARAM: линий нет вовсе.
+        assert!(!with_roles(480, &["bottom", "", "middle", "jungle", "utility"]).repair_roles());
+        let mut aram = with_roles(2400, &["", "middle", "", "", ""]);
+        assert!(aram.repair_roles());
+        assert_eq!(roles(&aram), [""; 5]);
+    }
+
+    /// Своя строка находится и по нику, без учёта регистра.
+    #[test]
+    fn own_line_is_found_by_riot_id() {
+        let mut game = with_roles(420, &["", ""]);
+        let mine = PlayerLine { riot_id: RiotId::parse("Ёжик#RU1").ok(), is_me: false, stats: PlayerStats::default() };
+        game.teams[0].players[0].is_me = false;
+        game.teams.push(TeamDetails { win: false, players: vec![mine], ..game.teams[0].clone() });
+        game.mark_me(&RiotId::parse("Другой#RU1").unwrap());
+        assert_eq!(game.me(), None);
+        game.mark_me(&RiotId::parse("ёжик#ru1").unwrap());
+        assert!(game.teams[0].is_mine() && !game.teams[0].win, "своя команда — первая");
+        game.mark_me(&RiotId::parse("Другой#RU1").unwrap());
+        assert_eq!(game.players_mut().filter(|p| p.is_me).count(), 1);
+    }
+
+    /// Riot API называет роли сам: по местам — только если назвал не все.
+    #[test]
+    fn riot_roles_win_over_places() {
+        let swapped = ["top", "jungle", "middle", "utility", "bottom"];
+        let mut game = with_roles(420, &swapped);
+        game.fill_roles();
+        assert_eq!(roles(&game), swapped);
+        let mut remake = with_roles(420, &["", "", "", "", ""]);
+        remake.fill_roles();
+        assert_eq!(roles(&remake), TEAM_ROLES);
+
+        let json = r#"{"metadata": {"matchId": "RU_8"}, "info": {"queueId": 420, "participants": [
+            {"puuid": "a", "teamId": 100}, {"puuid": "b", "teamId": 200}, {"puuid": "c", "teamId": 100},
+            {"puuid": "me", "teamId": 100}, {"puuid": "d", "teamId": 100, "teamPosition": "TOP"}]}}"#;
+        let game: MatchDto = serde_json::from_str(json).unwrap();
+        assert_eq!(game.summary_for("me").unwrap().me.position, "middle", "роли нет — третье место в своей команде");
+        assert_eq!(game.summary_for("d").unwrap().me.position, "top");
+    }
+
+    /// Ботинки стрелка лежат в ячейке роли. Отметки о заданиях остальных ролей — не предметы.
+    #[test]
+    fn role_item_is_shown_before_the_trinket() {
+        let json = r#"{"item0": 3031, "item5": 3036, "item6": 3363, "roleBoundItem": 3006}"#;
+        let shooter = serde_json::from_str::<MatchParticipantDto>(json).unwrap().stats();
+        assert_eq!(shooter.all_items(), [3031, 0, 0, 0, 0, 3036, 3006, 3363]);
+        let middle = PlayerStats { items: vec![1, 2, 3, 4, 5, 6, 7], role_item: role_item(1206), ..Default::default() };
+        assert_eq!(middle.all_items(), [1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    /// Старую запись после появления ячейки роли стоит загрузить заново, остальные — нет.
+    #[test]
+    fn games_without_role_items_are_outdated() {
+        let old = with_roles(420, &TEAM_ROLES);
+        assert!(old.is_outdated());
+        let fresh = MatchDetails { version: MATCH_DETAILS_VERSION, ..old.clone() };
+        assert!(!fresh.is_outdated() && fresh.is_better_than(&old) && !old.is_better_than(&old));
+        assert!(!MatchDetails { played_at: ROLE_ITEMS_SINCE - 1, ..old.clone() }.is_outdated(), "ячейки ещё не было");
+        assert!(!MatchDetails { queue_id: 450, ..old }.is_outdated(), "в ARAM ролей нет");
     }
 
     /// Арена: своя маленькая команда первой, остальные — по местам, хотя стороны (100 — верхняя

@@ -19,7 +19,7 @@ use super::models::{
     ChatParticipant, ChatParticipants, LcuChampSelectSession, LcuChampionSummary, LcuChatRestriction, LcuClashBracket,
     LcuClashRoster, LcuClashSummary, LcuClashTournament, LcuDraft, LcuHonorProfile, LcuLeaverNotification, LcuLobby,
     LcuRankedRestriction, LcuClashRosterStats, LcuRecommendedPage, LcuRecommendedPositions, LcuScoutingChampions, LcuSkinMinimal, LcuSummonerById,
-    LcuGame, LcuGameflowSession, LcuInventoryItem, LcuMatchHistory, LcuOwnedChampion, LcuRankedStats, LcuRegionLocale, LcuSummoner,
+    LcuGame, LcuGameflowSession, LcuMatchHistory, LcuOwnedChampion, LcuRankedStats, LcuRegionLocale, LcuSummoner,
 };
 use super::riot_client::RiotClientAuth;
 use crate::ban::{self, LoginInfo};
@@ -31,15 +31,15 @@ use crate::riot::{
     RestrictionKind, RiotId,
 };
 
-/// Сколько последних игр смотреть в истории клиента, чтобы найти игры Clash
-/// (см. [`LcuClient::clash_matches`]).
-pub const LCU_CLASH_DEPTH: usize = 100;
+/// Сколько последних игр просить у клиента, когда обычных двадцати мало: ищем игры Clash (см.
+/// [`LcuClient::clash_matches`]) или аккаунт давно не обновлялся.
+pub const LCU_LONG_HISTORY: usize = 100;
 
 /// Сколько ждём ответа клиента.
 const LCU_TIMEOUT: Duration = Duration::from_secs(10);
-/// Сколько ждём [`LCU_CLASH_DEPTH`] игр: клиент сам скачивает их у Riot, и это ~10 с —
+/// Сколько ждём [`LCU_LONG_HISTORY`] игр: клиент сам скачивает их у Riot, и это ~10 с —
 /// с общим пределом запрос часто обрывался перед самым ответом.
-const LCU_CLASH_TIMEOUT: Duration = Duration::from_secs(30);
+const LCU_LONG_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Что сейчас происходит с клиентом League.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,27 +197,28 @@ impl LcuClient {
     /// Последние [`FETCH_MATCHES`] игр игрока (новые первыми). Клиент отдаёт историю
     /// и других игроков своего сервера, не только того, в кого выполнен вход.
     pub async fn recent_matches(&self, puuid: &str) -> AppResult<Vec<MatchSummary>> {
+        Ok(self.history(puuid, FETCH_MATCHES, LCU_TIMEOUT).await?.to_summaries())
+    }
+
+    /// Последние `count` игр одним запросом.
+    ///
+    /// Клиент минут пять помнит ответ вместе с тем, сколько игр в нём просили: короткий запрос
+    /// обрезал бы историю и в самом клиенте. Поэтому меньше [`FETCH_MATCHES`] не просим.
+    async fn history(&self, puuid: &str, count: usize, timeout: Duration) -> AppResult<LcuMatchHistory> {
         let path = format!(
             "/lol-match-history/v1/products/lol/{}/matches?begIndex=0&endIndex={}",
             encode_segment(puuid),
-            FETCH_MATCHES - 1 // endIndex включительно
+            count - 1 // endIndex включительно
         );
-        let history: Option<LcuMatchHistory> = self.get_json(&path).await?;
-        Ok(history.map(|h| h.to_summaries()).unwrap_or_default())
+        Ok(self.get_json_within(&path, timeout).await?.unwrap_or_default())
     }
 
-    /// Игры Clash из истории клиента: среди последних [`LCU_CLASH_DEPTH`] игр — только
+    /// Игры Clash из истории клиента: среди последних [`LCU_LONG_HISTORY`] игр — только
     /// очереди Clash, новые первыми. Проверено 2026-11-22: у ЧУЖИХ игроков клиент отдаёт
     /// историю с опозданием и неполную (сегодняшних игр Clash в ней не было), а 100 игр
     /// грузятся ~10 с — поэтому это запасной путь, когда нет ключа Riot API.
     pub async fn clash_matches(&self, puuid: &str) -> AppResult<Vec<MatchSummary>> {
-        let path = format!(
-            "/lol-match-history/v1/products/lol/{}/matches?begIndex=0&endIndex={}",
-            encode_segment(puuid),
-            LCU_CLASH_DEPTH - 1 // endIndex включительно
-        );
-        let history: Option<LcuMatchHistory> = self.get_json_within(&path, LCU_CLASH_TIMEOUT).await?;
-        let mut games = history.map(|h| h.all_summaries()).unwrap_or_default();
+        let mut games = self.history(puuid, LCU_LONG_HISTORY, LCU_LONG_TIMEOUT).await?.all_summaries();
         games.retain(|g| crate::clash::CLASH_QUEUES.contains(&g.queue_id));
         Ok(games)
     }
@@ -231,9 +232,16 @@ impl LcuClient {
 
     /// Новый аккаунт: Riot ID → профиль, ранги и последние игры.
     /// `region` — сервер аккаунта; вызывающий код проверяет, что он совпадает с сервером клиента.
-    pub async fn fetch_by_riot_id(&self, id: &RiotId, region: Region) -> AppResult<AccountSnapshot> {
+    /// `old_level` — уровень аккаунта при прошлом обновлении, если оно было давно (см.
+    /// [`Self::games_since`]).
+    pub async fn fetch_by_riot_id(
+        &self,
+        id: &RiotId,
+        region: Region,
+        old_level: Option<i64>,
+    ) -> AppResult<AccountSnapshot> {
         let summoner = self.summoner_by_riot_id(id).await?;
-        self.snapshot(summoner, id, region).await
+        self.snapshot(summoner, id, region, old_level).await
     }
 
     /// Известный аккаунт по PUUID клиента.
@@ -242,9 +250,22 @@ impl LcuClient {
         puuid: &str,
         current_id: &RiotId,
         region: Region,
+        old_level: Option<i64>,
     ) -> AppResult<AccountSnapshot> {
         let summoner = self.summoner_by_puuid(puuid).await?;
-        self.snapshot(summoner, current_id, region).await
+        self.snapshot(summoner, current_id, region, old_level).await
+    }
+
+    /// Игры для обновления аккаунта. Уровень с давнего обновления вырос — игр могло набраться
+    /// больше двадцати: берём с запасом, чтобы в архиве не осталось дыры.
+    async fn games_since(&self, summoner: &LcuSummoner, old_level: Option<i64>) -> AppResult<Vec<MatchSummary>> {
+        if old_level.is_some_and(|level| summoner.summoner_level > level) {
+            match self.history(&summoner.puuid, LCU_LONG_HISTORY, LCU_LONG_TIMEOUT).await {
+                Ok(history) => return Ok(history.all_summaries()),
+                Err(e) => debug!(error = %e, "длинная история игр не загрузилась — берём обычную"),
+            }
+        }
+        self.recent_matches(&summoner.puuid).await
     }
 
     async fn snapshot(
@@ -252,10 +273,11 @@ impl LcuClient {
         summoner: LcuSummoner,
         fallback_id: &RiotId,
         region: Region,
+        old_level: Option<i64>,
     ) -> AppResult<AccountSnapshot> {
         let ranked = self.ranked_by_puuid(&summoner.puuid).await?;
         // Игры — дополнение к рангам: не загрузились — ранги всё равно сохраним.
-        let matches = match self.recent_matches(&summoner.puuid).await {
+        let matches = match self.games_since(&summoner, old_level).await {
             Ok(matches) => Some(matches),
             Err(e) => {
                 warn!(error = %e, "последние игры не загрузились (клиент League)");
@@ -323,20 +345,16 @@ impl LcuClient {
             .collect();
         champion_list.sort_by(|a, b| a.name.cmp(&b.name));
 
-        // Образы с названиями — по номеру призывателя; если не вышло, хотя бы их число.
+        // Образы с названиями — по номеру призывателя. В ответе все образы игры, свои и чужие:
+        // пустой список значит, что клиент ещё не собрал его (бывает сразу после входа). Тогда
+        // инвентарь не готов: сохранённый в прошлый раз лучше, чем «0 образов».
         let summoner_id = self.current_summoner().await?.summoner_id;
-        let skins: Option<Vec<LcuSkinMinimal>> = if summoner_id > 0 {
-            self.get_json(&format!("/lol-champions/v1/inventories/{summoner_id}/skins-minimal"))
-                .await
-                .unwrap_or_else(|e| {
-                    debug!(error = %e, "образы с названиями не загрузились");
-                    None
-                })
-        } else {
-            None
-        };
+        let skins: Vec<LcuSkinMinimal> = self
+            .get_json(&format!("/lol-champions/v1/inventories/{summoner_id}/skins-minimal"))
+            .await?
+            .filter(|list: &Vec<LcuSkinMinimal>| !list.is_empty())
+            .ok_or(AppError::LcuNotReady)?;
         let skin_list: Vec<OwnedSkin> = skins
-            .unwrap_or_default()
             .into_iter()
             // Образы копий чемпионов для особых режимов (championId от 10 000) — тоже копии.
             .filter(|s| s.ownership.owned && !s.is_base && s.id > 0 && s.champion_id < 10_000)
@@ -346,19 +364,10 @@ impl LcuClient {
                 name: s.name,
             })
             .collect();
-        let skin_count = if skin_list.is_empty() {
-            let items: Vec<LcuInventoryItem> = self
-                .get_json("/lol-inventory/v2/inventory/CHAMPION_SKIN")
-                .await?
-                .unwrap_or_default();
-            items.iter().filter(|s| s.owned).count() as u32
-        } else {
-            skin_list.len() as u32
-        };
 
         Ok(Inventory {
             champions: champion_list.len() as u32,
-            skins: skin_count,
+            skins: skin_list.len() as u32,
             blue_essence: self.wallet("lol_blue_essence").await?,
             orange_essence: self.wallet("lol_orange_essence").await?,
             rp: self.wallet("RP").await?,
@@ -366,7 +375,7 @@ impl LcuClient {
             champion_list,
             skin_list,
             honor_level: self.honor_level().await,
-            restrictions: self.restrictions().await,
+            restrictions: self.restrictions(fetched_at).await,
         })
     }
 
@@ -376,18 +385,19 @@ impl LcuClient {
         profile.map(|p| p.honor_level)
     }
 
-    /// Действующие ограничения аккаунта. Когда ограничения нет, клиент отвечает 404
-    /// или нулями — тогда его нет и в списке. Ошибки не мешают остальному инвентарю.
-    async fn restrictions(&self) -> Vec<Restriction> {
+    /// Ограничения аккаунта, которые действуют сейчас (`now`). Когда ограничения нет, клиент
+    /// отвечает 404, нулями или прошедшей датой — тогда его нет и в списке. Ошибки не мешают
+    /// остальному инвентарю.
+    async fn restrictions(&self, now: i64) -> Vec<Restriction> {
         let mut list = Vec::new();
         let chat: Option<LcuChatRestriction> =
             self.get_json("/lol-player-behavior/v1/chat-restriction").await.ok().flatten();
-        if let Some(chat) = chat.filter(|c| c.games_remaining > 0 || c.expiration_millis > 0) {
-            list.push(Restriction {
-                kind: RestrictionKind::Chat,
-                games_left: chat.games_remaining.max(0),
-                until: (chat.expiration_millis / 1000) as i64,
-            });
+        if let Some(chat) = chat {
+            let games_left = chat.games_remaining.max(0);
+            let until = (chat.expiration_millis / 1000) as i64;
+            if games_left > 0 || until > now {
+                list.push(Restriction { kind: RestrictionKind::Chat, games_left, until });
+            }
         }
         let ranked: Option<LcuRankedRestriction> =
             self.get_json("/lol-leaver-buster/v1/ranked-restriction").await.ok().flatten();

@@ -30,12 +30,26 @@ pub fn until(unix_secs: i64, now: i64) -> String {
 
 /// «сб 29 нояб, 18:00» — по местному времени компьютера.
 pub fn local_datetime(unix_secs: i64) -> String {
-    wall_clock(unix_secs + local_offset_secs())
+    wall_clock(to_local(unix_secs))
 }
 
 /// Номер дня по местному времени компьютера: у двух моментов одного дня он совпадает.
 pub fn local_day(unix_secs: i64) -> i64 {
-    (unix_secs + local_offset_secs()).div_euclid(86_400)
+    to_local(unix_secs).div_euclid(86_400)
+}
+
+/// «сегодня», «вчера», «5 дн. назад» — по календарю: вчерашний вечер утром уже «вчера».
+pub fn days_ago(unix_secs: i64, now: i64) -> String {
+    match local_day(now) - local_day(unix_secs) {
+        ..=0 => "сегодня".to_string(),
+        1 => "вчера".to_string(),
+        n => format!("{n} дн. назад"),
+    }
+}
+
+/// Момент → секунды «по стенным часам» этого компьютера.
+fn to_local(unix_secs: i64) -> i64 {
+    unix_secs + local_offset_secs(unix_secs)
 }
 
 const WEEKDAYS: [&str; 7] = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
@@ -81,7 +95,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 /// «01.01.2027 18:20» по местному времени — для поля ввода.
 pub fn date_input(unix_secs: i64) -> String {
-    date_text(unix_secs + local_offset_secs())
+    date_text(to_local(unix_secs))
 }
 
 fn date_text(local: i64) -> String {
@@ -92,7 +106,10 @@ fn date_text(local: i64) -> String {
 
 /// Обратно: «01.01.2027 18:20» или «1.1.2027» (тогда 00:00) → unix-время. `None` — не дата.
 pub fn parse_date_input(text: &str) -> Option<i64> {
-    Some(parse_date(text)? - local_offset_secs())
+    let local = parse_date(text)?;
+    // Сдвиг зависит от самого момента, а его ещё только ищем: сначала берём примерный.
+    let about = local - local_offset_secs(local);
+    Some(local - local_offset_secs(about))
 }
 
 fn parse_date(text: &str) -> Option<i64> {
@@ -111,25 +128,36 @@ fn parse_date(text: &str) -> Option<i64> {
     (civil(days) == (*year, *month, *day)).then_some(days * 86_400 + hour * 3600 + minute * 60)
 }
 
-/// Сдвиг местного времени от UTC в секундах — из настроек часового пояса Windows
-/// (с учётом летнего времени, если оно есть).
+/// Сдвиг местного времени от UTC в этот момент, в секундах, — по часовому поясу Windows. Летом и
+/// зимой он бывает разным, поэтому спрашиваем про нужный момент, а не про нынешний.
 #[cfg(windows)]
-fn local_offset_secs() -> i64 {
-    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-    let mut info = TIME_ZONE_INFORMATION::default();
-    // SAFETY: функция только заполняет переданную ей структуру.
-    let id = unsafe { GetTimeZoneInformation(&mut info) };
-    // Bias — сколько минут прибавить к местному времени, чтобы получить UTC.
-    let bias = match id {
-        1 => info.Bias + info.StandardBias,
-        2 => info.Bias + info.DaylightBias,
-        _ => info.Bias,
+fn local_offset_secs(unix_secs: i64) -> i64 {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+
+    let (year, month, day) = civil(unix_secs.div_euclid(86_400));
+    let secs = unix_secs.rem_euclid(86_400);
+    let utc = SYSTEMTIME {
+        wYear: year as u16,
+        wMonth: month as u16,
+        wDay: day as u16,
+        wHour: (secs / 3600) as u16,
+        wMinute: (secs % 3600 / 60) as u16,
+        wSecond: (secs % 60) as u16,
+        ..Default::default()
     };
-    -i64::from(bias) * 60
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: функция читает `utc` и заполняет `local`; `None` — часовой пояс компьютера.
+    if unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut local) }.is_err() {
+        return 0; // такой даты для Windows нет
+    }
+    let days = days_from_civil(local.wYear.into(), local.wMonth.into(), local.wDay.into());
+    let time = i64::from(local.wHour) * 3600 + i64::from(local.wMinute) * 60 + i64::from(local.wSecond);
+    days * 86_400 + time - unix_secs
 }
 
 #[cfg(not(windows))]
-fn local_offset_secs() -> i64 {
+fn local_offset_secs(_unix_secs: i64) -> i64 {
     0
 }
 
@@ -156,6 +184,26 @@ mod tests {
         for bad in ["", "завтра", "31.02.2027", "00.01.2027", "1.13.2027", "1.1.27", "1.1.2027 24:00", "1.1.2027 5", "1.1.2027 1:2 3"] {
             assert_eq!(parse_date(bad), None, "{bad}");
         }
+    }
+
+    /// Местное время и обратно — и зимой, и летом, в любом часовом поясе.
+    #[test]
+    fn local_time_there_and_back() {
+        for unix in [1_795_888_800, 1_783_000_800, 1_767_225_600, 1_000_000_020] {
+            assert_eq!(parse_date_input(&date_input(unix)), Some(unix));
+            let shift = to_local(unix) - unix;
+            assert!(shift.abs() <= 14 * 3600 && shift % 900 == 0, "странный сдвиг: {shift}");
+        }
+    }
+
+    #[test]
+    fn days_by_the_calendar() {
+        let midnight = parse_date_input("15.01.2027").unwrap();
+        assert_eq!(days_ago(midnight + 60, midnight + 80_000), "сегодня");
+        // Прошло две минуты, но день уже другой.
+        assert_eq!(days_ago(midnight - 60, midnight + 60), "вчера");
+        assert_eq!(days_ago(midnight - 5 * 86_400, midnight + 60), "5 дн. назад");
+        assert_eq!(days_ago(midnight + 60, midnight - 60), "сегодня", "часы перевели назад");
     }
 
     #[test]

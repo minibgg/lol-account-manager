@@ -2,8 +2,8 @@
 //! и сводка игровой сессии.
 //!
 //! Точки истории записывает база (storage/db.rs) при каждом обновлении аккаунта,
-//! если ранг изменился. Здесь — только чистые функции над ними: без базы и egui,
-//! поэтому их легко проверить тестами.
+//! если ранг изменился. Здесь — только чистые функции над ними и над играми из архива:
+//! без базы и egui, поэтому их легко проверить тестами.
 
 use std::collections::HashMap;
 
@@ -18,6 +18,11 @@ pub const HISTORY_DAYS: i64 = 120;
 
 /// Перерыв дольше этого — новая игровая сессия.
 pub const SESSION_GAP: i64 = 3 * 3600;
+/// Ради сессии смотрим не дальше этого: столько без перерывов не играют.
+const SESSION_MAX: i64 = 2 * DAY;
+
+/// На столько часы компьютера могут отставать от часов Riot. Короче ранговая игра не бывает.
+const CLOCK_SLACK: i64 = 10 * 60;
 
 /// «Лестница» (см. [`ladder`]): с этой отметки начинается Мастер.
 pub const APEX_BASE: i32 = Tier::Master as i32 * 400;
@@ -96,6 +101,29 @@ pub struct RankPoint {
     /// Unix-время, секунды.
     pub taken_at: i64,
     pub stats: RankedStats,
+}
+
+/// Ранговая игра из архива: по ним считается сессия и оценивается сгорание ранга (decay.rs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RankedGame {
+    pub queue: Queue,
+    /// Начало и конец, unix-время.
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub win: bool,
+}
+
+impl RankedGame {
+    /// `None` — игра не ранговая или это ремейк: ранг он не меняет.
+    pub fn from_summary(game: &MatchSummary) -> Option<Self> {
+        let queue = Queue::from_queue_id(game.queue_id).filter(|_| !game.remake)?;
+        Some(Self {
+            queue,
+            started_at: game.played_at,
+            ended_at: game.played_at + i64::from(game.duration_secs),
+            win: game.win,
+        })
+    }
 }
 
 /// Ранг одним числом — чтобы рисовать график и считать разницу LP через границы
@@ -383,45 +411,111 @@ pub fn rank_changes(before: &RankedQueues, after: &RankedQueues) -> Vec<RankChan
 
 // ----- Игровая сессия --------------------------------------------------------
 
-/// Игры без долгих перерывов: сколько сыграно и сколько LP получено.
-#[derive(Debug, Clone, PartialEq)]
+/// Итог сессии в одной очереди.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueResult {
+    pub queue: Queue,
+    pub wins: u32,
+    pub losses: u32,
+    /// `None` — LP за эти игры не посчитать: ранга прямо перед ними программа не видела.
+    pub lp: Option<i32>,
+}
+
+/// Ранговые игры без долгих перерывов: сколько сыграно и сколько LP получено.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
-    /// Первое изменение сессии (unix-время).
+    /// Начало первой игры (unix-время).
     pub started_at: i64,
-    /// Очереди, в которых за сессию что-то изменилось.
-    pub queues: Vec<(Queue, Progress)>,
+    /// Очереди, в которых за сессию играли.
+    pub queues: Vec<QueueResult>,
 }
 
 impl Session {
     pub fn wins(&self) -> u32 {
-        self.queues.iter().map(|(_, p)| p.wins).sum()
+        self.queues.iter().map(|q| q.wins).sum()
     }
 
-    /// `None` — где-то поражения неизвестны.
-    pub fn losses(&self) -> Option<u32> {
-        self.queues.iter().map(|(_, p)| p.losses).sum()
+    pub fn losses(&self) -> u32 {
+        self.queues.iter().map(|q| q.losses).sum()
     }
 }
 
-/// Текущая сессия: изменения ранга, между которыми не было перерывов дольше
-/// [`SESSION_GAP`], и последнее — не раньше `SESSION_GAP` назад. После каждой игры
-/// аккаунт обновляется, поэтому точка истории ≈ игра. `history` — по порядку времени.
-pub fn session(history: &[RankPoint], now: i64) -> Option<Session> {
-    let last = history.last()?;
-    if now - last.taken_at > SESSION_GAP {
+/// Текущая сессия: ранговые игры, между которыми не было перерывов дольше [`SESSION_GAP`],
+/// и последняя закончилась не раньше `SESSION_GAP` назад.
+///
+/// `games` — игры из архива, `since` — с какого момента программа следит за аккаунтом: что
+/// было раньше, в сессию не входит. Всё — по порядку времени.
+pub fn session(history: &[RankPoint], games: &[RankedGame], since: i64, now: i64) -> Option<Session> {
+    let games = &games[games.partition_point(|g| g.ended_at < now - SESSION_MAX)..];
+    let mut played = games.to_vec();
+    for queue in Queue::ALL {
+        played.extend(unrecorded(history, games, queue, now - SESSION_MAX));
+    }
+    played.retain(|g| g.ended_at > since);
+    played.sort_by_key(|g| g.ended_at);
+    if now - played.last()?.ended_at > SESSION_GAP {
         return None;
     }
-    // Идём назад, пока перерывы между изменениями короче SESSION_GAP.
-    let mut start = history.len() - 1;
-    while start > 0 && history[start].taken_at - history[start - 1].taken_at <= SESSION_GAP {
+    // Идём назад, пока перерывы между играми короче SESSION_GAP.
+    let mut start = played.len() - 1;
+    while start > 0 && played[start].started_at - played[start - 1].ended_at <= SESSION_GAP {
         start -= 1;
     }
-    let started_at = history[start].taken_at;
-    let queues: Vec<(Queue, Progress)> = Queue::ALL
+    let played = &played[start..];
+    let queues = Queue::ALL
         .into_iter()
-        .filter_map(|queue| Some((queue, progress_since(history, queue, started_at)?)))
+        .filter_map(|queue| {
+            let mine: Vec<&RankedGame> = played.iter().filter(|g| g.queue == queue).collect();
+            let first = mine.first()?;
+            let wins = mine.iter().filter(|g| g.win).count() as u32;
+            let losses = mine.len() as u32 - wins;
+            // LP — от последнего ранга перед первой игрой. Он годится, если с тех пор ранг изменили
+            // ровно эти игры. Если программа была закрыта и до сессии играли ещё, LP не разделить.
+            let lp = [first.ended_at, first.started_at].into_iter().find_map(|since| {
+                let progress = progress_since(history, queue, since)?;
+                (progress.wins == wins && progress.losses == Some(losses)).then_some(progress.lp)
+            });
+            Some(QueueResult { queue, wins, losses, lp })
+        })
         .collect();
-    (!queues.is_empty()).then_some(Session { started_at, queues })
+    Some(Session { started_at: played[0].started_at, queues })
+}
+
+/// Игры, которые видны только по рангу: он после игры уже новый, а в архив она ещё не попала
+/// (свежий список игр клиент League отдаёт не сразу). Время такой игры — когда записан ранг.
+fn unrecorded(history: &[RankPoint], games: &[RankedGame], queue: Queue, since: i64) -> Vec<RankedGame> {
+    let points = of_queue(history, queue);
+    // Точка перед `since` тоже нужна: с ней сравниваем первую после.
+    let points = &points[points.partition_point(|p| p.taken_at < since).saturating_sub(1)..];
+    let mut out = Vec::new();
+    // Сколько побед и поражений уже видели. Riot API может ответить с опозданием, рангом на игру
+    // раньше, — тогда одна и та же игра появилась бы дважды.
+    let mut seen = points.first().map_or((0, 0), |p| (p.stats.wins, p.stats.losses.unwrap_or(0)));
+    for pair in points.windows(2) {
+        let (before, after) = (pair[0], pair[1]);
+        let total = (after.stats.wins, after.stats.losses.unwrap_or(seen.1));
+        if !same_season(&before.stats, &after.stats) {
+            seen = total;
+            continue;
+        }
+        let (wins, losses) = (total.0.saturating_sub(seen.0), total.1.saturating_sub(seen.1));
+        seen = (seen.0.max(total.0), seen.1.max(total.1));
+        // Несколько игр за долгий срок: какие из них недавние, не понять.
+        if wins + losses != 1 && after.taken_at - before.taken_at > SESSION_GAP {
+            continue;
+        }
+        for (win, count) in [(true, wins), (false, losses)] {
+            let recorded = games
+                .iter()
+                .filter(|g| g.queue == queue && g.win == win)
+                .filter(|g| g.ended_at > before.taken_at && g.ended_at <= after.taken_at + CLOCK_SLACK)
+                .count() as u32;
+            let at = after.taken_at;
+            let game = RankedGame { queue, started_at: at, ended_at: at, win };
+            out.extend((recorded..count).map(|_| game));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -703,19 +797,97 @@ mod tests {
             point(Queue::Flex, now - 2 * hour, gold(Division::Four, 10, 3, 3)),
             point(Queue::Solo, now - hour, gold(Division::Two, 52, 11, 11)),
         ];
-        let s = session(&history, now).unwrap();
+        let s = session(&history, &[], 0, now).unwrap();
         assert_eq!(s.started_at, now - 3 * hour);
         // Solo: от точки до сессии (50 LP) до последней (52 LP).
-        assert_eq!(s.queues[0], (Queue::Solo, Progress { lp: 2, wins: 1, losses: Some(1) }));
-        // Flex: до сессии точек нет, а в сессии одна — сравнивать не с чем.
+        assert_eq!(s.queues[0], solo(1, 1, Some(2)));
+        // Flex: точка одна — сравнивать не с чем.
         assert_eq!(s.queues.len(), 1);
-        assert_eq!((s.wins(), s.losses()), (1, Some(1)));
+        assert_eq!((s.wins(), s.losses()), (1, 1));
 
         // Последняя игра давно — сессии нет.
-        assert_eq!(session(&history, now + 4 * hour), None);
+        assert_eq!(session(&history, &[], 0, now + 4 * hour), None);
         // Истории до сессии нет: считаем от первой точки сессии.
-        let fresh = &history[1..];
-        assert_eq!(session(fresh, now).unwrap().queues[0].1.lp, -18);
+        assert_eq!(session(&history[1..], &[], 0, now).unwrap().queues, [solo(0, 1, Some(-18))]);
+    }
+
+    fn solo(wins: u32, losses: u32, lp: Option<i32>) -> QueueResult {
+        QueueResult { queue: Queue::Solo, wins, losses, lp }
+    }
+
+    /// Игра Solo/Duo из архива, которая шла полчаса.
+    fn solo_game(ended_at: i64, win: bool) -> RankedGame {
+        RankedGame { queue: Queue::Solo, started_at: ended_at - 1800, ended_at, win }
+    }
+
+    /// Программа была закрыта: ранг изменился сразу за все игры, но в сессию идут только
+    /// сегодняшние. LP за них отдельно от вчерашних не посчитать.
+    #[test]
+    fn session_counts_only_its_own_games() {
+        let now = 50 * DAY;
+        let hour = 3600;
+        let mut history = vec![
+            point(Queue::Solo, now - 5 * DAY, gold(Division::Two, 50, 10, 10)),
+            point(Queue::Solo, now - 60, gold(Division::One, 20, 14, 12)),
+        ];
+        let mut games: Vec<RankedGame> =
+            [(30, true), (29, true), (28, false), (4, true), (2, true), (1, false)].map(|(h, win)| solo_game(now - h * hour, win)).into();
+        let s = session(&history, &games, 0, now).unwrap();
+        assert_eq!(s.queues, [solo(2, 1, None)]);
+        assert_eq!(s.started_at, now - 4 * hour - 1800);
+        // Следующую игру программа уже видела, но LP первых трёх так и неизвестны.
+        history.push(point(Queue::Solo, now + hour, gold(Division::One, 40, 15, 12)));
+        games.push(solo_game(now + hour - 60, true));
+        assert_eq!(session(&history, &games, 0, now + hour).unwrap().queues, [solo(3, 1, None)]);
+        // Прошло больше трёх часов — новая сессия, и её LP известны.
+        let later = now + 6 * hour;
+        history.push(point(Queue::Solo, later, gold(Division::One, 22, 15, 13)));
+        games.push(solo_game(later - 60, false));
+        assert_eq!(session(&history, &games, 0, later).unwrap().queues, [solo(0, 1, Some(-18))]);
+        // Открыли программу, а играли вчера: сессии нет, хоть ранг и записан только что.
+        assert_eq!(session(&history[..2], &games[..3], 0, now), None);
+    }
+
+    /// Ранг после игры уже новый, а в архиве её ещё нет: считаем по рангу, но не дважды.
+    #[test]
+    fn a_game_is_counted_once() {
+        let now = 50 * DAY;
+        let history = [
+            point(Queue::Solo, now - DAY, gold(Division::Two, 50, 10, 10)),
+            point(Queue::Solo, now - 3_600, gold(Division::Two, 70, 11, 10)),
+        ];
+        let expected = [solo(1, 0, Some(20))];
+        assert_eq!(session(&history, &[], 0, now).unwrap().queues, expected);
+        // Игра появилась в архиве. Часы компьютера чуть отстают — это та же самая игра.
+        for ended_at in [now - 3_660, now - 3_400] {
+            assert_eq!(session(&history, &[solo_game(ended_at, true)], 0, now).unwrap().queues, expected);
+        }
+        // Riot API ответил с опозданием: сначала прежним рангом, потом снова новым.
+        let late = [
+            history.to_vec(),
+            vec![
+                point(Queue::Solo, now - 3_500, gold(Division::Two, 50, 10, 10)),
+                point(Queue::Solo, now - 3_000, gold(Division::Two, 70, 11, 10)),
+            ],
+        ]
+        .concat();
+        assert_eq!(session(&late, &[solo_game(now - 3_660, true)], 0, now).unwrap().queues, expected);
+        // Игра уже в архиве, а ранг ещё прежний: LP покажем, когда он обновится.
+        let games = [solo_game(now - 3_660, true), solo_game(now - 60, true)];
+        assert_eq!(session(&history, &games, 0, now).unwrap().queues, [solo(2, 0, None)]);
+    }
+
+    /// Перерыв — от конца одной игры до начала следующей. Игры до того, как программа увидела
+    /// аккаунт, в сессию не входят.
+    #[test]
+    fn session_breaks_and_first_sight() {
+        let now = 50 * DAY;
+        let first = solo_game(now - SESSION_GAP - 1800, true);
+        let games = [first, solo_game(now, false)];
+        assert_eq!(session(&[], &games, 0, now).unwrap().queues, [solo(1, 1, None)]);
+        assert_eq!(session(&[], &games, first.ended_at, now).unwrap().queues, [solo(0, 1, None)]);
+        let earlier = [solo_game(first.ended_at - 1, true), games[1]];
+        assert_eq!(session(&[], &earlier, 0, now).unwrap().queues, [solo(0, 1, None)]);
     }
 
     /// Калибровка нового сезона сессию не портит: считаются игры после неё.
@@ -728,9 +900,10 @@ mod tests {
             point(Queue::Solo, now - 2 * hour, iron(Division::Four, 0, 1, 0)),
             point(Queue::Solo, now - hour, iron(Division::Three, 10, 2, 0)),
         ];
-        let s = session(&history, now).unwrap();
-        assert_eq!(s.queues, [(Queue::Solo, Progress { lp: 110, wins: 1, losses: Some(0) })]);
-        assert_eq!(s.started_at, now - 2 * hour);
-        assert_eq!(session(&history[..2], now), None, "сыграна только калибровка");
+        assert_eq!(session(&history, &[], 0, now).unwrap().queues, [solo(1, 0, Some(110))]);
+        assert_eq!(session(&history[..2], &[], 0, now), None, "сыграна только калибровка");
+        // Калибровочная игра есть в архиве: она идёт в счёт, но сколько LP дала, неизвестно.
+        let games = [solo_game(now - 2 * hour - 60, true), solo_game(now - hour - 60, true)];
+        assert_eq!(session(&history, &games, 0, now).unwrap().queues, [solo(2, 0, None)]);
     }
 }

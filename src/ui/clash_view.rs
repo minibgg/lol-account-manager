@@ -101,12 +101,12 @@ pub fn show(ui: &mut egui::Ui, state: &ClashState, lobby: &LobbyState, draft: &m
     clicked
 }
 
-/// «клеш  разведка  · раунд 2 · через 12 мин · счёт 1–0».
+/// «clash  разведка  · раунд 2 · через 12 мин · счёт 1–0».
 fn header(ui: &mut egui::Ui, state: &ClashState) {
     let font = theme::mono(12.5);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
-        ui.label(RichText::new("клеш").font(font.clone()).color(theme::TEXT));
+        ui.label(RichText::new("clash").font(font.clone()).color(theme::TEXT));
         let color = if state.phase.is_active() { theme::ACCENT_TEXT } else { theme::TEXT_MUTED };
         ui.label(RichText::new(state.phase.label()).font(font.clone()).color(color));
         let mut extra = Vec::new();

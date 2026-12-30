@@ -36,6 +36,8 @@ pub struct Overview {
     pub wins: u32,
     /// Известные поражения (у аккаунтов, где клиент их скрывает, не считаются).
     pub losses: u32,
+    /// У скольких из игравших аккаунтов поражения неизвестны.
+    pub hidden_losses: usize,
     /// У скольких аккаунтов за период что-то менялось.
     pub active: usize,
     /// Сколько игр всего в архиве.
@@ -91,6 +93,7 @@ pub fn build(accounts: &[Account], since: i64, now: i64) -> Overview {
             overview.lp += lp;
             overview.wins += row.wins;
             overview.losses += row.losses.unwrap_or(0);
+            overview.hidden_losses += usize::from(row.losses.is_none());
         }
         overview.archived_games += account.archived_games;
         overview.rows.push(row);
@@ -188,6 +191,7 @@ mod tests {
         let names: Vec<&str> = overview.rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["Up#RU1", "Down#RU1", "Idle#RU1"]);
         assert_eq!((overview.lp, overview.wins, overview.losses, overview.active), (40, 5, 1, 2));
+        assert_eq!(overview.hidden_losses, 1);
         assert_eq!(overview.archived_games, 30);
         assert_eq!((overview.rows[0].lp, overview.rows[0].losses), (Some(70), Some(1)));
         assert_eq!((overview.rows[1].lp, overview.rows[1].losses), (Some(-30), None));

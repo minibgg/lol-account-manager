@@ -6,7 +6,10 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::lobby;
-use crate::riot::models::{ArenaPlayer, FETCH_MATCHES, LeagueEntryDto, MATCH_STATS_VERSION, arena_teams, is_arena};
+use crate::riot::models::{
+    ArenaPlayer, FETCH_MATCHES, LeagueEntryDto, MATCH_DETAILS_VERSION, MATCH_STATS_VERSION, arena_teams, has_lanes, is_arena,
+    role_by_place, role_item,
+};
 use crate::riot::{MatchDetails, MatchSummary, PlayerLine, PlayerStats, RankedQueues, TeamDetails, Tier};
 
 /// `/lol-summoner/v1/current-summoner`, `/lol-summoner/v1/summoners?name=...`,
@@ -250,13 +253,6 @@ pub struct LcuOwnership {
     pub owned: bool,
 }
 
-/// Предмет из `/lol-inventory/v2/inventory/CHAMPION_SKIN` — образ чемпиона.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct LcuInventoryItem {
-    pub owned: bool,
-}
-
 /// `/lol-gameflow/v1/session` — текущая игра: номер, очередь, кто на ком и на какой позиции.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -399,6 +395,9 @@ impl LcuTimeline {
     /// Позиция в нашем виде («top» … «utility»); пусто — клиент её не знает.
     /// Клиент часто отдаёт «NONE» вместо линии (и тогда роль у всех одинаковая,
     /// ей верить нельзя), поэтому позицию берём, только когда линия названа.
+    ///
+    /// Это лишь догадка клиента, и часто неверная. Где роли раздаёт подбор игроков, берём их
+    /// по местам в команде (см. [`role_by_place`]).
     pub fn position(&self) -> String {
         match (self.lane.as_str(), self.role.as_str()) {
             ("TOP", _) => "top",
@@ -432,6 +431,8 @@ pub struct LcuParticipantStats {
     pub item4: i32,
     pub item5: i32,
     pub item6: i32,
+    /// Ячейка роли (см. [`role_item`]).
+    pub role_bound_item: i32,
     pub win: bool,
     /// Арена: номер маленькой команды и её место. В других режимах — 0.
     pub player_subteam_id: i32,
@@ -467,7 +468,12 @@ pub struct LcuTeam {
 }
 
 impl LcuParticipant {
-    fn to_stats(&self) -> PlayerStats {
+    /// Место в команде (с нуля) по номеру в игре: у синих номера 1–5, у красных 6–10.
+    fn place(&self) -> Option<usize> {
+        usize::try_from(self.participant_id - 1).ok().filter(|index| *index < 10).map(|index| index % 5)
+    }
+
+    fn to_stats(&self, queue_id: i32) -> PlayerStats {
         let s = &self.stats;
         PlayerStats {
             champion_id: self.champion_id,
@@ -481,8 +487,9 @@ impl LcuParticipant {
             damage: s.total_damage_dealt_to_champions,
             vision: s.vision_score,
             items: vec![s.item0, s.item1, s.item2, s.item3, s.item4, s.item5, s.item6],
+            role_item: role_item(s.role_bound_item),
             largest_multi_kill: s.largest_multi_kill,
-            position: self.timeline.position(),
+            position: if has_lanes(queue_id) { self.timeline.position() } else { String::new() },
         }
     }
 }
@@ -507,7 +514,7 @@ impl LcuGame {
             PlayerLine {
                 riot_id: identity.and_then(|i| lobby::riot_id(&i.game_name, &i.tag_line)),
                 is_me: identity.is_some_and(|i| me_puuid == Some(i.puuid.as_str())),
-                stats: p.to_stats(),
+                stats: p.to_stats(self.queue_id),
             }
         };
         let mut teams: Vec<TeamDetails> = [100, 200]
@@ -558,8 +565,10 @@ impl LcuGame {
             played_at: self.game_creation / 1000,
             duration_secs: self.duration_secs(),
             remake: self.participants.iter().any(|p| p.stats.game_ended_in_early_surrender),
+            version: MATCH_DETAILS_VERSION,
             teams,
         };
+        details.trust_places();
         details.put_my_team_first();
         details
     }
@@ -575,12 +584,18 @@ impl LcuMatchHistory {
 
     /// Все игры ответа, новые первыми.
     pub fn all_summaries(&self) -> Vec<MatchSummary> {
-        let mut matches: Vec<MatchSummary> = self
-            .games
-            .games
+        let games = &self.games.games;
+        // В списке только сам игрок, но под тем же номером, что и в самой игре. Если номер у
+        // всех игр «1», клиент их не проставил, и о месте в команде они ничего не говорят.
+        let numbered = games.iter().filter_map(|g| g.participants.first()).any(|p| p.participant_id > 1);
+        let mut matches: Vec<MatchSummary> = games
             .iter()
             .filter_map(|g| {
                 let me = g.participants.first()?;
+                let mut stats = me.to_stats(g.queue_id);
+                if let Some(role) = me.place().filter(|_| numbered).and_then(|place| role_by_place(g.queue_id, place)) {
+                    stats.position = role.to_string();
+                }
                 Some(MatchSummary {
                     id: g.match_id(),
                     win: me.stats.win,
@@ -589,7 +604,7 @@ impl LcuMatchHistory {
                     played_at: g.game_creation / 1000,
                     duration_secs: g.duration_secs(),
                     stats_version: MATCH_STATS_VERSION,
-                    me: me.to_stats(),
+                    me: stats,
                 })
             })
             .collect();
@@ -657,6 +672,13 @@ pub struct LcuClashSummary {
     pub roster_id: String,
     /// 0 — сетки ещё нет.
     pub bracket_id: i64,
+}
+
+impl LcuClashSummary {
+    /// Ваша команда в этом турнире; `None` — вы в нём не участвуете.
+    pub fn roster(&self) -> Option<i64> {
+        self.roster_id.parse::<i64>().ok().filter(|id| *id > 0)
+    }
 }
 
 /// `/lol-clash/v1/bracket/{bracketId}` — сетка турнира: все матчи и команды.
@@ -855,6 +877,34 @@ mod tests {
         assert_eq!(matches[1].played_at, 1793933264);
     }
 
+    /// Свою роль берём по номеру игрока, а не из догадки клиента.
+    #[test]
+    fn history_role_comes_from_the_participant_number() {
+        let game = |queue: i32, number: i32, lane: &str, role: &str| {
+            format!(
+                r#"{{"gameId": {queue}{number}, "platformId": "RU", "queueId": {queue}, "participants": [
+                    {{"participantId": {number}, "timeline": {{"lane": "{lane}", "role": "{role}"}}}}]}}"#
+            )
+        };
+        let roles = |games: &[String]| -> Vec<String> {
+            let json = format!(r#"{{"games": {{"games": [{}]}}}}"#, games.join(","));
+            let history: LcuMatchHistory = serde_json::from_str(&json).unwrap();
+            history.all_summaries().into_iter().map(|m| m.me.position).collect()
+        };
+        assert_eq!(
+            roles(&[
+                game(420, 1, "JUNGLE", "NONE"),
+                game(420, 9, "NONE", "SUPPORT"),
+                game(480, 9, "TOP", "SOLO"),
+                game(2400, 3, "MIDDLE", "SOLO"),
+            ]),
+            ["top", "bottom", "top", ""],
+            "в быстрой игре верим клиенту, в ARAM линий нет"
+        );
+        // Номеров клиент не проставил — остаётся его догадка.
+        assert_eq!(roles(&[game(420, 1, "JUNGLE", "NONE"), game(440, 1, "MIDDLE", "SOLO")]), ["jungle", "middle"]);
+    }
+
     /// Подробности одной игры: `/lol-match-history/v1/games/{gameId}` (форма как у клиента).
     #[test]
     fn converts_game_details() {
@@ -884,6 +934,28 @@ mod tests {
         let enemy = &d.teams[1];
         assert!(enemy.win && !enemy.players[0].is_me);
         assert_eq!((enemy.towers, enemy.dragons, enemy.kills()), (8, 2, 9));
+    }
+
+    /// Роли в подробностях — по местам в команде; ботинки стрелка — из ячейки роли.
+    #[test]
+    fn details_take_roles_from_places() {
+        let players: Vec<String> = (1..=10)
+            .map(|n| {
+                let item = if n % 5 == 4 { 3006 } else { 1206 };
+                format!(
+                    r#"{{"participantId": {n}, "teamId": {}, "stats": {{"roleBoundItem": {item}}},
+                        "timeline": {{"lane": "JUNGLE", "role": "NONE"}}}}"#,
+                    if n <= 5 { 100 } else { 200 }
+                )
+            })
+            .collect();
+        let json = format!(r#"{{"gameId": 9, "platformId": "RU", "queueId": 420, "participants": [{}]}}"#, players.join(","));
+        let details = serde_json::from_str::<LcuGame>(&json).unwrap().details(None);
+        for team in &details.teams {
+            let lines: Vec<(&str, i32)> = team.players.iter().map(|p| (p.stats.position.as_str(), p.stats.role_item)).collect();
+            assert_eq!(lines, [("top", 0), ("jungle", 0), ("middle", 0), ("bottom", 3006), ("utility", 0)]);
+        }
+        assert!(!details.is_outdated());
     }
 
     /// Арена в ответе клиента: номер маленькой команды и место лежат в показателях игрока.

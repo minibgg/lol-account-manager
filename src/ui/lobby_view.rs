@@ -432,7 +432,7 @@ fn met_row(ui: &egui::Ui, rect: Rect, game: &MetGame, now: i64, hovered: bool) {
     let him = if game.champion.is_empty() { "—".to_string() } else { game.champion.to_lowercase() };
     let mine = if summary.me.champion.is_empty() { "?".to_string() } else { summary.me.champion.to_lowercase() };
     let cells: [Vec<(String, Color32)>; 7] = [
-        vec![(lobby::days_ago(summary.played_at, now), theme::TEXT_MUTED)],
+        vec![(format::days_ago(summary.played_at, now), theme::TEXT_MUTED)],
         vec![(result.to_string(), result_color)],
         vec![(side.0.to_string(), side.1)],
         vec![(him, theme::TEXT)],

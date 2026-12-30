@@ -125,8 +125,8 @@ pub fn of_account(account: &Account, queue: Queue, now: i64) -> Option<Decay> {
     let games: Vec<i64> = account
         .ranked_games
         .iter()
-        .filter(|(q, _)| *q == queue)
-        .map(|(_, played_at)| *played_at)
+        .filter(|game| game.queue == queue)
+        .map(|game| game.started_at)
         .collect();
     estimate(stats, &games, now)
 }

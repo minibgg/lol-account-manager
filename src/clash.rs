@@ -17,7 +17,8 @@ use std::collections::HashMap;
 
 use crate::error::AppError;
 use crate::lcu::models::{
-    LcuClashBracket, LcuClashRosterStats, LcuClashTournament, LcuRecommendedPositions, LcuScoutingChampions,
+    LcuClashBracket, LcuClashRosterStats, LcuClashSummary, LcuClashTournament, LcuRecommendedPositions,
+    LcuScoutingChampions,
 };
 use crate::lobby::{PlayerProfile, Position};
 use crate::riot::models::{MatchSummary, PlayerStats};
@@ -119,7 +120,7 @@ pub struct ClashTeam {
     pub players: Vec<ClashPlayer>,
 }
 
-/// Что показывает вкладка «Клеш».
+/// Что показывает вкладка «Лобби», пока идёт турнир Clash.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ClashState {
     pub phase: ClashPhase,
@@ -153,6 +154,13 @@ impl ClashState {
     pub fn target_team(&self) -> Option<&ClashTeam> {
         self.opponent.as_ref().or(self.team.as_ref())
     }
+}
+
+/// Какой турнир показывать, если их несколько: где у вас есть команда, а среди таких — где уже
+/// есть сетка. Клиент перечисляет и турниры, в которых вы не участвуете.
+pub fn current_tournament(summaries: &[LcuClashSummary]) -> Option<&LcuClashSummary> {
+    // min_by_key: false меньше true, а из равных берётся первый.
+    summaries.iter().min_by_key(|s| (s.roster().is_none(), s.bracket_id <= 0))
 }
 
 /// Ближайший матч вашей команды в сетке.
@@ -427,9 +435,9 @@ pub fn ban_suggestions(team: &ClashTeam) -> Vec<BanSuggestion> {
 
 // ----- Прошлые Clash игрока -------------------------------------------------------
 
-/// Очереди Clash: 5×5 на Ущелье (700) и ARAM Clash (720). Проверено 2026-11-22: игры
-/// этого турнира в истории клиента записаны с очередью 700.
-pub const CLASH_QUEUES: [i32; 2] = [700, 720];
+/// Очереди Clash: на Ущелье (700, 701), в ARAM (720, 721) и в Арене (740, 741). Проверено
+/// 2026-11-22: игры этого турнира в истории клиента записаны с очередью 700.
+pub const CLASH_QUEUES: [i32; 6] = [700, 701, 720, 721, 740, 741];
 /// Сколько последних игр Clash загружать через Riot API (по запросу на игру).
 pub const HISTORY_GAMES: usize = 10;
 /// Сколько игр показывать в окне (из всех источников вместе).
@@ -437,6 +445,8 @@ pub const HISTORY_SHOWN: usize = 15;
 /// Игры ближе трёх часов друг к другу — один день турнира (раунды идут подряд;
 /// день может перейти через полночь).
 const DAY_GAP: i64 = 3 * 3600;
+/// Сколько примерно проходит от начала одного раунда до начала следующего.
+const ROUND_LENGTH: i64 = 45 * 60;
 
 /// Чьи прошлые Clash открыть (щелчок по нику на вкладке Clash).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -485,8 +495,8 @@ pub fn roster_games(stats: &LcuClashRosterStats, summoner_id: u64) -> Vec<MatchS
                 win: round.win,
                 remake: false,
                 queue_id: 700,
-                // Точного времени игры нет — начало дня плюс номер раунда (для порядка).
-                played_at: period.time / 1000 + i64::from(round.round) * 60,
+                // Точного времени игры нет — примерное: раунды идут подряд с начала дня.
+                played_at: period.time / 1000 + i64::from(round.round - 1).max(0) * ROUND_LENGTH,
                 duration_secs: u32::try_from(round.duration_ms / 1000).unwrap_or(0),
                 stats_version: 0,
                 me: PlayerStats {
@@ -824,6 +834,23 @@ mod tests {
         assert_eq!(next.opponent, Some(2141461));
         assert_eq!(next.start, Some(1_795_282_629));
         assert_eq!((next.wins, next.losses), (1, 0));
+    }
+
+    #[test]
+    fn shows_the_tournament_where_you_have_a_team() {
+        let summary = |id: i64, roster: &str, bracket_id: i64| LcuClashSummary {
+            tournament_id: id,
+            roster_id: roster.into(),
+            bracket_id,
+            ..Default::default()
+        };
+        let pick = |list: &[LcuClashSummary]| current_tournament(list).map(|s| s.tournament_id);
+        assert_eq!(pick(&[]), None);
+        // Так клиент пишет о турнире без вашей команды: номер пустой, сетка -1.
+        assert_eq!(pick(&[summary(1, "", -1), summary(2, "15", 0)]), Some(2));
+        assert_eq!(pick(&[summary(1, "", 7), summary(2, "15", 0)]), Some(2), "чужая сетка не важна");
+        assert_eq!(pick(&[summary(1, "15", 0), summary(2, "16", 7)]), Some(2), "сетка уже есть");
+        assert_eq!(pick(&[summary(1, "", -1), summary(2, "", -1)]), Some(1));
     }
 
     #[test]
@@ -1183,6 +1210,7 @@ mod tests {
         let today = roster_games(&stats, 17212083);
         assert_eq!(today.len(), 1, "раунд без игры пропускаем");
         assert_eq!((today[0].me.champion_id, today[0].win, today[0].duration_secs), (86, true, 2528));
+        assert_eq!(today[0].played_at, 1_795_366_800, "первый раунд — в начале дня");
         assert!(ClashHistory::is_brief(&today[0]));
         assert!(roster_games(&stats, 1).is_empty(), "чужого игрока там нет");
 

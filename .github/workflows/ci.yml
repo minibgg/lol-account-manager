@@ -1,4 +1,5 @@
 # Проверка кода на каждый пуш в master и каждый пул-реквест: тесты и clippy.
+# Её же запускает выпуск версии (release.yml): пока она красная, релиз не публикуется.
 #
 # Если проверка красная — в логе шага видно, какой тест упал или что не понравилось
 # clippy. Локально то же самое:
@@ -14,6 +15,7 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_call:
 
 # Новый пуш в ту же ветку отменяет ещё не законченную проверку старого.
 concurrency:
@@ -36,8 +38,11 @@ jobs:
         shell: pwsh
 
     steps:
+      # Чужие действия (uses) закреплены на точных коммитах — почему, написано в release.yml.
       - name: Скачать код
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Установить Rust (stable) и clippy
         run: |
@@ -46,8 +51,11 @@ jobs:
           rustc --version
 
       # Кэш скачанных и собранных библиотек: без него каждая проверка — минут десять.
+      # Для тега не сохраняем: следующему тегу он всё равно недоступен.
       - name: Кэш сборки
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref_type != 'tag' }}
 
       # Те же быстрые тесты, что и `cargo test` локально (без сети и хранилища паролей).
       - name: Тесты

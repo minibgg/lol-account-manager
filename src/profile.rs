@@ -72,7 +72,7 @@ impl Totals {
 
     /// Процент побед; `None` — игр нет.
     pub fn winrate(&self) -> Option<f32> {
-        (self.games > 0).then(|| self.wins as f32 * 100.0 / self.games as f32)
+        (self.games > 0).then_some(self.wins as f32 * 100.0 / self.games as f32)
     }
 
     /// KDA-коэффициент по всем играм сразу: (убийства + помощь) / смерти.
@@ -98,7 +98,7 @@ impl Totals {
 
     /// Значение в минуту по играм с полными показателями; `None` — таких игр нет.
     fn per_minute(&self, total: u64) -> Option<f32> {
-        (self.full_secs > 0).then(|| total as f32 * 60.0 / self.full_secs as f32)
+        (self.full_secs > 0).then_some(total as f32 * 60.0 / self.full_secs as f32)
     }
 
     pub fn cs_per_minute(&self) -> Option<f32> {
@@ -115,7 +115,7 @@ impl Totals {
 
     /// Очки обзора за игру.
     pub fn vision_per_game(&self) -> Option<f32> {
-        (self.full_games > 0).then(|| self.vision as f32 / self.full_games as f32)
+        (self.full_games > 0).then_some(self.vision as f32 / self.full_games as f32)
     }
 }
 

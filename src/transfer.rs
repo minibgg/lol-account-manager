@@ -1,7 +1,7 @@
 //! Экспорт и импорт списка аккаунтов — файл JSON, например чтобы перенести список
 //! на другой компьютер или сохранить резервную копию.
 //!
-//! В файл попадает только несекретное: Riot ID, регион, теги и заметка.
+//! В файл попадает только несекретное: Riot ID, регион, теги, заметка и действующий бан.
 //! **Логины и пароли не экспортируются никогда** — они хранятся только в системном
 //! хранилище паролей; после импорта их вводят заново в форме «Изменить».
 //! Не попадают и служебные поля (PUUID, имя записи в хранилище, кэш рангов):
@@ -11,6 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ban::{self, Ban};
 use crate::error::{AppError, AppResult};
 use crate::riot::{Region, RiotId};
 use crate::storage::{Account, AccountInput};
@@ -48,12 +49,23 @@ struct ExportedAccount {
     /// Друг (вкладка «Друзья»). В старых файлах поля нет — свой аккаунт.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     friend: bool,
+    /// Действующий бан: без входа в аккаунт на новом компьютере о нём не узнать.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ban: Option<Ban>,
+}
+
+/// Аккаунт из файла, готовый к добавлению.
+#[derive(Debug)]
+pub struct ImportedAccount {
+    pub input: AccountInput,
+    /// К моменту импорта мог и закончиться.
+    pub ban: Option<Ban>,
 }
 
 /// Что получилось прочитать из файла импорта.
 #[derive(Debug)]
 pub struct ImportPlan {
-    pub accounts: Vec<AccountInput>,
+    pub accounts: Vec<ImportedAccount>,
     /// Записи с ошибкой (неверный Riot ID или регион) — пропущены.
     pub invalid: usize,
 }
@@ -72,6 +84,7 @@ pub fn export_json(accounts: &[Account], exported_at: i64) -> String {
                 tags: a.tags.clone(),
                 note: a.note.clone(),
                 friend: a.friend,
+                ban: ban::active(a.ban.as_ref(), exported_at).cloned(),
             })
             .collect(),
     };
@@ -94,12 +107,15 @@ pub fn parse_import(bytes: &[u8]) -> AppResult<ImportPlan> {
         let riot_id = RiotId::parse(&entry.riot_id).ok();
         let region = entry.region.parse::<Region>().ok();
         match (riot_id, region) {
-            (Some(riot_id), Some(region)) => accounts.push(AccountInput {
-                riot_id,
-                region,
-                note: entry.note.trim().to_string(),
-                tags: entry.tags,
-                friend: entry.friend,
+            (Some(riot_id), Some(region)) => accounts.push(ImportedAccount {
+                input: AccountInput {
+                    riot_id,
+                    region,
+                    note: entry.note.trim().to_string(),
+                    tags: entry.tags,
+                    friend: entry.friend,
+                },
+                ban: entry.ban,
             }),
             _ => invalid += 1,
         }
@@ -169,13 +185,31 @@ mod tests {
 
         let plan = parse_import(json.as_bytes()).unwrap();
         assert_eq!(plan.invalid, 0);
-        let names: Vec<String> = plan.accounts.iter().map(|a| format!("{} {}", a.riot_id, a.region)).collect();
+        let inputs: Vec<&AccountInput> = plan.accounts.iter().map(|a| &a.input).collect();
+        let names: Vec<String> = inputs.iter().map(|a| format!("{} {}", a.riot_id, a.region)).collect();
         assert_eq!(names, ["Шрек#RU1 RU", "Big Boss#EUW EUW"]);
-        assert_eq!(plan.accounts[0].tags, ["main"]);
-        assert_eq!(plan.accounts[0].note, "Основной");
+        assert_eq!(inputs[0].tags, ["main"]);
+        assert_eq!(inputs[0].note, "Основной");
         // Друг остаётся другом; у своего аккаунта пометки в файле нет вовсе.
-        assert_eq!(plan.accounts.iter().map(|a| a.friend).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(inputs.iter().map(|a| a.friend).collect::<Vec<_>>(), [false, true]);
         assert_eq!(json.matches("\"friend\"").count(), 1);
+    }
+
+    /// Действующий бан переезжает вместе с аккаунтом, закончившийся — нет.
+    #[test]
+    fn active_bans_are_exported() {
+        let now = 1_794_009_600;
+        let ban = |until| Some(Ban { until, reason: "TOXIC".into(), checked_at: now - 60, manual: true });
+        let accounts = [
+            Account { ban: ban(Some(now + 3_600)), ..account("A#EUW", Region::Euw, &[], "") },
+            Account { ban: ban(None), ..account("B#EUW", Region::Euw, &[], "") },
+            Account { ban: ban(Some(now - 1)), ..account("C#EUW", Region::Euw, &[], "") },
+        ];
+        let json = export_json(&accounts, now);
+        let plan = parse_import(json.as_bytes()).unwrap();
+        let bans: Vec<Option<Ban>> = plan.accounts.into_iter().map(|a| a.ban).collect();
+        assert_eq!(bans, [ban(Some(now + 3_600)), ban(None), None]);
+        assert_eq!(json.matches("\"ban\"").count(), 2, "без бана поля в файле нет");
     }
 
     #[test]
@@ -187,7 +221,8 @@ mod tests {
         ]}"#;
         let plan = parse_import(json.as_bytes()).unwrap();
         assert_eq!(plan.accounts.len(), 1);
-        assert_eq!(plan.accounts[0].region, Region::Euw, "регион и по платформе (euw1)");
+        assert_eq!(plan.accounts[0].input.region, Region::Euw, "регион и по платформе (euw1)");
+        assert_eq!(plan.accounts[0].ban, None, "в старых файлах бана нет");
         assert_eq!(plan.invalid, 2);
 
         assert_eq!(parse_import(b"not json").unwrap_err(), AppError::NotAnExportFile);

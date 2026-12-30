@@ -262,6 +262,8 @@ pub enum Event {
     RefreshQueued(AccountId),
     /// Аккаунт обновлён; `source` — откуда пришли данные (клиент League или Riot API).
     AccountRefreshed { account: Account, source: DataSource },
+    /// В клиенте аккаунт, которого нет в списке: его свежие данные (см. guest.rs).
+    GuestRefreshed(Account),
     RefreshFailed { id: AccountId, error: AppError },
     /// «Обновить все» закончилось.
     RefreshAllDone { ok: usize, failed: usize },

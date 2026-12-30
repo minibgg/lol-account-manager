@@ -4,7 +4,8 @@
 //! `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. Мы добавляем туда
 //! одну строку — путь к программе с параметром `--autostart` — или убираем её.
 //! Ключ принадлежит текущему пользователю, права администратора не нужны. Эту же запись
-//! видно в «Диспетчере задач → Автозагрузка», там её тоже можно выключить.
+//! видно в «Диспетчере задач → Автозагрузка», там её тоже можно выключить: сама запись тогда
+//! остаётся, а Windows ставит рядом отметку «не запускать».
 
 use crate::error::AppResult;
 
@@ -29,12 +30,14 @@ mod imp {
     use std::path::Path;
 
     use winreg::RegKey;
-    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
 
     use super::AUTOSTART_ARG;
     use crate::error::{AppError, AppResult};
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    /// Отметки «не запускать» из «Диспетчера задач» и «Параметров» Windows.
+    const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
     const VALUE_NAME: &str = "LoL Account Manager";
 
     /// Строка для реестра: путь в кавычках (в нём бывают пробелы) и параметр.
@@ -46,11 +49,26 @@ mod imp {
         AppError::Io(format!("реестр Windows: {e}"))
     }
 
+    /// Отметка говорит «не запускать»: первый байт у неё тогда нечётный.
+    pub fn is_switched_off(mark: &[u8]) -> bool {
+        mark.first().is_some_and(|byte| byte % 2 == 1)
+    }
+
+    fn switched_off_in_windows() -> bool {
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(APPROVED_KEY)
+            .and_then(|key| key.get_raw_value(VALUE_NAME))
+            .is_ok_and(|mark| is_switched_off(&mark.bytes))
+    }
+
     /// Включён ли автозапуск именно этой копии программы.
     pub fn is_enabled() -> bool {
         let Ok(exe) = std::env::current_exe() else {
             return false;
         };
+        if switched_off_in_windows() {
+            return false;
+        }
         RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey(RUN_KEY)
             .and_then(|key| key.get_value::<String, _>(VALUE_NAME))
@@ -64,7 +82,15 @@ mod imp {
             .map_err(registry_error)?;
         if enabled {
             let exe = std::env::current_exe()?;
-            key.set_value(VALUE_NAME, &command_line(&exe)).map_err(registry_error)
+            key.set_value(VALUE_NAME, &command_line(&exe)).map_err(registry_error)?;
+            // Раньше его выключили в «Диспетчере задач» — без этого Windows программу не запустит.
+            if switched_off_in_windows() {
+                RegKey::predef(HKEY_CURRENT_USER)
+                    .open_subkey_with_flags(APPROVED_KEY, KEY_SET_VALUE)
+                    .and_then(|key| key.delete_value(VALUE_NAME))
+                    .map_err(registry_error)?;
+            }
+            Ok(())
         } else {
             match key.delete_value(VALUE_NAME) {
                 // Записи и так нет — это то, чего мы хотели.
@@ -101,6 +127,13 @@ pub fn set_enabled(enabled: bool) -> AppResult<()> {
 #[cfg(all(test, windows))]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn mark_from_the_task_manager() {
+        assert!(super::imp::is_switched_off(&[3, 0, 0, 0, 0x5E, 0x1A]));
+        assert!(!super::imp::is_switched_off(&[2, 0, 0, 0]));
+        assert!(!super::imp::is_switched_off(&[]), "отметки нет — запускать");
+    }
 
     #[test]
     fn command_line_quotes_the_path() {

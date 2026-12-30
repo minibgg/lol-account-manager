@@ -1,7 +1,8 @@
 //! Окно «Сводка» (клавиша d): все аккаунты разом за период — сколько LP набрано,
 //! побед и поражений, у кого лучший ранг и чей ранг сгорает.
 //!
-//! Клавиши: ← → — период, ↑ ↓ — курсор, Enter — перейти к аккаунту, Esc — закрыть.
+//! Клавиши: ← → — период, ↑ ↓ PgUp PgDn Home End — курсор, Enter — перейти к аккаунту,
+//! Esc — закрыть.
 
 use eframe::egui::{self, Align, Layout, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 
@@ -57,6 +58,10 @@ pub enum OverviewAction {
 pub struct OverviewView {
     period: Period,
     cursor: usize,
+    /// Курсор сдвинули клавишей — прокрутить к нему.
+    scroll_to_cursor: bool,
+    /// Насколько список сейчас прокручен.
+    offset: f32,
 }
 
 impl Default for OverviewView {
@@ -64,6 +69,8 @@ impl Default for OverviewView {
         Self {
             period: Period::Week,
             cursor: 0,
+            scroll_to_cursor: false,
+            offset: 0.0,
         }
     }
 }
@@ -122,10 +129,14 @@ impl OverviewView {
     fn handle_keys(&mut self, ctx: &egui::Context, overview: &Overview) -> OverviewAction {
         use egui::Key;
         let none = egui::Modifiers::NONE;
-        let (up, down, left, right, enter) = ctx.input_mut(|i| {
+        let (up, down, page_up, page_down, home, end, left, right, enter) = ctx.input_mut(|i| {
             (
                 i.consume_key(none, Key::ArrowUp) || i.consume_key(none, Key::K),
                 i.consume_key(none, Key::ArrowDown) || i.consume_key(none, Key::J),
+                i.consume_key(none, Key::PageUp),
+                i.consume_key(none, Key::PageDown),
+                i.consume_key(none, Key::Home),
+                i.consume_key(none, Key::End),
                 i.consume_key(none, Key::ArrowLeft),
                 i.consume_key(none, Key::ArrowRight),
                 i.consume_key(none, Key::Enter),
@@ -135,15 +146,29 @@ impl OverviewView {
             let index = Period::ALL.iter().position(|p| *p == self.period).unwrap_or(0);
             let step = if right { 1 } else { Period::ALL.len() - 1 };
             self.period = Period::ALL[(index + step) % Period::ALL.len()];
-            self.cursor = 0;
         }
+        let last = overview.rows.len().saturating_sub(1);
+        let before = self.cursor;
         if up {
             self.cursor = self.cursor.saturating_sub(1);
         }
         if down {
             self.cursor += 1;
         }
-        self.cursor = self.cursor.min(overview.rows.len().saturating_sub(1));
+        if page_up {
+            self.cursor = self.cursor.saturating_sub(5);
+        }
+        if page_down {
+            self.cursor += 5;
+        }
+        if home || left || right {
+            self.cursor = 0;
+        }
+        if end {
+            self.cursor = last;
+        }
+        self.cursor = self.cursor.min(last);
+        self.scroll_to_cursor |= self.cursor != before || left || right;
         match overview.rows.get(self.cursor) {
             Some(row) if enter => OverviewAction::Select(row.id),
             _ => OverviewAction::None,
@@ -164,22 +189,26 @@ impl OverviewView {
 
         ui.spacing_mut().item_spacing.y = 0.0;
         let view_height = height.min(overview.rows.len() as f32 * ROW_HEIGHT);
-        let mut clicked = None;
-        egui::ScrollArea::vertical()
+        let mut area = egui::ScrollArea::vertical()
             .id_salt("overview_rows")
             .max_height(height)
             .min_scrolled_height(view_height)
-            .auto_shrink([false, true])
-            .show_rows(ui, ROW_HEIGHT, overview.rows.len(), |ui, range| {
-                for index in range {
-                    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-                    if response.clicked() {
-                        self.cursor = index;
-                        clicked = Some(overview.rows[index].id);
-                    }
-                    row(ui, rect, &overview.rows[index], index == self.cursor, response.hovered());
+            .auto_shrink([false, true]);
+        if std::mem::take(&mut self.scroll_to_cursor) {
+            area = area.vertical_scroll_offset(terminal::offset_to_cursor(self.cursor, self.offset, view_height));
+        }
+        let mut clicked = None;
+        let output = area.show_rows(ui, ROW_HEIGHT, overview.rows.len(), |ui, range| {
+            for index in range {
+                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+                if response.clicked() {
+                    self.cursor = index;
+                    clicked = Some(overview.rows[index].id);
                 }
-            });
+                row(ui, rect, &overview.rows[index], index == self.cursor, response.hovered());
+            }
+        });
+        self.offset = output.state.clamped_offset().y;
         clicked
     }
 }
@@ -207,6 +236,11 @@ fn totals(ui: &mut egui::Ui, overview: &Overview, accounts: usize) {
     } else {
         let lp = history::signed_lp(overview.lp);
         let record = format!("{}W {}L", overview.wins, overview.losses);
+        // Клиент League скрывает поражения чужих аккаунтов: без оговорки итог выглядел бы лучше.
+        let hidden = match overview.hidden_losses {
+            0 => String::new(),
+            n => format!(", у {n} поражения скрыты"),
+        };
         let played = format!("играли {} из {accounts}", overview.active);
         ui.label(job(
             &[
@@ -216,6 +250,7 @@ fn totals(ui: &mut egui::Ui, overview: &Overview, accounts: usize) {
                 (&record, theme::TEXT),
                 dot,
                 (&played, theme::TEXT_MUTED),
+                (&hidden, k),
             ],
             &font,
         ));
@@ -349,5 +384,20 @@ mod tests {
         frame(&ctx, &mut view, &accounts, vec![press(egui::Key::ArrowDown)]);
         assert_eq!(frame(&ctx, &mut view, &accounts, vec![press(egui::Key::Enter)]), OverviewAction::Select(7));
         assert_eq!(frame(&ctx, &mut view, &accounts, vec![press(egui::Key::Escape)]), OverviewAction::Close);
+    }
+
+    /// Аккаунтов больше, чем помещается: список едет за курсором.
+    #[test]
+    fn a_long_list_follows_the_cursor() {
+        let ctx = egui::Context::default();
+        let mut view = OverviewView::default();
+        let accounts: Vec<Account> = (0..60).map(|n| account(n, &format!("P{n:02}#RU1"))).collect();
+        frame(&ctx, &mut view, &accounts, vec![press(egui::Key::End)]);
+        assert_eq!(view.cursor, 59);
+        assert!(view.offset > 0.0, "последняя строка на экране");
+        frame(&ctx, &mut view, &accounts, vec![press(egui::Key::PageUp)]);
+        assert_eq!(view.cursor, 54);
+        frame(&ctx, &mut view, &accounts, vec![press(egui::Key::Home)]);
+        assert_eq!((view.cursor, view.offset), (0, 0.0));
     }
 }

@@ -655,7 +655,8 @@ impl DraftPanel {
         match &self.champions {
             Champions::Ready(list) => {
                 let found = find(list, &picker.query, &self.settings.ban.list(picker.slot).champions);
-                if enter && !picker.query.is_empty() {
+                // Из одних пробелов искать нечего: первым был бы просто первый по алфавиту.
+                if enter && !search_key(&picker.query).is_empty() {
                     added = found.first().map(|champion| champion.id);
                 }
                 if found.is_empty() {

@@ -41,6 +41,7 @@ impl Credentials {
     pub fn new(login: Option<String>, password: Option<String>) -> Self {
         Self {
             login: login
+                .map(Zeroizing::new) // необрезанный логин затрётся
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty()),
             password: password.filter(|p| !p.is_empty()),

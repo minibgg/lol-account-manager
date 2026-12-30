@@ -96,7 +96,8 @@ pub fn champion_icon(ui: &egui::Ui, images: &ImageStore, champion_id: i32, rect:
     }
 }
 
-/// Предметы в ряд (6 слотов и тринкет). Пустой слот — тёмный квадрат.
+/// Предметы в ряд: 6 слотов, ячейка роли (если в ней что-то есть) и тринкет — см.
+/// [`PlayerStats::all_items`]. Пустой слот — тёмный квадрат.
 pub fn item_row(ui: &mut egui::Ui, images: &ImageStore, items: &[i32], size: f32) {
     const GAP: f32 = 2.0;
     let count = items.len().max(7);
@@ -213,7 +214,7 @@ impl MyGame {
             let team_kills = mine.kills();
             let team_damage: u32 = mine.players.iter().map(|p| p.stats.damage).sum();
             let team_gold: u32 = mine.players.iter().map(|p| p.stats.gold).sum();
-            let percent = |part: u32, whole: u32| (whole > 0).then(|| part as f32 * 100.0 / whole as f32);
+            let percent = |part: u32, whole: u32| (whole > 0).then_some(part as f32 * 100.0 / whole as f32);
             game.kill_share = percent(me.kills + me.assists, team_kills).map(|p| (p, me.kills + me.assists, team_kills));
             game.damage_share = percent(me.damage, team_damage);
             game.gold_share = percent(me.gold, team_gold);
@@ -370,7 +371,9 @@ impl MatchDialog {
                     .size(12.0)
                     .color(theme::TEXT_MUTED),
                 );
-                item_row(ui, images, &me.items, 26.0);
+                let items = me.all_items();
+                // Восемь клеток по 26 px в колонку уже не входят.
+                item_row(ui, images, &items, if items.len() > 7 { 25.0 } else { 26.0 });
             });
             let tiles_width = ui.available_width() - 44.0;
             ui.vertical(|ui| {
@@ -693,7 +696,7 @@ fn player_row(
         if let Some(label) = stats.multikill_label() {
             ui.label(RichText::new(label).size(12.0).color(theme::AMBER_TEXT));
         }
-        item_row(ui, images, &stats.items, 22.0);
+        item_row(ui, images, &stats.all_items(), 22.0);
     });
 }
 
@@ -737,6 +740,7 @@ mod tests {
             played_at: 0,
             duration_secs: 2005,
             remake: false,
+            version: 0,
             teams: vec![team(true, 1), team(false, 6)],
         }
     }

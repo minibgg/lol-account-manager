@@ -28,7 +28,7 @@ use crate::lcu::LcuStatus;
 use crate::lobby::{self, LiveGame, LobbyPhase, LobbyState};
 use crate::messages::{Command, CredentialKind, Event, LeagueDirInfo, Secret};
 use crate::riot::{Division, Inventory, MatchDetails, MatchSummary, RankedQueues, Region, RiotId};
-use crate::storage::{Account, AccountId, AccountInput, SecretChange, unix_now};
+use crate::storage::{Account, AccountId, AccountInput, Credentials, SecretChange, unix_now};
 use crate::single_instance;
 use crate::switch::Switch;
 use crate::transfer;
@@ -49,7 +49,7 @@ use crate::ui::match_view::{DialogAction, MatchDialog, Ranks};
 use crate::ui::overview_view::{OverviewAction, OverviewView};
 use crate::ui::post_game::PostGame;
 use crate::ui::profile_view::ProfileView;
-use crate::ui::rank_history::{self, HistoryDialog};
+use crate::ui::rank_history::HistoryDialog;
 use crate::ui::command::{self, Invocation, Suggestion, Target};
 use crate::ui::games_view::{GamesAction, GamesView, HistoryLoad};
 use crate::ui::keymap::{self, Action, Screen};
@@ -322,6 +322,10 @@ pub struct App {
     history_dialog: Option<HistoryDialog>,
     /// Карточка «после игры» в правом нижнем углу.
     post_game: Option<PostGame>,
+    /// Последний аккаунт из клиента, которого нет в списке (см. guest.rs и [`Self::guest`]).
+    last_guest: Option<Account>,
+    /// Нажали «в список»: ждём, пока фоновый поток его добавит.
+    adding_guest: bool,
     /// Только для отладки (LOLAM_DEBUG_PAGE=match|history|postgame): что открыть, когда
     /// придёт список аккаунтов.
     debug_page: Option<String>,
@@ -334,6 +338,9 @@ pub struct App {
     marked: HashSet<AccountId>,
     /// Курсор сдвинули с клавиатуры — прокрутить таблицу к нему.
     scroll_to_cursor: bool,
+    /// Какой высоты была панель под таблицей в прошлом кадре: столько места ей и оставляем.
+    /// Заранее высоту не узнать — строки бана, архива и заметки есть не всегда.
+    details_height: f32,
     /// Открыто поле поиска над таблицей.
     search_open: bool,
     /// Поставить фокус в поле поиска, как только оно появится.
@@ -357,6 +364,8 @@ pub struct App {
     /// Только для отладки (LOLAM_DEBUG_PAGE=lobby-demo): лобби из выдуманных игроков,
     /// клиент League его не перезаписывает.
     debug_lobby: bool,
+    /// То же для LOLAM_DEBUG_PAGE=guest: аккаунт в клиенте выдуманный.
+    debug_guest: bool,
     /// Меню погоды и снега (правый щелчок по сугробу): где открыто.
     snow_menu_at: Option<egui::Pos2>,
 }
@@ -453,6 +462,8 @@ impl App {
             clash_histories: HashMap::new(),
             history_dialog: None,
             post_game: None,
+            last_guest: None,
+            adding_guest: false,
             debug_page: std::env::var("LOLAM_DEBUG_PAGE")
                 .ok()
                 .filter(|_| cfg!(debug_assertions)),
@@ -461,6 +472,7 @@ impl App {
             other_cursor: None,
             marked: HashSet::new(),
             scroll_to_cursor: false,
+            details_height: 200.0,
             search_open: false,
             search_focus: false,
             command: None,
@@ -472,6 +484,7 @@ impl App {
             collection: None,
             inventories: None,
             debug_lobby: false,
+            debug_guest: false,
             // LOLAM_DEBUG_PAGE=snow-menu — меню погоды открыто у правого нижнего угла (для скриншотов).
             snow_menu_at: (cfg!(debug_assertions) && std::env::var("LOLAM_DEBUG_PAGE").as_deref() == Ok("snow-menu"))
                 .then(|| egui::pos2(1060.0, 640.0)),
@@ -804,6 +817,7 @@ impl App {
                     self.debug_open(&page);
                 }
             }
+            Event::LcuStatus(_) if self.debug_guest => {}
             Event::LcuStatus(status) => self.lcu = status,
             Event::Lobby(state) if !self.debug_lobby => self.lobby = state,
             Event::Lobby(_) => {}
@@ -846,6 +860,7 @@ impl App {
                 if self.form.as_ref().is_some_and(AccountForm::is_add) {
                     self.form = None;
                 }
+                self.adding_guest = false;
                 let what = if account.friend { "Друг" } else { "Аккаунт" };
                 self.notify(format!("{what} {} добавлен", account.riot_id));
                 if let Some(error) = fetch_error {
@@ -855,16 +870,20 @@ impl App {
             }
             // Ошибку показываем в форме (там же остаются введённые данные),
             // а если форма уже закрыта — внизу окна.
-            Event::AddFailed(error) => match &mut self.form {
-                Some(form) if form.is_add() => form.failed(&error),
-                _ => self.notify_error(&error),
-            },
+            Event::AddFailed(error) => {
+                let from_client = std::mem::take(&mut self.adding_guest);
+                match &mut self.form {
+                    Some(form) if form.is_add() && !from_client => form.failed(&error),
+                    _ => self.notify_error(&error),
+                }
+            }
             Event::AccountEdited(account) => {
+                // Без формы аккаунты меняет команда «метка», и она уже сказала, что сделала.
                 if self.form.as_ref().and_then(AccountForm::editing) == Some(account.id) {
                     self.form = None;
+                    let what = if account.friend { "Друг" } else { "Аккаунт" };
+                    self.notify(format!("{what} {} сохранён", account.riot_id));
                 }
-                let what = if account.friend { "Друг" } else { "Аккаунт" };
-                self.notify(format!("{what} {} сохранён", account.riot_id));
                 self.replace_account(account);
             }
             Event::EditFailed { id, error } => match &mut self.form {
@@ -897,9 +916,18 @@ impl App {
                 if self.games_view.as_ref().is_some_and(|v| v.account == id) {
                     self.games_view = None;
                 }
+                // Он снова станет «не в списке», но прежние данные о нём — с тех времён, когда его
+                // ещё не добавили: по ним старые игры выглядели бы новыми.
+                let puuid = self.accounts.iter().find(|a| a.id == id).and_then(|a| a.lcu_puuid.clone());
+                if self.last_guest.as_ref().is_some_and(|guest| guest.lcu_puuid == puuid) {
+                    self.last_guest = None;
+                }
                 // retain — оставить только элементы, для которых замыкание вернуло true.
                 self.accounts.retain(|a| a.id != id);
                 self.errors.remove(&id);
+                self.refreshing.remove(&id);
+                self.live.remove(&id);
+                self.history_loads.remove(&id);
                 self.notify("Аккаунт удалён");
             }
             Event::DeleteFailed { error, .. } => self.notify_error(&error),
@@ -915,12 +943,7 @@ impl App {
                     && let Some(old) = self.accounts.iter().find(|a| a.id == account.id)
                     && let Some(card) = PostGame::detect(old, &account)
                 {
-                    match &mut self.post_game {
-                        Some(current) if current.account == account.id && !current.expired() => current.merge(card),
-                        _ => self.post_game = Some(card),
-                    }
-                    // Окно спрятано или не активно — расскажем уведомлением Windows.
-                    self.desktop.toast_at = Some(Instant::now() + TOAST_DELAY);
+                    self.show_post_game(card);
                 }
                 // Открыто «Все игры» этого аккаунта — в архиве могли появиться новые игры.
                 if self.games_view.as_ref().is_some_and(|v| v.account == account.id)
@@ -931,6 +954,17 @@ impl App {
                     self.backend.send(Command::LoadPlayers(account.id));
                 }
                 self.replace_account(account);
+            }
+            Event::GuestRefreshed(_) if self.debug_guest => {}
+            Event::GuestRefreshed(account) => {
+                let old = self.last_guest.replace(account);
+                // Тот же аккаунт с новой игрой — такая же карточка, как у своих.
+                if let (Some(old), Some(new)) = (old, self.guest())
+                    && old.lcu_puuid == new.lcu_puuid
+                    && let Some(card) = PostGame::detect(&old, new)
+                {
+                    self.show_post_game(card);
+                }
             }
             Event::RefreshFailed { id, error } => {
                 self.refreshing.remove(&id);
@@ -969,7 +1003,7 @@ impl App {
             }
             Event::ClipboardCleared => self.notify("Буфер обмена очищен"),
             Event::RiotClientLaunched => self.notify(if self.login_flow.is_some() {
-                "Riot Client открывается. Вставьте логин (Ctrl+V), затем нажмите «Пароль» на карточке"
+                "Riot Client открывается. Вставьте логин (Ctrl+V), затем вернитесь сюда и нажмите Enter — скопируется пароль"
             } else {
                 "Riot Client открывается. Вставьте логин (Ctrl+V)"
             }),
@@ -1002,7 +1036,7 @@ impl App {
                 self.settings.busy = false;
                 if result.is_ok() {
                     self.has_api_key = true;
-                    self.settings.key_input.clear();
+                    zeroize::Zeroize::zeroize(&mut self.settings.key_input);
                 }
                 self.settings.result =
                     Some(result.map(|()| "Ключ проверен и сохранён в системном хранилище"));
@@ -1083,6 +1117,9 @@ impl App {
                     view.set_players(result);
                 }
             }
+            // Аккаунт удалили, пока загружалась его история, — рассказывать уже не о чем.
+            Event::HistoryProgress { account, .. } | Event::HistoryDone { account, .. }
+                if !self.accounts.iter().any(|a| a.id == account) => {}
             Event::HistoryProgress { account, progress } => {
                 let before = self.history_loads.get(&account).map_or(0, |l| l.progress.saved);
                 self.history_loads.insert(account, HistoryLoad { progress, running: true, error: None });
@@ -1101,8 +1138,8 @@ impl App {
                     None => self.notify(format!("История {name} загружена, новых игр: {saved}")),
                 }
                 self.history_loads.insert(account, HistoryLoad { progress, running: false, error });
-                // Старые записи Арены загрузка обновила — открытые раньше больше не показываем.
-                self.match_cache.retain(|_, details| details.teams_known());
+                // Старые записи загрузка обновила — открытые раньше больше не показываем.
+                self.match_cache.retain(|_, details| !details.is_outdated());
                 self.reload_archive(account);
             }
             Event::InventoryLoaded { account, inventory } => {
@@ -1221,6 +1258,42 @@ impl App {
         }
     }
 
+    /// Карточка «после игры»: новая или дополненная, если прошлая про этот же аккаунт ещё видна.
+    fn show_post_game(&mut self, card: PostGame) {
+        match &mut self.post_game {
+            Some(current) if current.account == card.account && !current.expired() => current.merge(card),
+            _ => self.post_game = Some(card),
+        }
+        // Окно спрятано или не активно — расскажем уведомлением Windows.
+        self.desktop.toast_at = Some(Instant::now() + TOAST_DELAY);
+    }
+
+    /// Аккаунт, который сейчас в клиенте, если его нет в списке (ни своих, ни друзей).
+    fn guest(&self) -> Option<&Account> {
+        let guest = self.last_guest.as_ref().filter(|a| self.is_in_client(a))?;
+        (!self.accounts.iter().any(|a| self.is_in_client(a))).then_some(guest)
+    }
+
+    /// «+ в список»: добавить аккаунт из клиента без логина и пароля.
+    fn add_guest(&mut self) {
+        if self.adding_guest {
+            return;
+        }
+        let Some(guest) = self.guest() else {
+            self.notify("В клиенте нет аккаунта, которого не было бы в списке");
+            return;
+        };
+        let input = AccountInput {
+            riot_id: guest.riot_id.clone(),
+            region: guest.region,
+            note: String::new(),
+            tags: Vec::new(),
+            friend: false,
+        };
+        self.adding_guest = true;
+        self.backend.send(Command::AddAccount { input, credentials: Credentials::default() });
+    }
+
     fn lcu_connected(&self) -> bool {
         matches!(self.lcu, LcuStatus::Connected { .. })
     }
@@ -1326,8 +1399,8 @@ impl App {
         if let Some(details) = &cached {
             self.request_ranks(id, details);
         }
-        // Старую запись Арены показываем, но просим снова: вдруг теперь найдётся полная.
-        if !cached.as_ref().is_some_and(MatchDetails::teams_known) {
+        // Старую запись показываем, но просим снова: вдруг теперь найдётся полная.
+        if cached.as_ref().is_none_or(MatchDetails::is_outdated) {
             self.backend.send(Command::LoadMatch {
                 account: id,
                 match_id: summary.id.clone(),
@@ -1380,6 +1453,26 @@ impl App {
             "history" => {
                 if let Some(account) = self.accounts.iter().find(|a| a.history.len() >= 2) {
                     self.history_dialog = Some(HistoryDialog::new(account.id, account.history[0].queue));
+                }
+            }
+            // Первый аккаунт с историей — будто он в клиенте, а в списке его нет.
+            "guest" => {
+                if let Some(index) = self.accounts.iter().position(|a| a.history.len() >= 6) {
+                    let mut guest = self.accounts.remove(index);
+                    let puuid = guest.lcu_puuid.get_or_insert_with(|| "guest".into()).clone();
+                    // Последние точки одной очереди — будто это игры последнего часа.
+                    let queue = guest.history[guest.history.len() - 1].queue;
+                    guest.history.retain(|p| p.queue == queue);
+                    let from = guest.history.len().saturating_sub(6);
+                    guest.history.drain(..from);
+                    let step = 40 * 60;
+                    let first = unix_now() - guest.history.len() as i64 * step;
+                    for (n, point) in guest.history.iter_mut().enumerate() {
+                        point.taken_at = first + n as i64 * step;
+                    }
+                    self.lcu = LcuStatus::Connected { region: guest.region, riot_id: guest.riot_id.clone(), puuid };
+                    self.last_guest = Some(guest);
+                    self.debug_guest = true;
                 }
             }
             // Форма «Изменить» первого забаненного аккаунта (а если таких нет — просто первого).
@@ -1474,20 +1567,19 @@ impl App {
     /// подробностей, чемпионы и предметы обеих команд — окно подробностей. Недостающие
     /// просим у фонового потока (каждую один раз — см. `ImageStore::take_missing`).
     fn request_images(&mut self) {
-        let needed = self.accounts.iter().flat_map(|a| match &a.cache {
-            None => vec![ImageKey::Emblem(None)],
-            Some(cache) => vec![
-                ImageKey::Emblem(cache.ranked.solo.as_ref().map(|s| s.tier)),
-                ImageKey::Emblem(cache.ranked.flex.as_ref().map(|s| s.tier)),
-            ],
-        });
-        // Чемпионы пяти последних игр каждого аккаунта.
-        let champions = self
-            .accounts
-            .iter()
-            .filter_map(|a| a.cache.as_ref())
-            .flat_map(|c| c.recent_games().unwrap_or_default())
-            .map(|m| ImageKey::Champion(m.me.champion_id));
+        let mut needed = Vec::new();
+        // И аккаунт из клиента, которого нет в списке: карточка «после игры» бывает и у него.
+        for account in self.accounts.iter().chain(self.guest()) {
+            let Some(cache) = &account.cache else {
+                needed.push(ImageKey::Emblem(None));
+                continue;
+            };
+            needed.push(ImageKey::Emblem(cache.ranked.solo.as_ref().map(|s| s.tier)));
+            needed.push(ImageKey::Emblem(cache.ranked.flex.as_ref().map(|s| s.tier)));
+            // Чемпионы пяти последних игр.
+            let games = cache.recent_games().unwrap_or_default();
+            needed.extend(games.into_iter().map(|m| ImageKey::Champion(m.me.champion_id)));
+        }
         // Открытые подробности игры: её чемпион (заголовок) и все игроки с предметами.
         let header = self.match_dialog.iter().map(|d| ImageKey::Champion(d.summary.me.champion_id));
         let dialog = self
@@ -1498,9 +1590,9 @@ impl App {
             .flat_map(|p| {
                 // Чемпион и предметы (0 — пустой слот).
                 std::iter::once(ImageKey::Champion(p.stats.champion_id))
-                    .chain(p.stats.items.iter().filter(|&&id| id > 0).map(|&id| ImageKey::Item(id)))
+                    .chain(p.stats.all_items().into_iter().filter(|id| *id > 0).map(ImageKey::Item))
             });
-        for key in self.images.take_missing(needed.chain(champions).chain(header).chain(dialog)) {
+        for key in self.images.take_missing(needed.into_iter().chain(header).chain(dialog)) {
             self.backend.send(Command::LoadImage(key));
         }
     }
@@ -1588,6 +1680,7 @@ impl App {
     /// сессия и кнопки окна. Она же заголовок окна: за неё окно перетаскивают.
     fn header(&mut self, ui: &mut egui::Ui) {
         let session = self.client_session();
+        let unlisted = self.guest().is_some();
         let lobby_active = self.lobby.phase.is_active();
         let lobby_active = lobby_active || self.clash.is_shown();
         // Зелёная точка на «Друзьях»: кто-то из друзей сейчас в игре.
@@ -1640,7 +1733,7 @@ impl App {
                         ui.add_space(12.0);
                         ui.spacing_mut().item_spacing.x = 16.0;
                         if let Some(session) = &session {
-                            session_label(ui, session);
+                            session_label(ui, session, unlisted);
                         }
                         ui.label(RichText::new(status).font(theme::mono(12.0)).color(status_color))
                             .on_hover_text(status_hint);
@@ -1735,9 +1828,14 @@ impl App {
         self.dialogs(ctx);
     }
 
-    /// Соло-ранг аккаунта, в который выполнен вход в клиенте League (для цвета снега).
+    /// Что программа знает об аккаунте, который открыт в клиенте League, — из списка он или нет.
+    fn client_record(&self) -> Option<&Account> {
+        self.accounts.iter().find(|a| self.is_in_client(a)).or(self.guest())
+    }
+
+    /// Его соло-ранг (для цвета снега).
     fn client_solo(&self) -> Option<(&Account, &crate::riot::RankedStats)> {
-        let account = self.accounts.iter().find(|a| self.is_in_client(a))?;
+        let account = self.client_record()?;
         let solo = account.cache.as_ref()?.ranked.solo.as_ref()?;
         Some((account, solo))
     }
@@ -1806,7 +1904,11 @@ impl App {
         // Цвет снега: квадратики — белый, ранг в клиенте, цвета рангов; название — при наведении.
         let current = self.snow.color;
         let mut chosen = None;
-        let client_note = client.unwrap_or_else(|| "клиент League не запущен".into());
+        let client_note = client.unwrap_or_else(|| match &self.lcu {
+            LcuStatus::NotRunning => "клиент League не запущен".into(),
+            LcuStatus::Loading => "клиент League загружается".into(),
+            LcuStatus::Connected { .. } => "в solo/duo его пока нет".into(),
+        });
         let mut swatches = vec![
             (SnowColor::White, white, "белый".to_string()),
             (SnowColor::Client, tier.map_or(white, tier_color), format!("ранг в клиенте — {client_note}")),
@@ -1885,10 +1987,7 @@ impl App {
 
     /// Игровая сессия аккаунта, в который выполнен вход в клиенте.
     fn client_session(&self) -> Option<Session> {
-        self.accounts
-            .iter()
-            .find(|a| self.is_in_client(a))
-            .and_then(|a| history::session(&a.history, unix_now()))
+        self.client_record()?.session(unix_now())
     }
 
     /// Подвал (60 px): строка подсказок клавиш и под ней — командная строка или
@@ -2028,7 +2127,7 @@ impl App {
                 name: a.riot_id.to_string(),
             })
             .collect();
-        command::suggest(input, &targets, &account_list::all_tags(&self.accounts), self.cursor)
+        command::suggest(input, &targets, &account_list::all_tags(&self.accounts, self.view.friends), self.cursor)
     }
 
     /// Сообщение живёт NOTICE_DURATION; пока живёт — перерисуемся, когда пора его убрать.
@@ -2114,6 +2213,13 @@ impl App {
         ui.add_space(8.0);
 
         let friends = self.view.friends;
+        if !friends && let Some(guest) = self.guest() {
+            let session = guest.session(unix_now());
+            if terminal::guest_strip(ui, guest, session.as_ref(), self.adding_guest) {
+                out.push(Invocation::new(Action::AddFromClient));
+            }
+            ui.add_space(12.0);
+        }
         if !self.accounts.iter().any(|a| a.friend == friends) {
             let (empty, add, hint) = if friends {
                 (
@@ -2156,14 +2262,12 @@ impl App {
             live.insert(id, game.clone());
         }
         let scroll_to_cursor = std::mem::take(&mut self.scroll_to_cursor);
-        // Панели аккаунта нужно ~190 px, остальное — таблице.
-        // Зимой над панелью — место для снега.
+        // Зимой над панелью аккаунта — место для снега.
         let winter = self.snow.visible(unix_now());
         let details_gap = if winter { snow::CAP_GAP } else { 12.0 };
-        // У забаненного в панели на строку больше.
-        let now = unix_now();
-        let banned = visible.iter().any(|a| Some(a.id) == self.cursor && ban::active(a.ban.as_ref(), now).is_some());
-        let details_height = 184.0 + details_gap + if banned { 22.0 } else { 0.0 };
+        // Панели — сколько ей нужно, остальное — таблице.
+        let room = ui.available_height();
+        let below_table = ui.spacing().item_spacing.y + details_gap + self.details_height;
         let table = terminal::Table {
             accounts: &visible,
             cursor: self.cursor,
@@ -2173,28 +2277,45 @@ impl App {
             refreshing: &self.refreshing,
             errors: &self.errors,
             scroll_to_cursor,
-            max_height: (ui.available_height() - details_height).max(terminal::ROW_HEIGHT * 3.0),
+            max_height: room - below_table,
         };
-        if let Some(id) = table.show(ui) {
-            out.push(Invocation::on(Action::Select, id));
-        }
-        ui.add_space(details_gap);
-        if let Some(account) = visible.iter().find(|a| Some(a.id) == self.cursor) {
-            if winter {
-                let top = ui.cursor().top();
-                self.snow.panel_area(ui.max_rect().left(), top, ui.max_rect().width());
+        let details = visible.iter().find(|a| Some(a.id) == self.cursor).map(|account| terminal::Details {
+            account,
+            in_client: in_client == Some(account.id),
+            live: live.get(&account.id),
+            refreshing: self.refreshing.contains(&account.id),
+            error: self.errors.get(&account.id),
+            login_pending: self.login_flow.as_ref().is_some_and(|f| f.id == account.id),
+        });
+        // Таблица и панель под ней; возвращает высоту панели.
+        let snow = &mut self.snow;
+        let mut list = |ui: &mut egui::Ui| {
+            if let Some(id) = table.show(ui) {
+                out.push(Invocation::on(Action::Select, id));
             }
-            let details = terminal::Details {
-                account,
-                in_client: in_client == Some(account.id),
-                live: live.get(&account.id),
-                refreshing: self.refreshing.contains(&account.id),
-                error: self.errors.get(&account.id),
-                login_pending: self.login_flow.as_ref().is_some_and(|f| f.id == account.id),
-            };
-            if let Some(run) = details.show(ui) {
-                out.push(run);
+            ui.add_space(details_gap);
+            let top = ui.cursor().top();
+            if let Some(details) = &details {
+                if winter {
+                    snow.panel_area(ui.max_rect().left(), top, ui.max_rect().width());
+                }
+                if let Some(run) = details.show(ui) {
+                    out.push(run);
+                }
             }
+            ui.cursor().top() - ui.spacing().item_spacing.y - top
+        };
+        let height = if room >= terminal::Table::MIN_HEIGHT + below_table {
+            list(ui)
+        } else {
+            // В самом маленьком окне всё сразу не помещается — тогда прокручивается вся страница.
+            egui::ScrollArea::vertical().id_salt("accounts_page").auto_shrink(false).show(ui, list).inner
+        };
+        if (height - self.details_height).abs() > 0.5 {
+            // Высота изменилась — раскладываем этот же кадр заново, чтобы панель не дёргалась.
+            self.details_height = height;
+            self.scroll_to_cursor |= scroll_to_cursor;
+            ui.ctx().request_discard("другая высота панели аккаунта");
         }
         out
     }
@@ -2403,6 +2524,7 @@ impl App {
             A::Last => self.move_cursor(100_000),
             A::RefreshAll => self.refresh_all(),
             A::Add => self.open_add_form(),
+            A::AddFromClient => self.add_guest(),
             A::MarkAll => {
                 let visible: Vec<AccountId> = self.view.apply(&self.accounts).iter().map(|a| a.id).collect();
                 // Все уже отмечены — снимаем отметки, иначе отмечаем все видимые.
@@ -2667,7 +2789,7 @@ impl App {
     /// Следующий (`step = 1`) или предыдущий (`-1`) тег фильтра; «все» — тоже вариант.
     fn cycle_tag(&mut self, step: isize) {
         let mut options: Vec<Option<String>> = vec![None];
-        options.extend(account_list::all_tags(&self.accounts).into_iter().map(Some));
+        options.extend(account_list::all_tags(&self.accounts, self.view.friends).into_iter().map(Some));
         let current = options
             .iter()
             .position(|option| match (option, &self.view.tag) {
@@ -2701,6 +2823,10 @@ impl App {
             Page::Accounts => self.switch_list(false),
             Page::Friends => self.switch_list(true),
             _ => self.search_open = false,
+        }
+        if screen == Page::Settings {
+            // Автозапуск могли выключить и в «Диспетчере задач».
+            self.desktop.autostart = autostart::is_enabled();
         }
         self.page = screen;
     }
@@ -3160,10 +3286,10 @@ impl App {
         ui.add(
             egui::Label::new(
                 RichText::new(
-                    "Экспорт сохраняет в файл JSON Riot ID, регионы, теги и заметки — например, \
+                    "Экспорт сохраняет в файл JSON Riot ID, регионы, теги, заметки и баны — например, \
                      чтобы перенести список на другой компьютер. Логины и пароли в файл НЕ попадают: \
                      они хранятся только в системном хранилище паролей, после импорта их нужно \
-                     ввести заново (кнопка «Изменить» на строке аккаунта). Импорт добавляет \
+                     ввести заново (клавиша e — изменить аккаунт). Импорт добавляет \
                      только те аккаунты, которых ещё нет в списке.",
                 )
                 .size(12.0)
@@ -3238,13 +3364,14 @@ impl App {
         );
         ui.add_space(8.0);
         let busy = self.transfer.busy;
-        ui.add_enabled(
+        let field = ui.add_enabled(
             !busy,
             egui::TextEdit::singleline(&mut self.transfer.vault_password)
                 .password(true)
                 .hint_text(format!("Пароль копии — не меньше {} символов", vault::MIN_PASSWORD_CHARS))
                 .desired_width(360.0),
         );
+        widgets::forget_typed(ui, &field);
         ui.add_space(8.0);
         let strong = vault::check_password(&self.transfer.vault_password).is_ok();
         let mut picked = None;
@@ -3393,6 +3520,7 @@ impl App {
                 .hint_text("RGAPI-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
                 .desired_width(f32::INFINITY),
         );
+        widgets::forget_typed(ui, &field);
         let typed = !self.settings.key_input.trim().is_empty();
         let enter_pressed = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
@@ -3660,42 +3788,28 @@ fn debug_lobby(stage: &str) -> LobbyState {
 }
 
 /// «сессия 3W 2L +17 LP» в шапке; подробности — при наведении.
-fn session_label(ui: &mut egui::Ui, session: &Session) {
-    let font = theme::mono(12.0);
-    let format = |color| egui::text::TextFormat::simple(font.clone(), color);
-    let mut job = egui::text::LayoutJob::default();
-    job.append("сессия ", 0.0, format(theme::TEXT_HINT));
-    let record = match session.losses() {
-        Some(losses) => format!("{}W {losses}L", session.wins()),
-        None => format!("{}W", session.wins()),
-    };
-    job.append(&record, 0.0, format(theme::TEXT));
-    for (queue, progress) in &session.queues {
-        // Две очереди — подписываем, какая где; одна — просто число.
-        let text = if session.queues.len() > 1 {
-            format!(" {} {}", queue.label().to_lowercase(), history::signed_lp(progress.lp))
-        } else {
-            format!(" {}", history::signed_lp(progress.lp))
-        };
-        job.append(&text, 0.0, format(rank_history::lp_color(progress.lp)));
-    }
-    ui.label(job).on_hover_ui(|ui| {
+/// `unlisted` — это аккаунт, которого нет в списке.
+fn session_label(ui: &mut egui::Ui, session: &Session, unlisted: bool) {
+    ui.label(terminal::session_job(session, &theme::mono(12.0))).on_hover_ui(|ui| {
         ui.label(RichText::new("Игровая сессия").size(12.5).semibold().color(theme::TEXT));
-        for (queue, progress) in &session.queues {
-            ui.label(
-                RichText::new(format!("{}: {} · {}", queue.label(), history::signed_lp(progress.lp), progress.record()))
-                    .size(11.5)
-                    .color(theme::TEXT),
-            );
+        for result in &session.queues {
+            let lp = result.lp.map(|lp| format!("{} · ", history::signed_lp(lp))).unwrap_or_default();
+            let text = format!("{}: {lp}{}W {}L", result.queue.label(), result.wins, result.losses);
+            ui.label(RichText::new(text).size(11.5).color(theme::TEXT));
         }
-        ui.label(
-            RichText::new(format!(
-                "Началась {}. Сессия — игры без перерывов дольше 3 часов.",
-                crate::ui::format::relative_time(session.started_at)
-            ))
-            .size(11.0)
-            .color(theme::TEXT_MUTED),
-        );
+        let mut notes = vec![format!(
+            "Началась {}. Сессия — ранговые игры без перерывов дольше 3 часов.",
+            crate::ui::format::relative_time(session.started_at)
+        )];
+        if session.queues.iter().any(|q| q.lp.is_none()) {
+            notes.push("LP не видно: ранга прямо перед этими играми программа не знает.".into());
+        }
+        if unlisted {
+            notes.push("Этого аккаунта нет в списке.".into());
+        }
+        for note in notes {
+            ui.label(RichText::new(note).size(11.0).color(theme::TEXT_MUTED));
+        }
     });
 }
 
