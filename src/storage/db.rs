@@ -14,6 +14,7 @@ use crate::ban::Ban;
 use crate::error::{AppError, AppResult};
 use crate::history::{self, DAY, HISTORY_DAYS, Queue, RankPoint, RankedGame};
 use crate::lobby::Meeting;
+use crate::penalty::Penalty;
 use crate::riot::models::{FETCH_MATCHES, RECENT_MATCHES, has_assigned_roles, has_lanes, teams_known};
 use crate::riot::{
     AccountSnapshot, DataSource, Division, MatchDetails, MatchSummary, RankedQueues, RankedStats, Region,
@@ -115,6 +116,10 @@ const MIGRATIONS: &[&str] = &[
     // v7: бан аккаунта (JSON, см. ban.rs). NULL — бана нет или о нём не знаем.
     r#"
     ALTER TABLE accounts ADD COLUMN ban_json TEXT;
+    "#,
+    // v8: карточки наказаний (JSON-массив, см. penalty.rs). NULL — ни одной не видели.
+    r#"
+    ALTER TABLE accounts ADD COLUMN penalties_json TEXT;
     "#,
 ];
 
@@ -428,7 +433,10 @@ impl Db {
             ],
         )?;
         if identity_changed && !same_player {
-            tx.execute("UPDATE accounts SET puuid = NULL, lcu_puuid = NULL, ban_json = NULL WHERE id = ?1", [id])?;
+            tx.execute(
+                "UPDATE accounts SET puuid = NULL, lcu_puuid = NULL, ban_json = NULL, penalties_json = NULL WHERE id = ?1",
+                [id],
+            )?;
             tx.execute("DELETE FROM account_cache WHERE account_id = ?1", [id])?;
             tx.execute("DELETE FROM rank_history WHERE account_id = ?1", [id])?;
             tx.execute("DELETE FROM matches WHERE account_id = ?1", [id])?;
@@ -442,6 +450,23 @@ impl Db {
         let json = ban.map(to_json).transpose()?;
         self.conn
             .execute("UPDATE accounts SET ban_json = ?1 WHERE id = ?2", params![json, id])?;
+        Ok(())
+    }
+
+    /// Карточки наказаний, новые первыми. Испорченная запись — то же, что её нет.
+    pub fn penalties(&self, id: AccountId) -> AppResult<Vec<Penalty>> {
+        let json: Option<String> = self
+            .conn
+            .query_row("SELECT penalties_json FROM accounts WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        Ok(json.and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default())
+    }
+
+    pub fn set_penalties(&mut self, id: AccountId, penalties: &[Penalty]) -> AppResult<()> {
+        let json = to_json(&penalties)?;
+        self.conn
+            .execute("UPDATE accounts SET penalties_json = ?1 WHERE id = ?2", params![json, id])?;
         Ok(())
     }
 
@@ -1246,6 +1271,20 @@ mod tests {
         db.set_ban(a.id, Some(&ban)).unwrap();
         db.set_ban(a.id, None).unwrap();
         assert_eq!(db.get_account(a.id).unwrap().ban, None);
+    }
+
+    #[test]
+    fn penalties_are_kept_until_the_account_becomes_another_player() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.insert_account(&input("Name#EUW", Region::Euw)).unwrap();
+        assert_eq!(db.penalties(a.id).unwrap(), []);
+        let list = vec![Penalty { id: "7".into(), kind: "CHAT".into(), saved_at: 5, ..Penalty::default() }];
+        db.set_penalties(a.id, &list).unwrap();
+        db.save_snapshot(a.id, &snapshot("p", "Name#EUW"), 1).unwrap();
+        db.update_account(a.id, &input("New#EUW", Region::Euw), true).unwrap();
+        assert_eq!(db.penalties(a.id).unwrap(), list, "сменил ник");
+        db.update_account(a.id, &input("Other#EUW", Region::Euw), false).unwrap();
+        assert_eq!(db.penalties(a.id).unwrap(), [], "другой игрок");
     }
 
     #[test]

@@ -1153,6 +1153,13 @@ impl App {
                     view.inventory = Some(inventory);
                 }
             }
+            Event::PenaltiesLoaded { account, penalties } => {
+                if let Some(view) = &mut self.profile_view
+                    && view.account == account
+                {
+                    view.penalties = Some(penalties);
+                }
+            }
             Event::Inventories(list) => self.inventories = Some(list.into_iter().collect()),
             Event::UpdateChecked { result, manual } => self.update_checked(result, manual),
             Event::UpdateProgress { received, total } => self.update.progress = Some((received, total)),
@@ -1508,6 +1515,17 @@ impl App {
             "profile" => {
                 if let Some(account) = self.accounts.iter().find(|a| a.archived_games > 0) {
                     self.profile_view = Some(ProfileView::new(account.id));
+                    self.backend.send(Command::LoadGames(account.id));
+                    self.backend.send(Command::LoadPlayers(account.id));
+                    self.backend.send(Command::LoadInventory(account.id));
+                    self.backend.send(Command::LoadPenalties(account.id));
+                }
+            }
+            // «Профиль» на таблице наказаний с выдуманными карточками.
+            "penalties" => {
+                if let Some(account) = self.accounts.iter().find(|a| a.archived_games > 0) {
+                    let games = account.cache.as_ref().and_then(|c| c.matches.as_deref()).unwrap_or_default();
+                    self.profile_view = Some(ProfileView::debug_penalties(account.id, games));
                     self.backend.send(Command::LoadGames(account.id));
                     self.backend.send(Command::LoadPlayers(account.id));
                     self.backend.send(Command::LoadInventory(account.id));
@@ -2682,6 +2700,7 @@ impl App {
                 self.backend.send(Command::LoadGames(id));
                 self.backend.send(Command::LoadPlayers(id));
                 self.backend.send(Command::LoadInventory(id));
+                self.backend.send(Command::LoadPenalties(id));
             }
             A::Game(n) => match game {
                 Some(match_id) => self.card_action(CardAction::OpenMatch(match_id), id),
@@ -2887,12 +2906,16 @@ impl App {
             self.collection = None;
         }
         if let Some(view) = &mut self.profile_view {
-            let close = match self.accounts.iter().find(|a| a.id == view.account) {
-                Some(account) => view.show(ctx, account),
-                None => true,
-            };
+            // Поверх «Профиля» тоже могут открыться подробности игры: тогда клавиши им.
+            let keys = self.match_dialog.is_none();
+            let owner = self.accounts.iter().find(|a| a.id == view.account);
+            let close = owner.is_none_or(|account| view.show(ctx, keys, account));
+            let opened = view.open_match.take().zip(owner.map(|a| (a.id, a.riot_id.clone())));
             if close {
                 self.profile_view = None;
+            }
+            if let Some((summary, (id, owner))) = opened {
+                self.open_match(id, owner, summary);
             }
         }
         // «Все игры» — под подробностями игры: клавиши ему, только когда подробности закрыты.

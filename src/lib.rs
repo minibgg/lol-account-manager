@@ -28,6 +28,7 @@ pub mod lobby_cache;
 pub mod messages;
 pub mod notify;
 pub mod overview;
+pub mod penalty;
 pub mod profile;
 pub mod riot;
 pub mod ruin;

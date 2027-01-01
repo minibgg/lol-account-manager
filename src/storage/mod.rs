@@ -17,6 +17,7 @@ pub use secrets::{Credentials, Secrets};
 
 use crate::ban::Ban;
 use crate::error::{AppError, AppResult};
+use crate::penalty::Penalty;
 use crate::riot::{AccountSnapshot, ApiKey, MatchDetails, MatchSummary, RiotId};
 
 pub const APP_DIR: &str = "lol-account-manager";
@@ -191,6 +192,14 @@ impl Storage {
     /// Записать бан аккаунта (`None` — бана нет).
     pub fn set_ban(&mut self, id: AccountId, ban: Option<&Ban>) -> AppResult<()> {
         self.db.set_ban(id, ban)
+    }
+
+    pub fn penalties(&self, id: AccountId) -> AppResult<Vec<Penalty>> {
+        self.db.penalties(id)
+    }
+
+    pub fn set_penalties(&mut self, id: AccountId, penalties: &[Penalty]) -> AppResult<()> {
+        self.db.set_penalties(id, penalties)
     }
 
     /// Удаляет аккаунт вместе с логином и паролем.

@@ -24,6 +24,7 @@ use super::models::{
 use super::riot_client::RiotClientAuth;
 use crate::ban::{self, LoginInfo};
 use crate::error::{AppError, AppResult};
+use crate::penalty::{self, Penalty};
 use crate::riot::client::encode_segment;
 use crate::riot::models::FETCH_MATCHES;
 use crate::riot::{
@@ -426,6 +427,23 @@ impl LcuClient {
                 games_left: i64::from(games),
                 until: 0,
             });
+        }
+        list
+    }
+
+    /// Карточки наказаний аккаунта, в который вошли (см. penalty.rs); пусто — их нет или
+    /// клиент не ответил. Спрашиваем все версии функции: какую из них заполняет Riot,
+    /// неизвестно.
+    pub async fn penalties(&self, now: i64) -> Vec<Penalty> {
+        let mut list = Vec::new();
+        for path in ["v3/reform-cards", "v2/reform-card", "v1/reform-card"] {
+            let path = format!("/lol-player-behavior/{path}");
+            // Когда карточек нет, клиент отвечает 404 или пустотой — это не ошибка.
+            if let Ok(Some(answer)) = self.get_json::<serde_json::Value>(&path).await {
+                let found = penalty::parse(&answer, now);
+                debug!(path, cards = found.len(), "карточки наказаний");
+                penalty::merge(&mut list, found);
+            }
         }
         list
     }

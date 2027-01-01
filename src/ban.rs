@@ -86,7 +86,7 @@ impl Ban {
 
 /// «6 дн 4 ч», «4 ч 10 мин», «40 мин»: две старшие единицы, нулевую вторую не пишем.
 /// Минуты — с округлением вверх, чтобы не было «0 мин».
-fn left(secs: i64, [d, h, m]: [&str; 3], gap: &str) -> String {
+pub fn left(secs: i64, [d, h, m]: [&str; 3], gap: &str) -> String {
     let minutes = (secs.max(1) + MINUTE - 1) / MINUTE;
     let (days, hours, mins) = (minutes / (24 * 60), minutes / 60 % 24, minutes % 60);
     let (first, second) = match (days, hours) {

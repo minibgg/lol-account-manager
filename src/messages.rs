@@ -27,6 +27,7 @@ use crate::images::{ImageBytes, ImageKey};
 use crate::lcu::LcuStatus;
 use crate::clash::{ClashHistory, ClashState, HistoryRequest};
 use crate::lobby::{LiveGame, LobbyState};
+use crate::penalty::Penalty;
 use crate::riot::{DataSource, Inventory, MatchDetails, MatchSummary, RankedQueues, RiotId};
 use crate::storage::{Account, AccountId, AccountInput, ArchivedPlayer, Credentials, SecretChange};
 use crate::update::UpdateInfo;
@@ -150,6 +151,8 @@ pub enum Command {
     /// Инвентарь аккаунта — для окна «Профиль»: свежий из клиента League, если в нём
     /// выполнен вход в этот аккаунт, иначе последний сохранённый.
     LoadInventory(AccountId),
+    /// Сохранённые карточки наказаний аккаунта — для окна «Профиль».
+    LoadPenalties(AccountId),
     /// Сохранённые инвентари всех аккаунтов — для окна «Коллекция»
     /// (поиск чемпиона или образа по всем аккаунтам).
     LoadInventories,
@@ -323,6 +326,11 @@ pub enum Event {
     InventoryLoaded {
         account: AccountId,
         inventory: Option<Inventory>,
+    },
+    /// Ответ на `LoadPenalties`; приходит и сам, когда клиент показал новую карточку.
+    PenaltiesLoaded {
+        account: AccountId,
+        penalties: Vec<Penalty>,
     },
     /// Ответ на `LoadInventories`: аккаунт → последний сохранённый инвентарь
     /// (аккаунтов, которые ни разу не открывали в клиенте, здесь нет).

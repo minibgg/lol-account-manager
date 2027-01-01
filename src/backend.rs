@@ -39,6 +39,7 @@ use crate::lcu::riot_client;
 use crate::lcu::{LcuClient, LcuStatus, lockfile};
 use crate::lobby::{self, LiveGame, LobbyPhase, LobbyPlayer, LobbyState, PlayerProfile};
 use crate::lobby_cache::{Job, LobbyCache, PlayerStore};
+use crate::penalty;
 use crate::messages::{Command, CredentialKind, Event, HistoryProgress, ImportReport, LeagueDirInfo, Secret};
 use crate::riot::{
     AccountSnapshot, ApiKey, DataSource, Inventory, MatchDetails, MatchSummary, PlayerStats, RankedQueues, Region, RiotClient,
@@ -1466,8 +1467,11 @@ impl Worker {
         loop {
             let pause = match self.lcu.login_info(unix_now()).await {
                 Ok(info) => {
-                    if let Err(e) = self.save_ban(info).await {
+                    if let Err(e) = self.save_ban(info.clone()).await {
                         warn!(error = %e, "бан не сохранился");
+                    }
+                    if let Err(e) = self.save_penalties(info).await {
+                        warn!(error = %e, "карточка наказания не сохранилась");
                     }
                     BAN_RECHECK_INTERVAL
                 }
@@ -1475,6 +1479,37 @@ impl Worker {
             };
             tokio::time::sleep(pause).await;
         }
+    }
+
+    /// Запомнить карточки наказаний, которые сейчас показывает клиент, если это аккаунт из списка.
+    async fn save_penalties(&self, info: LoginInfo) -> AppResult<()> {
+        let found = self.lcu.penalties(unix_now()).await;
+        if found.is_empty() {
+            return Ok(());
+        }
+        // Пока спрашивали, могли войти в другой аккаунт — чужую карточку не записываем.
+        if self.lcu.login_info(unix_now()).await?.puuid != info.puuid {
+            return Ok(());
+        }
+        let changed = self
+            .with_storage(move |s| {
+                let accounts = s.list_accounts()?;
+                let Some(account) = logged_in_account(&accounts, &info) else {
+                    return Ok(None);
+                };
+                let mut penalties = s.penalties(account.id)?;
+                if !penalty::merge(&mut penalties, found) {
+                    return Ok(None);
+                }
+                s.set_penalties(account.id, &penalties)?;
+                Ok(Some((account.id, penalties)))
+            })
+            .await?;
+        if let Some((account, penalties)) = changed {
+            info!(account, count = penalties.len(), "клиент: карточка наказания");
+            self.events.send(Event::PenaltiesLoaded { account, penalties });
+        }
+        Ok(())
     }
 
     /// Записать, что клиент сказал о бане, если это аккаунт из списка и что-то изменилось.
@@ -1748,6 +1783,10 @@ impl Worker {
                     worker.stop_history(account);
                 }
                 Command::LoadInventory(account) => worker.send_inventory(account).await,
+                Command::LoadPenalties(account) => {
+                    let penalties = worker.with_storage(move |s| s.penalties(account)).await.unwrap_or_default();
+                    worker.events.send(Event::PenaltiesLoaded { account, penalties });
+                }
                 Command::LoadInventories => {
                     let list = worker.inventories().await;
                     worker.events.send(Event::Inventories(list));

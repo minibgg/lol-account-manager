@@ -1,18 +1,20 @@
 //! Окно «Профиль» (клавиша i): статистика аккаунта по архиву игр. Сверху — ранги
 //! и оценка сгорания, общий итог (винрейт, KDA, CS и урон в минуту), последние игры
-//! буквами W/L; ниже — таблица чемпионов или напарников (с кем играли вместе).
+//! буквами W/L; ниже — таблица чемпионов, напарников (с кем играли вместе) или наказаний.
 //!
-//! Клавиши: Tab — очередь, ← → — период, s — сортировка, n — чемпионы / напарники,
-//! Enter — напарник на OP.GG, ↑ ↓ PgUp PgDn Home End — курсор, Esc — закрыть.
+//! Клавиши: Tab — очередь, ← → — период, s — сортировка, n — чемпионы / напарники /
+//! наказания, Enter — напарник на OP.GG или раскрыть наказание, c — скопировать его сообщения, ↑ ↓ PgUp PgDn Home End — курсор, Esc — закрыть.
 
 use std::collections::HashMap;
 
 use eframe::egui::{self, Align, Layout, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 
+use crate::ban;
 use crate::decay;
 use crate::error::AppError;
 use crate::history::{DAY, Queue};
 use crate::lobby::{self, Position};
+use crate::penalty::{GameChat, Penalty};
 use crate::profile::{self, ChampionSort, ChampionStats, PARTNER_MIN_GAMES, PartnerStats, Totals};
 use crate::riot::{Inventory, MatchSummary, RiotId};
 use crate::storage::{Account, AccountId, ArchivedPlayer, unix_now};
@@ -36,15 +38,17 @@ const WIDTH: f32 = 820.0;
 enum Table {
     Champions,
     Partners,
+    Penalties,
 }
 
 impl Table {
-    const ALL: [Self; 2] = [Self::Champions, Self::Partners];
+    const ALL: [Self; 3] = [Self::Champions, Self::Partners, Self::Penalties];
 
     fn label(self) -> &'static str {
         match self {
             Self::Champions => "чемпионы",
             Self::Partners => "напарники",
+            Self::Penalties => "наказания",
         }
     }
 }
@@ -111,6 +115,12 @@ pub struct ProfileView {
     pub inventory: Option<Option<Inventory>>,
     /// Союзники по играм: номер игры → Riot ID. `None` — ещё грузятся.
     pub teammates: Option<Result<HashMap<String, Vec<RiotId>>, AppError>>,
+    /// Карточки наказаний, новые первыми. `None` — ещё грузятся.
+    pub penalties: Option<Vec<Penalty>>,
+    /// Попросили подробности этой игры (из карточки наказания) — окно откроет приложение.
+    pub open_match: Option<MatchSummary>,
+    /// Какая карточка раскрыта.
+    open_penalty: Option<usize>,
     filter: Filter,
     period: Period,
     sort: ChampionSort,
@@ -142,6 +152,9 @@ impl ProfileView {
             games: None,
             inventory: None,
             teammates: None,
+            penalties: None,
+            open_match: None,
+            open_penalty: Some(0),
             filter: Filter::All,
             period: Period::All,
             sort: ChampionSort::Games,
@@ -151,6 +164,35 @@ impl ProfileView {
             offset: 0.0,
             open_cursor: false,
             computed: None,
+        }
+    }
+
+    /// Только для отладки (LOLAM_DEBUG_PAGE=penalties): выдуманные карточки по играм аккаунта.
+    pub fn debug_penalties(account: AccountId, games: &[MatchSummary]) -> Self {
+        let now = unix_now();
+        let list = |texts: &[&str]| texts.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        let id = |index: usize| games.get(index).and_then(game_number).or(Some(482_113_907));
+        let card = |until, chats| Penalty {
+            kind: "CHAT_RESTRICTION".into(),
+            reason: "VERBAL_ABUSE".into(),
+            until: Some(until),
+            chats,
+            riot_text: "Ваше общение в этих играх нарушило правила поведения.".into(),
+            saved_at: now - DAY,
+            ..Penalty::default()
+        };
+        let first = GameChat {
+            game_id: id(0),
+            before: list(&["опять мид забрали, ну спасибо"]),
+            during: list(&["лес ты вообще играешь?", "худший лесник на сервере, удали игру"]),
+            after: list(&["репорт лесу, 0 пользы"]),
+        };
+        let second = GameChat { game_id: Some(482_098_251), during: list(&["бот, хватит умирать"]), ..GameChat::default() };
+        let old = GameChat { during: list(&["топ, ты бот?"]), ..GameChat::default() };
+        Self {
+            penalties: Some(vec![card(now + 6 * DAY + 4 * 3600, vec![first, second]), card(now - 80 * DAY, vec![old])]),
+            table: Table::Penalties,
+            ..Self::new(account)
         }
     }
 
@@ -209,29 +251,39 @@ impl ProfileView {
         }
     }
 
-    /// Рисует окно. Возвращает true — «закрыть».
-    pub fn show(&mut self, ctx: &egui::Context, account: &Account) -> bool {
+    /// Рисует окно. `keys` — false, если поверх открыты подробности игры: тогда клавиши
+    /// достаются им. Возвращает true — «закрыть».
+    pub fn show(&mut self, ctx: &egui::Context, keys: bool, account: &Account) -> bool {
         let now = unix_now();
         // Забираем посчитанное на время кадра (окну нужен &mut self) и кладём обратно в конце.
         let computed = self.computed(now);
-        let close = self.draw(ctx, account, now, &computed);
+        let close = self.draw(ctx, keys, account, now, &computed);
         self.computed = Some(computed);
         close
     }
 
-    fn draw(&mut self, ctx: &egui::Context, account: &Account, now: i64, computed: &Computed) -> bool {
+    fn draw(&mut self, ctx: &egui::Context, keys: bool, account: &Account, now: i64, computed: &Computed) -> bool {
         let (games, champions, partners) = (&computed.games, &computed.champions, &computed.partners);
         let count = match self.table {
             Table::Champions => champions.len(),
             Table::Partners => partners.len(),
+            Table::Penalties => self.penalties.as_ref().map_or(0, Vec::len),
         };
-        self.handle_keys(ctx, count);
-        // Enter на напарнике — его профиль на OP.GG.
-        if std::mem::take(&mut self.open_cursor)
-            && self.table == Table::Partners
-            && let Some(partner) = partners.get(self.cursor)
-        {
-            ctx.open_url(egui::OpenUrl::new_tab(lobby::opgg_profile_url(account.region, &partner.riot_id)));
+        if keys {
+            self.handle_keys(ctx, count);
+        }
+        // Enter на напарнике — его профиль на OP.GG, на наказании — раскрыть или свернуть.
+        if std::mem::take(&mut self.open_cursor) {
+            match self.table {
+                Table::Champions => {}
+                Table::Partners => {
+                    if let Some(partner) = partners.get(self.cursor) {
+                        let url = lobby::opgg_profile_url(account.region, &partner.riot_id);
+                        ctx.open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
+                Table::Penalties => self.toggle_penalty(self.cursor),
+            }
         }
 
         let mut close = false;
@@ -247,6 +299,8 @@ impl ProfileView {
                 self.switches(ui);
                 separator(ui);
                 match &self.games {
+                    // Наказания от архива игр не зависят: место итога тоже им.
+                    _ if self.table == Table::Penalties => self.penalties_list(ui, keys, now, height + 100.0),
                     None => {
                         ui.label(RichText::new("загружаю архив…").font(theme::mono(FONT)).color(theme::TEXT_MUTED));
                     }
@@ -270,11 +324,12 @@ impl ProfileView {
                                 });
                             }
                             Table::Partners => self.partners_table(ui, partners, height),
+                            Table::Penalties => {}
                         }
                     }
                 }
             });
-        close || modal.should_close()
+        close || (keys && modal.should_close())
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, count: usize) {
@@ -386,7 +441,13 @@ impl ProfileView {
             ui.spacing_mut().item_spacing.x = 12.0;
             terminal::key_button(ui, "n", "таблица", false);
             for table in Table::ALL {
-                if word(ui, table.label(), table == self.table) {
+                // У наказаний — ещё и сколько их: иначе о карточке не узнать, не открыв таблицу.
+                let count = self.penalties.as_ref().map_or(0, Vec::len);
+                let label = match table {
+                    Table::Penalties if count > 0 => format!("{} {count}", table.label()),
+                    _ => table.label().to_string(),
+                };
+                if word(ui, &label, table == self.table) {
                     self.table = table;
                     changed = true;
                 }
@@ -394,6 +455,12 @@ impl ProfileView {
             if self.table == Table::Partners {
                 ui.add_space(16.0);
                 terminal::key_button(ui, "enter", "op.gg", false);
+            }
+            if self.table == Table::Penalties && self.penalties.as_ref().is_some_and(|p| !p.is_empty()) {
+                ui.add_space(16.0);
+                if terminal::key_button(ui, "enter", "раскрыть", false).clicked() {
+                    self.toggle_penalty(self.cursor);
+                }
             }
         });
         if changed {
@@ -424,6 +491,133 @@ impl ProfileView {
                 });
             }
         }
+    }
+
+    fn toggle_penalty(&mut self, index: usize) {
+        self.open_penalty = (self.open_penalty != Some(index)).then_some(index);
+    }
+
+    /// Наказания: строка на карточку, раскрытая — с сообщениями.
+    fn penalties_list(&mut self, ui: &mut egui::Ui, keys: bool, now: i64, height: f32) {
+        let hint = |ui: &mut egui::Ui, text: &str| {
+            ui.add(egui::Label::new(RichText::new(text).font(theme::mono(FONT)).color(theme::TEXT_HINT)).wrap());
+        };
+        // Забираем список на время кадра: строкам нужен &mut self.
+        let Some(penalties) = self.penalties.take() else {
+            hint(ui, "загружаю наказания…");
+            return;
+        };
+        if penalties.is_empty() {
+            hint(
+                ui,
+                "наказаний программа не видела: карточку с сообщениями она запоминает, когда вы входите \
+                 в наказанный аккаунт в клиенте League на этом компьютере",
+            );
+        }
+        let scroll = std::mem::take(&mut self.scroll_to_cursor);
+        egui::ScrollArea::vertical()
+            .id_salt("profile_penalties")
+            .max_height(height)
+            // Без этого список в окне сжимается до нескольких строк, даже когда место есть.
+            .min_scrolled_height(height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (index, penalty) in penalties.iter().enumerate() {
+                    let open = self.open_penalty == Some(index);
+                    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+                    penalty_row(ui, rect, penalty, now, open, index == self.cursor, response.hovered());
+                    if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.cursor = index;
+                        self.toggle_penalty(index);
+                    }
+                    if scroll && index == self.cursor {
+                        ui.scroll_to_rect(rect, None);
+                    }
+                    if open {
+                        self.penalty_card(ui, keys, penalty);
+                    }
+                }
+            });
+        self.penalties = Some(penalties);
+    }
+
+    /// Раскрытая карточка: сообщения по играм, текст Riot, «скопировать».
+    fn penalty_card(&mut self, ui: &mut egui::Ui, keys: bool, penalty: &Penalty) {
+        let font = theme::mono(FONT);
+        let k = theme::TEXT_HINT;
+        let frame = egui::Frame::new().inner_margin(Margin { left: 16, right: 8, top: 4, bottom: 8 });
+        frame.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            if penalty.messages_count() == 0 {
+                ui.label(job(&[("Riot не прислал сообщения", theme::TEXT_MUTED)], &font));
+            }
+            for chat in &penalty.chats {
+                self.chat_box(ui, chat);
+            }
+            if !penalty.riot_text.is_empty() {
+                let text = job(&[("от Riot: ", k), (&penalty.riot_text, theme::TEXT_MUTED)], &font);
+                ui.add(egui::Label::new(text).wrap());
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let saved = format!("сохранено {}", format::local_datetime(penalty.saved_at));
+                ui.label(job(&[(&saved, k)], &font));
+                if penalty.messages_count() > 0 {
+                    let clicked = terminal::key_button(ui, "c", "скопировать сообщения", false).clicked();
+                    let pressed = keys && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::C));
+                    if clicked || pressed {
+                        ui.ctx().copy_text(messages_text(penalty));
+                    }
+                }
+            });
+        });
+    }
+
+    /// Сообщения одной игры. Игра есть в архиве — с чемпионом, счётом и кнопкой «игра».
+    fn chat_box(&mut self, ui: &mut egui::Ui, chat: &GameChat) {
+        let font = theme::mono(FONT);
+        let k = theme::TEXT_HINT;
+        let game = match (&self.games, chat.game_id) {
+            (Some(Ok(games)), Some(id)) => games.iter().find(|g| game_number(g) == Some(id)).cloned(),
+            _ => None,
+        };
+        let frame = egui::Frame::new()
+            .fill(theme::BADGE_BG)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(theme::RADIUS)
+            .inner_margin(Margin::symmetric(12, 8));
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.0;
+            match (game, chat.game_id) {
+                (Some(game), _) => {
+                    ui.horizontal(|ui| {
+                        let (letter, color) = terminal::game_letter(&game);
+                        let champion = match_view::champion_name(&game.me).to_lowercase();
+                        let about = format!(" {} · {}", game.kda(), format::local_datetime(game.played_at));
+                        let parts = [(champion.as_str(), theme::TEXT_MUTED), (" · ", k), (letter, color), (&about, theme::TEXT_MUTED)];
+                        ui.label(job(&parts, &font));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if terminal::key_button(ui, "›", "игра", false).clicked() {
+                                self.open_match = Some(game);
+                            }
+                        });
+                    });
+                }
+                (None, Some(id)) => {
+                    ui.label(job(&[(&format!("игра {id}"), theme::TEXT_MUTED)], &font));
+                }
+                (None, None) => {}
+            }
+            for (stage, text) in chat.messages() {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let (cell, _) = ui.allocate_exact_size(vec2(76.0, 18.0), Sense::hover());
+                    ui.painter().text(cell.left_center(), egui::Align2::LEFT_CENTER, stage, font.clone(), k);
+                    ui.add(egui::Label::new(RichText::new(text).font(font.clone()).color(theme::TEXT)).wrap());
+                });
+            }
+        });
     }
 
     /// Таблица с прокруткой и курсором; `paint` рисует строку с этим номером.
@@ -758,6 +952,75 @@ fn row(ui: &egui::Ui, rect: Rect, champion: &ChampionStats, is_cursor: bool, hov
     }
 }
 
+/// Номер игры без сервера: «RU_482113907» → 482113907.
+fn game_number(game: &MatchSummary) -> Option<i64> {
+    game.id.rsplit('_').next()?.parse().ok()
+}
+
+/// «1 сообщение», «3 сообщения», «6 сообщений».
+fn messages_label(n: usize) -> String {
+    let word = match (n % 10, n % 100) {
+        (_, 11..=14) => "сообщений",
+        (1, _) => "сообщение",
+        (2..=4, _) => "сообщения",
+        _ => "сообщений",
+    };
+    if n == 0 { "без сообщений".into() } else { format!("{n} {word}") }
+}
+
+/// Когда кончится наказание и действует ли оно ещё. Сколько игр осталось от «на 5 игр»,
+/// карточка не говорит — это видно в строке ограничений наверху окна.
+fn penalty_end(penalty: &Penalty, now: i64) -> (String, bool) {
+    match penalty.until {
+        Some(until) if until - now > 50 * 365 * DAY => ("навсегда".into(), true),
+        Some(until) if until > now => (format!("ещё {}", ban::left(until - now, ["дн", "ч", "мин"], " ")), true),
+        Some(until) => (format!("до {}", format::local_datetime(until)), false),
+        None if penalty.games > 0 => (format!("на {}", lobby::games_count(penalty.games.min(9999) as u32)), false),
+        None => ("срок неизвестен".into(), false),
+    }
+}
+
+/// Строка наказания: «▾ ограничение чата  ещё 6 дн 4 ч · VERBAL_ABUSE  6 сообщений».
+fn penalty_row(ui: &egui::Ui, rect: Rect, penalty: &Penalty, now: i64, open: bool, is_cursor: bool, hovered: bool) {
+    let painter = ui.painter_at(rect);
+    if is_cursor {
+        painter.rect_filled(rect, 0, theme::ACCENT);
+    } else if hovered {
+        painter.rect_filled(rect, 0, white(7));
+    }
+    let ink = |color| if is_cursor { theme::ON_ACCENT } else { color };
+    let font = theme::mono(FONT);
+    let (end, active) = penalty_end(penalty, now);
+    let reason = if penalty.reason.is_empty() { String::new() } else { format!(" · {}", penalty.reason) };
+    let end_color = if active { theme::AMBER_TEXT } else { theme::TEXT_MUTED };
+    let count = messages_label(penalty.messages_count());
+    let count = painter.layout_job(job(&[(&count, ink(theme::TEXT_MUTED))], &font));
+    let right = rect.right() - count.size().x - 8.0;
+    let cells = [
+        (0.0, job(&[(if open { "▾" } else { "▸" }, ink(theme::TEXT_HINT))], &font)),
+        (16.0, job(&[(penalty.kind_text(), ink(theme::TEXT))], &font)),
+        (206.0, job(&[(&end, ink(end_color)), (&reason, ink(theme::TEXT_HINT))], &font)),
+    ];
+    let ends = [rect.left() + 16.0, rect.left() + 198.0, right - 8.0];
+    for ((x, mut cell), end) in cells.into_iter().zip(ends) {
+        let x = rect.left() + x;
+        cell.wrap = egui::text::TextWrapping::truncate_at_width((end - x).max(8.0));
+        let galley = painter.layout_job(cell);
+        painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, theme::TEXT);
+    }
+    painter.galley(pos2(right, rect.center().y - count.size().y / 2.0), count, theme::TEXT);
+}
+
+/// Сообщения текстом — чтобы вставить, например, в обращение в поддержку.
+fn messages_text(penalty: &Penalty) -> String {
+    let mut lines = Vec::new();
+    for chat in penalty.chats.iter().filter(|c| c.messages().next().is_some()) {
+        lines.extend(chat.game_id.map(|id| format!("Игра {id}")));
+        lines.extend(chat.messages().map(|(stage, text)| format!("[{stage}] {text}")));
+    }
+    lines.join("\n")
+}
+
 /// Строка напарника: «› Друг#RU1  14  9-5  64% ██████░░░░  3.9  7.2/4.1/8.8  вчера».
 /// Показатели — самого аккаунта в играх с этим напарником.
 fn partner_row(ui: &egui::Ui, rect: Rect, partner: &PartnerStats, is_cursor: bool, hovered: bool) {
@@ -882,7 +1145,7 @@ mod tests {
         };
         let account = account();
         let mut close = false;
-        ctx.run_ui(input, |ui| close = view.show(ui.ctx(), &account))
+        ctx.run_ui(input, |ui| close = view.show(ui.ctx(), true, &account))
             .drop_without_applying_deltas();
         close
     }
@@ -1044,6 +1307,46 @@ mod tests {
         frame(&ctx, &mut view, vec![press(egui::Key::ArrowDown)]);
         assert_eq!(view.cursor, 1, "курсор упирается в последнего напарника");
         frame(&ctx, &mut view, vec![press(egui::Key::N)]);
+        assert_eq!((view.table, view.cursor), (Table::Penalties, 0));
+        frame(&ctx, &mut view, vec![press(egui::Key::N)]);
         assert_eq!((view.table, view.cursor), (Table::Champions, 0));
+    }
+
+    /// Наказания рисуются без архива игр, пустые и с карточками; Enter раскрывает строку
+    /// под курсором.
+    #[test]
+    fn penalties_open_with_enter() {
+        let ctx = egui::Context::default();
+        let mut view = ProfileView::new(1);
+        view.table = Table::Penalties;
+        frame(&ctx, &mut view, vec![]);
+        view.penalties = Some(vec![]);
+        frame(&ctx, &mut view, vec![]);
+
+        let games = [game(1, 420, false, 1)];
+        let mut view = ProfileView::debug_penalties(1, &games);
+        view.games = Some(Ok(games.to_vec()));
+        frame(&ctx, &mut view, vec![]);
+        assert_eq!(view.open_penalty, Some(0), "новая карточка сразу раскрыта");
+        frame(&ctx, &mut view, vec![press(egui::Key::ArrowDown)]);
+        frame(&ctx, &mut view, vec![press(egui::Key::Enter)]);
+        assert_eq!((view.cursor, view.open_penalty), (1, Some(1)));
+        frame(&ctx, &mut view, vec![press(egui::Key::Enter)]);
+        assert_eq!(view.open_penalty, None);
+        assert_eq!(view.penalties.as_ref().map(Vec::len), Some(2), "список на месте после кадра");
+    }
+
+    #[test]
+    fn penalty_texts() {
+        let now = unix_now();
+        let with = |until, games| Penalty { until, games, ..Penalty::default() };
+        assert_eq!(penalty_end(&with(Some(now + 6 * DAY + 4 * 3600), 0), now), ("ещё 6 дн 4 ч".into(), true));
+        assert!(!penalty_end(&with(Some(now - 1), 0), now).1);
+        assert_eq!(penalty_end(&with(None, 5), now), ("на 5 игр".into(), false));
+        assert_eq!(penalty_end(&with(Some(32_503_723_200), 0), now), ("навсегда".into(), true));
+        assert_eq!([0, 1, 3, 6, 12, 21].map(messages_label).join(", "),
+            "без сообщений, 1 сообщение, 3 сообщения, 6 сообщений, 12 сообщений, 21 сообщение");
+        let chat = GameChat { game_id: Some(7), during: vec!["раз".into()], ..GameChat::default() };
+        assert_eq!(messages_text(&Penalty { chats: vec![chat], ..Penalty::default() }), "Игра 7\n[в игре] раз");
     }
 }
